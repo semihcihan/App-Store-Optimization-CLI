@@ -756,6 +756,135 @@ describe("dashboard app behaviors", () => {
     });
   });
 
+  it.each([
+    {
+      filter: "Popularity",
+      label: "Minimum popularity",
+      custom: 37,
+      preset: 40,
+      replacement: 35,
+      customLabel: ">37",
+      presetLabel: ">40",
+      scores: [37, 39, 75],
+    },
+    {
+      filter: "Difficulty",
+      label: "Maximum difficulty",
+      custom: 43,
+      preset: 40,
+      replacement: 45,
+      customLabel: "<43",
+      presetLabel: "<40",
+      scores: [43, 41, 25],
+    },
+  ])("applies and remembers a custom $filter threshold", async ({
+    filter,
+    label,
+    custom,
+    preset,
+    replacement,
+    customLabel,
+    presetLabel,
+    scores,
+  }) => {
+    global.fetch = buildFetchMock({
+      apps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
+      keywordsByAppId: {
+        [DEFAULT_RESEARCH_APP_ID]: ["at-custom", "between-thresholds", "within-both"].map(
+          (keyword, index) => ({
+            keyword,
+            popularity: filter === "Popularity" ? scores[index] : 75,
+            difficultyScore: filter === "Difficulty" ? scores[index] : 25,
+          })
+        ),
+      },
+    }) as typeof fetch;
+
+    const { unmount } = render(<App />);
+    await screen.findByText("at-custom");
+
+    const getTrigger = () => screen.getByRole("button", { name: `${filter} filter` });
+    const openMenu = () => {
+      fireEvent.click(getTrigger());
+      return within(screen.getByText(label).closest(".filter-menu-content") as HTMLElement);
+    };
+    const getCustomInput = (menu: ReturnType<typeof within>) =>
+      menu.getByRole("spinbutton", { name: `Custom ${label.toLowerCase()}` }) as HTMLInputElement;
+    const changeThreshold = (input: HTMLInputElement, value: number) =>
+      fireEvent.change(input, { target: { value: String(value) } });
+    const submitThreshold = (input: HTMLInputElement, value: number) => {
+      changeThreshold(input, value);
+      fireEvent.submit(input.form as HTMLFormElement);
+    };
+    const clickOutside = () => fireEvent.mouseDown(screen.getByLabelText("Keyword search"));
+
+    const menu = openMenu();
+    const emptyInput = getCustomInput(menu);
+    expect(emptyInput).toHaveAttribute("placeholder", "Custom Value");
+    expect(emptyInput).toHaveValue(null);
+    fireEvent.click(emptyInput);
+    expect(getTrigger()).not.toHaveClass("active");
+    expect(
+      emptyInput.compareDocumentPosition(menu.getAllByRole("button")[0]) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    submitThreshold(emptyInput, 101);
+    submitThreshold(emptyInput, 37.5);
+    expect(getTrigger()).toHaveAttribute("aria-expanded", "true");
+    submitThreshold(emptyInput, custom);
+
+    expect(getTrigger()).toHaveTextContent(customLabel);
+    await waitFor(() => expect(screen.queryByText("at-custom")).not.toBeInTheDocument());
+    expect(screen.getByText("between-thresholds")).toBeInTheDocument();
+
+    const savedInput = getCustomInput(openMenu());
+    expect(savedInput).toHaveValue(custom);
+    submitThreshold(savedInput, preset);
+    expect(getTrigger()).toHaveTextContent(presetLabel);
+    await waitFor(() =>
+      expect(screen.queryByText("between-thresholds")).not.toBeInTheDocument()
+    );
+    expect(screen.getByText("within-both")).toBeInTheDocument();
+
+    unmount();
+    render(<App />);
+    await screen.findByText("within-both");
+    expect(getTrigger()).toHaveTextContent(presetLabel);
+
+    expect(getCustomInput(openMenu())).toHaveValue(custom);
+    clickOutside();
+    expect(getTrigger()).toHaveAttribute("aria-expanded", "false");
+    expect(getTrigger()).toHaveTextContent(presetLabel);
+
+    const restoredInput = getCustomInput(openMenu());
+    expect(restoredInput).toHaveValue(custom);
+    fireEvent.click(restoredInput);
+    expect(getTrigger()).toHaveTextContent(customLabel);
+    expect(getTrigger()).toHaveAttribute("aria-expanded", "true");
+    await screen.findByText("between-thresholds");
+
+    changeThreshold(restoredInput, replacement);
+    fireEvent.keyDown(restoredInput, { key: "Escape" });
+    expect(getTrigger()).toHaveAttribute("aria-expanded", "false");
+    expect(getTrigger()).toHaveTextContent(customLabel);
+
+    const editingInput = getCustomInput(openMenu());
+    expect(editingInput).toHaveValue(custom);
+    changeThreshold(editingInput, 101);
+    clickOutside();
+    expect(getTrigger()).toHaveAttribute("aria-expanded", "true");
+    expect(getTrigger()).toHaveTextContent(customLabel);
+
+    changeThreshold(editingInput, replacement);
+    clickOutside();
+    expect(getTrigger()).toHaveAttribute("aria-expanded", "false");
+    expect(getTrigger()).toHaveTextContent(filter === "Popularity" ? ">35" : "<45");
+    await screen.findByText("at-custom");
+    fireEvent.click(screen.getByRole("button", { name: "Reset filters" }));
+    expect(getTrigger()).not.toHaveClass("active");
+    expect(getCustomInput(openMenu())).toHaveValue(replacement);
+  });
+
   it("applies, persists, and resets brand filter", async () => {
     localStorage.setItem("aso-dashboard:selected-app-id", "111");
     const fetchMock = buildFetchMock({

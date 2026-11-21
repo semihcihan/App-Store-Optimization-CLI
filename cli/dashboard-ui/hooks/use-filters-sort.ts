@@ -128,6 +128,16 @@ function getStoredFilterState(): typeof DEFAULT_FILTER_STATE {
     return {
       minPopularity,
       maxDifficulty,
+      customMinPopularity: coerceIntegerInRange(
+        (parsed as { customMinPopularity?: unknown }).customMinPopularity,
+        DASHBOARD_FILTER_BOUNDS.minPopularity.min,
+        DASHBOARD_FILTER_BOUNDS.minPopularity.max
+      ),
+      customMaxDifficulty: coerceIntegerInRange(
+        (parsed as { customMaxDifficulty?: unknown }).customMaxDifficulty,
+        DASHBOARD_FILTER_BOUNDS.maxDifficulty.min,
+        DASHBOARD_FILTER_BOUNDS.maxDifficulty.max
+      ),
       brand,
       favorite,
       minRank,
@@ -163,6 +173,12 @@ export function useFiltersSort<T extends FilterableRow>(params: UseFiltersSortPa
   const [keywordFilter, setKeywordFilter] = useState("");
   const [maxDifficulty, setMaxDifficulty] = useState(initialFilterState.maxDifficulty);
   const [minPopularity, setMinPopularity] = useState(initialFilterState.minPopularity);
+  const [customMinPopularity, setCustomMinPopularity] = useState(
+    initialFilterState.customMinPopularity
+  );
+  const [customMaxDifficulty, setCustomMaxDifficulty] = useState(
+    initialFilterState.customMaxDifficulty
+  );
   const [brandFilter, setBrandFilter] = useState(initialFilterState.brand);
   const [favoriteFilter, setFavoriteFilter] = useState(initialFilterState.favorite);
   const [minRank, setMinRank] = useState(initialFilterState.minRank);
@@ -187,6 +203,8 @@ export function useFiltersSort<T extends FilterableRow>(params: UseFiltersSortPa
         JSON.stringify({
           maxDifficulty,
           minPopularity,
+          customMinPopularity,
+          customMaxDifficulty,
           brand: brandFilter,
           favorite: favoriteFilter,
           minRank,
@@ -196,7 +214,16 @@ export function useFiltersSort<T extends FilterableRow>(params: UseFiltersSortPa
     } catch {
       // no-op
     }
-  }, [maxDifficulty, minPopularity, brandFilter, favoriteFilter, minRank, maxRank]);
+  }, [
+    maxDifficulty,
+    minPopularity,
+    customMinPopularity,
+    customMaxDifficulty,
+    brandFilter,
+    favoriteFilter,
+    minRank,
+    maxRank,
+  ]);
 
   useEffect(() => {
     if (params.showRankingColumns) return;
@@ -307,6 +334,10 @@ export function useFiltersSort<T extends FilterableRow>(params: UseFiltersSortPa
     setMaxDifficulty,
     minPopularity,
     setMinPopularity,
+    customMinPopularity,
+    setCustomMinPopularity,
+    customMaxDifficulty,
+    setCustomMaxDifficulty,
     brandFilter,
     setBrandFilter,
     favoriteFilter,

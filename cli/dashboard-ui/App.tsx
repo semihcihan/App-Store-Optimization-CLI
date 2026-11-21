@@ -38,7 +38,9 @@ import { AddAppDialog } from "./components/add-app-dialog";
 import { AppActionMenu } from "./components/app-action-menu";
 import { ContextDeleteConfirm } from "./components/context-delete-confirm";
 import { KeywordNotesDialog, type KeywordNotesTarget } from "./components/keyword-notes-dialog";
+import { NumericFilterMenu, type NumericFilterMenuHandle } from "./components/numeric-filter-menu";
 import {
+  DASHBOARD_FILTER_BOUNDS,
   DASHBOARD_FILTER_DEFAULTS,
   DASHBOARD_FILTER_OPTIONS,
   DASHBOARD_RANK_OPEN_ENDED_LABEL,
@@ -424,6 +426,7 @@ export function App() {
     () => new Set()
   );
   const [openFilterMenu, setOpenFilterMenu] = useState<FilterMenuKey | null>(null);
+  const numericFilterMenuRef = useRef<NumericFilterMenuHandle>(null);
   const [keywordActionMenu, setKeywordActionMenu] = useState<KeywordActionMenuState | null>(null);
   const [appActionMenu, setAppActionMenu] = useState<AppActionMenuState | null>(null);
   const [deleteConfirmMenu, setDeleteConfirmMenu] = useState<DeleteConfirmMenuState | null>(null);
@@ -504,6 +507,10 @@ export function App() {
     setMaxDifficulty,
     minPopularity,
     setMinPopularity,
+    customMinPopularity,
+    setCustomMinPopularity,
+    customMaxDifficulty,
+    setCustomMaxDifficulty,
     brandFilter,
     setBrandFilter,
     favoriteFilter,
@@ -985,6 +992,10 @@ export function App() {
       const target = event.target;
       if (!(target instanceof Element)) return;
       if (target.closest(".filter-dropdown")) return;
+      if (numericFilterMenuRef.current?.applyEdit() === false) {
+        event.preventDefault();
+        return;
+      }
       setOpenFilterMenu(null);
     };
     const onEscape = (event: KeyboardEvent) => {
@@ -1972,10 +1983,6 @@ export function App() {
     );
   };
 
-  const setPopularityMinValue = (value: number) => {
-    setMinPopularity(value);
-  };
-
   const setRankMinValue = (value: number) => {
     setMinRank(value);
     if (value > maxRank) setMaxRank(value);
@@ -2163,49 +2170,35 @@ export function App() {
   const renderFilterMenu = (key: FilterMenuKey) => {
     if (key === "popularity") {
       return (
-        <div className="filter-menu-content">
-          <p className="filter-menu-label">Minimum popularity</p>
-          <div className="filter-options-vertical">
-            {POPULARITY_OPTIONS.map((option) => (
-              <button
-                key={option}
-                type="button"
-                className={option === minPopularity ? "active" : ""}
-                onClick={() => {
-                  if (option === minPopularity) setPopularityMinValue(DEFAULT_MIN_POPULARITY);
-                  else setPopularityMinValue(option);
-                  setOpenFilterMenu(null);
-                }}
-              >
-                {option}
-              </button>
-            ))}
-          </div>
-        </div>
+        <NumericFilterMenu
+          ref={numericFilterMenuRef}
+          label="Minimum popularity"
+          options={POPULARITY_OPTIONS}
+          bounds={DASHBOARD_FILTER_BOUNDS.minPopularity}
+          defaultValue={DEFAULT_MIN_POPULARITY}
+          value={minPopularity}
+          customValue={customMinPopularity}
+          onSaveCustom={setCustomMinPopularity}
+          onApply={setMinPopularity}
+          onClose={() => setOpenFilterMenu(null)}
+        />
       );
     }
 
     if (key === "difficulty") {
       return (
-        <div className="filter-menu-content">
-          <p className="filter-menu-label">Maximum difficulty</p>
-          <div className="filter-options-vertical">
-            {DIFFICULTY_OPTIONS.map((option) => (
-              <button
-                key={option}
-                type="button"
-                className={option === maxDifficulty ? "active" : ""}
-                onClick={() => {
-                  if (option === maxDifficulty) setMaxDifficulty(DEFAULT_MAX_DIFFICULTY);
-                  else setMaxDifficulty(option);
-                  setOpenFilterMenu(null);
-                }}
-              >
-                {option}
-              </button>
-            ))}
-          </div>
-        </div>
+        <NumericFilterMenu
+          ref={numericFilterMenuRef}
+          label="Maximum difficulty"
+          options={DIFFICULTY_OPTIONS}
+          bounds={DASHBOARD_FILTER_BOUNDS.maxDifficulty}
+          defaultValue={DEFAULT_MAX_DIFFICULTY}
+          value={maxDifficulty}
+          customValue={customMaxDifficulty}
+          onSaveCustom={setCustomMaxDifficulty}
+          onApply={setMaxDifficulty}
+          onClose={() => setOpenFilterMenu(null)}
+        />
       );
     }
 
@@ -2314,6 +2307,7 @@ export function App() {
           aria-expanded={isOpen}
           onClick={(event) => {
             event.stopPropagation();
+            if (numericFilterMenuRef.current?.applyEdit() === false) return;
             setOpenFilterMenu((prev) => (prev === key ? null : key));
           }}
         >

@@ -4,6 +4,8 @@ export type DashboardFavoriteFilter = "all" | "favorite" | "non_favorite";
 export type DashboardFilterState = {
   minPopularity: number;
   maxDifficulty: number;
+  customMinPopularity: number | null;
+  customMaxDifficulty: number | null;
   brand: DashboardBrandFilter;
   favorite: DashboardFavoriteFilter;
   minRank: number;
@@ -20,6 +22,8 @@ const RANK_MAX = 201;
 export const DASHBOARD_FILTER_DEFAULTS: DashboardFilterState = {
   minPopularity: POPULARITY_MIN,
   maxDifficulty: DIFFICULTY_MAX,
+  customMinPopularity: null,
+  customMaxDifficulty: null,
   brand: "all",
   favorite: "all",
   minRank: RANK_MIN,
