@@ -18,6 +18,7 @@ type AsoPromptDialogProps = {
   open: boolean;
   fallbackTitle: string;
   fallbackMessage: string;
+  promptContext?: string;
   statusError: string;
   prompt: AsoInteractivePrompt | null;
   isSubmittingPrompt: boolean;
@@ -155,6 +156,9 @@ export function AsoPromptDialog(props: AsoPromptDialogProps) {
           <h2>{title}</h2>
         </header>
         <div className="dialog-content auth-dialog-content">
+          {activePrompt && props.promptContext ? (
+            <p className="dialog-message">{props.promptContext}</p>
+          ) : null}
           {message ? <p className="dialog-message">{message}</p> : null}
           {displayError ? <p className="dialog-message error">{displayError}</p> : null}
 

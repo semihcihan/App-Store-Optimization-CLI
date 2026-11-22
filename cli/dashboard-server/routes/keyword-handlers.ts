@@ -12,6 +12,7 @@ import { getDb } from "../../db/store";
 import { keywordPipelineService } from "../../services/keywords/keyword-pipeline-service";
 import { isAsoAuthReauthRequiredError } from "../../services/keywords/aso-popularity-service";
 import { DEFAULT_RESEARCH_APP_ID } from "../../shared/aso-research";
+import { hasSearchAdsUnavailableFailure } from "../../shared/aso-keyword-utils";
 import {
   ASO_MAX_KEYWORDS,
   ASO_MAX_KEYWORDS_PER_REQUEST_ERROR,
@@ -369,6 +370,7 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
           cachedCount: hits.length,
           pendingCount,
           failedCount: failedKeywords.length,
+          ...(hasSearchAdsUnavailableFailure(failedKeywords) && { searchAdsUnavailable: true }),
         },
       });
       logger.debug("[aso-dashboard] response", {
@@ -616,11 +618,7 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       const retryResult = await keywordPipelineService.retryFailed(appId, country);
       deps.sendJson(res, 200, {
         success: true,
-        data: {
-          retriedCount: retryResult.retriedCount,
-          succeededCount: retryResult.succeededCount,
-          failedCount: retryResult.failedCount,
-        },
+        data: retryResult,
       });
     } catch (error) {
       if (isAsoAuthReauthRequiredError(error)) {
@@ -705,6 +703,7 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
           requestedCount: keywords.length,
           succeededCount: result.items.length,
           failedCount: result.failedKeywords.length,
+          ...(hasSearchAdsUnavailableFailure(result.failedKeywords) && { searchAdsUnavailable: true }),
         },
       });
     } catch (error) {

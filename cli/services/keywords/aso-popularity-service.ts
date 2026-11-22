@@ -166,6 +166,7 @@ export class AsoPopularityService {
     const allowInteractiveAuthRecovery =
       options?.allowInteractiveAuthRecovery !== false;
     let cookieHeader = asoAuthService.getCookieHeader(APPLE_POPULARITY_URL);
+    let checkedAppAdsSession = false;
     if (!cookieHeader.trim()) {
       if (!allowInteractiveAuthRecovery) {
         throw new AsoAuthReauthRequiredError(
@@ -193,7 +194,18 @@ export class AsoPopularityService {
       );
       logPopularityResponse(stageLabel, response.statusCode, response.data);
 
-      if (isAuthFailure(response.statusCode, response.data)) {
+      // The popularity endpoint can return 503 for a session Apple Ads redirects to sign-in.
+      let authRequired = isAuthFailure(response.statusCode, response.data);
+      if (
+        response.statusCode === 503 &&
+        response.retryAt == null &&
+        !checkedAppAdsSession
+      ) {
+        checkedAppAdsSession = true;
+        authRequired = await asoAuthService.isAppAdsSignInRequired();
+      }
+
+      if (authRequired) {
         if (!allowInteractiveAuthRecovery) {
           throw new AsoAuthReauthRequiredError(
             "Apple Search Ads session expired. Reauthentication is required."
@@ -478,6 +490,7 @@ export class AsoPopularityService {
           }
           failure = toFailureFromResponse(keyword, singleResponse);
         } catch (error) {
+          if (isAsoAuthReauthRequiredError(error)) throw error;
           failure = toFailureFromError(keyword, error);
         }
         failedKeywords.push(failure);

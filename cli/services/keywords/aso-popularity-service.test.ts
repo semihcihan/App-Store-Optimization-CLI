@@ -8,6 +8,7 @@ import { reportAppleContractChange } from "./apple-http-trace";
 jest.mock("../auth/aso-auth-service", () => ({
   asoAuthService: {
     getCookieHeader: jest.fn(),
+    isAppAdsSignInRequired: jest.fn(),
     reAuthenticate: jest.fn(),
   },
 }));
@@ -33,6 +34,7 @@ describe("AsoPopularityService", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     jest.mocked(asoAuthService.getCookieHeader).mockReturnValue("cookie=value");
+    jest.mocked(asoAuthService.isAppAdsSignInRequired).mockResolvedValue(false);
     jest.mocked(getConfiguredAsoAdamId).mockReturnValue("1234567890");
   });
 
@@ -350,6 +352,47 @@ describe("AsoPopularityService", () => {
       );
     });
 
+    it.each([false, true])("surfaces auth required on 503 followed by sign-in (isolation: %s)", async (isolation) => {
+      if (isolation) {
+        mockRequestPopularitiesWithKwsRetry.mockResolvedValueOnce({
+          statusCode: 500,
+          attempts: 2,
+          data: {},
+        });
+      }
+      mockRequestPopularitiesWithKwsRetry.mockResolvedValue({
+        statusCode: 503,
+        attempts: 2,
+        data: {},
+      });
+      jest.mocked(asoAuthService.isAppAdsSignInRequired).mockResolvedValue(true);
+
+      await expect(
+        asoPopularityService.fetchKeywordPopularitiesWithFailures(["a", "b"], {
+          allowInteractiveAuthRecovery: false,
+        })
+      ).rejects.toMatchObject({ code: "ASO_AUTH_REAUTH_REQUIRED" });
+      expect(asoAuthService.isAppAdsSignInRequired).toHaveBeenCalledTimes(1);
+      expect(asoAuthService.reAuthenticate).not.toHaveBeenCalled();
+      expect(mockRequestPopularitiesWithKwsRetry).toHaveBeenCalledTimes(isolation ? 2 : 1);
+    });
+
+    it("checks the session once for an exhausted 503 batch and retains the upstream failures", async () => {
+      mockRequestPopularitiesWithKwsRetry.mockResolvedValue({
+        statusCode: 503,
+        attempts: 2,
+        data: {},
+      });
+
+      const result = await asoPopularityService.fetchKeywordPopularitiesWithFailures(["a", "b"]);
+
+      expect(result.failedKeywords).toEqual(["a", "b"].map((keyword) =>
+        expect.objectContaining({ keyword, statusCode: 503, retryable: true })
+      ));
+      expect(asoAuthService.isAppAdsSignInRequired).toHaveBeenCalledTimes(1);
+      expect(asoAuthService.reAuthenticate).not.toHaveBeenCalled();
+    });
+
     it("isolates failed keywords after terminal batch failure", async () => {
       mockRequestPopularitiesWithKwsRetry
         .mockResolvedValueOnce({
@@ -429,6 +472,7 @@ describe("AsoPopularityService", () => {
         ]);
 
         expect(mockRequestPopularitiesWithKwsRetry).toHaveBeenCalledTimes(3);
+        expect(asoAuthService.isAppAdsSignInRequired).not.toHaveBeenCalled();
         expect(result.popularities).toEqual({ good: 25 });
         expect(result.failedKeywords).toEqual(
           ["limited", "untouched"].map((keyword, index) =>

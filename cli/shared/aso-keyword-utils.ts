@@ -3,6 +3,7 @@ import {
   sanitizeKeywords as sanitizeKeywordsFromDomain,
 } from "../domain/keywords/policy";
 import { ASO_ENV } from "./aso-env";
+import type { FailedKeyword } from "./aso-keyword-types";
 
 export function normalizeKeyword(keyword: string): string {
   return normalizeKeywordFromDomain(keyword);
@@ -19,6 +20,12 @@ export function normalizeTextForKeywordMatch(text: string): string {
 
 export function sanitizeKeywords(input: string[]): string[] {
   return sanitizeKeywordsFromDomain(input);
+}
+
+export function hasSearchAdsUnavailableFailure(failures: FailedKeyword[]): boolean {
+  return failures.some(
+    (failure) => failure.stage === "popularity" && failure.statusCode === 503
+  );
 }
 
 export function getOrderTtlHours(): number {

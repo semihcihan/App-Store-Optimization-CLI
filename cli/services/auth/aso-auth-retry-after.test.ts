@@ -47,6 +47,39 @@ describe("Apple auth Retry-After", () => {
     jest.restoreAllMocks();
   });
 
+  it.each([
+    [302, "https://idmsa.apple.com/IDMSWebAuth/signin", true],
+    [302, "https://idmsa.apple.com/IDMSWebAuth/error", false],
+    [302, "https://app-ads.apple.com/cm/app/", false],
+    [200, undefined, false],
+    [503, undefined, false],
+  ] as const)("checks for an Apple sign-in redirect (HTTP %i, %s)", async (status, location, required) => {
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue([
+      {
+        name: "session",
+        value: "fixture",
+        domain: "app-ads.apple.com",
+        path: "/",
+        expires: -1,
+        httpOnly: true,
+        secure: true,
+      },
+    ]);
+    const save = jest.spyOn(asoCookieStoreService, "saveCookies");
+    request.mockResolvedValue({ status, headers: { location } });
+
+    await expect(new AsoAuthService().isAppAdsSignInRequired()).resolves.toBe(required);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith(expect.objectContaining({
+      method: "get",
+      url: "https://app-ads.apple.com/cm/app",
+      maxRedirects: 0,
+      httpsAgent: false,
+      headers: { Cookie: "session=fixture" },
+    }));
+    expect(save).not.toHaveBeenCalled();
+  });
+
   it("surfaces a SIRP init deadline on the first sign-in attempt", async () => {
     jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue([]);
     request

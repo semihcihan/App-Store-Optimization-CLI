@@ -2063,6 +2063,37 @@ export class AsoAuthService {
     return jar.toCookieHeaderFor(targetUrl);
   }
 
+  async isAppAdsSignInRequired(): Promise<boolean> {
+    const jar = new CookieJar(asoCookieStoreService.loadCookies());
+    try {
+      const response = await new AsoAuthHttpClient(jar).request({
+        method: "get",
+        url: APPLE_APP_ADS_URL,
+        maxRedirects: 0,
+        timeout: 5000,
+        // Apple can close the connection after returning 503 for the popularity request.
+        httpsAgent: false,
+      });
+      const location = response.headers.location;
+      if (
+        response.status < 300 ||
+        response.status >= 400 ||
+        typeof location !== "string"
+      ) {
+        return false;
+      }
+      const redirect = new URL(location, APPLE_APP_ADS_URL);
+      const signIn = new URL(APPLE_IDMS_WEB_AUTH_SIGNIN_POST_URL);
+      return (
+        redirect.origin === signIn.origin &&
+        redirect.pathname.toLowerCase() === signIn.pathname.toLowerCase()
+      );
+    } catch {
+      // An inconclusive check leaves the original popularity failure in place.
+      return false;
+    }
+  }
+
   async reAuthenticate(options?: ReAuthenticateOptions): Promise<string> {
     const spinner = ora("Authenticating with Apple Search Ads...").start();
     try {

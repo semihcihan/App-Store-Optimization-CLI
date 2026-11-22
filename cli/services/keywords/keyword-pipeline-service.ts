@@ -16,7 +16,10 @@ import {
   lookupAsoCacheLocal,
   refreshAsoKeywordOrderLocal,
 } from "./aso-local-cache-service";
-import { normalizeKeyword } from "../../shared/aso-keyword-utils";
+import {
+  hasSearchAdsUnavailableFailure,
+  normalizeKeyword,
+} from "../../shared/aso-keyword-utils";
 import { getKeywords } from "../../db/aso-keywords";
 import { listKeywordFailuresForApp } from "../../db/aso-keyword-failures";
 import {
@@ -891,6 +894,7 @@ export class KeywordPipelineService {
     retriedCount: number;
     succeededCount: number;
     failedCount: number;
+    searchAdsUnavailable?: boolean;
   }> {
     const failures = listKeywordFailuresForApp(appId, country);
     const keywordsToRetry = Array.from(
@@ -904,10 +908,12 @@ export class KeywordPipelineService {
       };
     }
 
+    let searchAdsUnavailable = false;
     for (const keywordBatch of chunkKeywords(keywordsToRetry)) {
       const stageResult = await this.runPopularityStage(country, keywordBatch, {
         allowInteractiveAuthRecovery: false,
       });
+      searchAdsUnavailable ||= hasSearchAdsUnavailableFailure(stageResult.failedKeywords);
       const [enrichedResult, orderRefreshedItems] = await Promise.all([
         this.enrichAndPersist(country, stageResult.pendingItems),
         this.refreshOrder(country, stageResult.orderRefreshKeywords),
@@ -935,6 +941,7 @@ export class KeywordPipelineService {
       retriedCount: keywordsToRetry.length,
       succeededCount: keywordsToRetry.length - failedCount,
       failedCount,
+      ...(searchAdsUnavailable && { searchAdsUnavailable }),
     };
   }
 }

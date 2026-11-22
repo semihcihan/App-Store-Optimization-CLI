@@ -46,6 +46,8 @@ import {
   DASHBOARD_RANK_OPEN_ENDED_LABEL,
 } from "./filter-constants";
 
+const SEARCH_ADS_UNAVAILABLE_MESSAGE = "Apple Search Ads is temporarily unavailable.";
+
 type AppKind = "owned" | "research";
 
 type AppItem = {
@@ -1353,6 +1355,7 @@ export function App() {
           requestedCount: number;
           succeededCount: number;
           failedCount: number;
+          searchAdsUnavailable?: boolean;
         }>("POST", "/api/aso/keywords/force-refresh", {
           appId: context.appId,
           keywords: context.keywords,
@@ -1366,8 +1369,11 @@ export function App() {
             `Force refreshed ${result.succeededCount} keyword${result.succeededCount === 1 ? "" : "s"}.`
           );
         } else {
+          const failureSummary = `Force refreshed ${result.succeededCount} of ${result.requestedCount} keywords. ${result.failedCount} failed.`;
           setErrorText(
-            `Force refreshed ${result.succeededCount} of ${result.requestedCount} keywords; ${result.failedCount} failed.`
+            result.searchAdsUnavailable
+              ? `${failureSummary} ${SEARCH_ADS_UNAVAILABLE_MESSAGE} Try again later.`
+              : failureSummary
           );
         }
         return true;
@@ -1607,16 +1613,19 @@ export function App() {
         setLoadingText(
           `Adding ${context.keywords.length} keyword${context.keywords.length === 1 ? "" : "s"}...`
         );
-        await apiWrite("POST", "/api/aso/keywords", {
-          appId: context.appId,
-          keywords: context.keywords,
-          country: context.country,
-        });
+        const result = await apiWrite<{ searchAdsUnavailable?: boolean }>(
+          "POST",
+          "/api/aso/keywords",
+          { appId: context.appId, keywords: context.keywords, country: context.country }
+        );
         setAddInput((current) => {
           const currentKeywords = sanitizeKeywords(current.split(","));
           return areKeywordListsEqual(currentKeywords, context.inputKeywords) ? "" : current;
         });
         setSuccessText("");
+        if (result?.searchAdsUnavailable) {
+          setErrorText(`${SEARCH_ADS_UNAVAILABLE_MESSAGE} Try again later with Refresh failed keywords.`);
+        }
         setPendingAddContext(null);
         await loadApps();
         if (selectedAppIdRef.current === context.appId) {
@@ -1708,6 +1717,7 @@ export function App() {
           retriedCount: number;
           succeededCount: number;
           failedCount: number;
+          searchAdsUnavailable?: boolean;
         }>("POST", "/api/aso/keywords/retry-failed", {
           appId: context.appId,
           country: context.country,
@@ -1718,6 +1728,10 @@ export function App() {
         const retriedLabel = `Retried ${result.retriedCount} failed keyword${result.retriedCount === 1 ? "" : "s"}`;
         if (result.failedCount === 0) {
           setSuccessText(`${retriedLabel}: ${result.succeededCount} succeeded.`);
+        } else if (result.searchAdsUnavailable) {
+          setErrorText(
+            `${retriedLabel}: ${result.succeededCount} succeeded, ${result.failedCount} still failed. ${SEARCH_ADS_UNAVAILABLE_MESSAGE} Try again later.`
+          );
         } else if (result.succeededCount === 0) {
           setErrorText(`${retriedLabel}: none succeeded, ${result.failedCount} still failed.`);
         } else {
@@ -2364,7 +2378,7 @@ export function App() {
     : isStartupRefreshResumeInProgress
       ? "Resuming background refresh..."
     : authCheckLoadingText !== ""
-      ? "Checking Apple session..."
+      ? "Reauthenticating with Apple..."
       : isKeywordMutationBlockedByStartupReauth
         ? "Apple reauthentication required."
         : "";
@@ -3704,6 +3718,7 @@ export function App() {
         open={!setupModalOpen && authModalOpen}
         fallbackTitle="Apple Reauthentication Required"
         fallbackMessage={authStatusLabel}
+        promptContext="Your Apple Search Ads session needs to be renewed."
         statusError={authStatusError}
         prompt={authPendingPrompt}
         isSubmittingPrompt={isSubmittingAuthPrompt}

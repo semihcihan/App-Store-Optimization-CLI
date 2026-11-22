@@ -200,6 +200,34 @@ describe("dashboard server keyword add flow", () => {
     expect(mockCreateAppKeywords).not.toHaveBeenCalled();
   });
 
+  it("reports Apple Search Ads unavailability while keeping failed adds available for retry", async () => {
+    mockFetchKeywordStage.mockResolvedValue({
+      hits: [],
+      pendingItems: [],
+      orderRefreshKeywords: [],
+      filteredOut: [],
+      failedKeywords: [{
+        keyword: "term",
+        stage: "popularity",
+        reasonCode: "UPSTREAM_ERROR",
+        message: "Popularity API request failed with status 503.",
+        statusCode: 503,
+        retryable: true,
+        attempts: 2,
+      }],
+    });
+
+    const response = await requestJson({
+      method: "POST",
+      path: "/api/aso/keywords",
+      body: { appId: "app-1", country: "US", keywords: ["term"] },
+    });
+
+    expect(response.statusCode).toBe(201);
+    expect(response.body.data).toMatchObject({ failedCount: 1, searchAdsUnavailable: true });
+    expect(mockCreateAppKeywords).toHaveBeenCalledWith("app-1", ["term"], "US");
+  });
+
   it("schedules order refresh when stage returns order-only misses", async () => {
     mockFetchKeywordStage.mockResolvedValue({
       hits: [],

@@ -94,7 +94,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 2. Remove already-associated keywords for selected app.
 3. Run stage-1 popularity pipeline with interactive auth recovery disabled.
 4. Create new app-keyword associations.
-5. Return `201` immediately with `{ cachedCount, pendingCount, failedCount }`.
+5. Return `201` immediately with `{ cachedCount, pendingCount, failedCount }`. A popularity failure with HTTP `503` adds `searchAdsUnavailable=true` and tells the user to retry the failed keywords later.
 6. Persist any popularity-stage failures in `aso_keyword_failures`.
 7. `GET /api/aso/keywords` (app-scoped) keeps app-associated failed keywords visible with `keywordStatus="failed"` even when no `aso_keywords` row exists yet (for example, popularity-stage failures).
    - App-scoped keyword reads are always paginated and require `appId`, with server-side search/filter/sort (`keyword`, `minPopularity`, `maxDifficulty`, `brand`, `favorite`, `minRank`, `maxRank`, `sortBy`, `sortDir`, `page`, `pageSize`); `sortBy=addedAt` uses the app-specific association timestamp.
@@ -110,7 +110,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 2. Rerun the same keyword pipeline in non-interactive auth mode, chunked into max `100` keyword batches.
 3. If auth is invalid, return `AUTH_REQUIRED` or `AUTH_IN_PROGRESS`; the dashboard enters the shared reauthentication flow and resumes the original retry-failed mutation once after auth succeeds.
 4. While retry-failed reauth is auto-starting or silently in progress, the dashboard keeps the retry action in a visible loading state until a prompt, failure, or success resolves the auth handoff.
-5. Return aggregate `{ retriedCount, succeededCount, failedCount }` from the final persisted failure state, with every retried keyword counted as either succeeded or still failed.
+5. Return aggregate `{ retriedCount, succeededCount, failedCount }` from the final persisted failure state, with every retried keyword counted as either succeeded or still failed. `searchAdsUnavailable=true` identifies an HTTP `503` while fetching popularity.
 6. Clear failed status for keywords that succeeded.
 7. Dashboard UI shows the retry action only when current keyword rows include failed entries.
 
@@ -134,6 +134,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 3. Every keyword with fresh popularity runs full enrichment, which fetches current result order and recomputes difficulty; the refreshed row is persisted only after enrichment succeeds, preserving the last complete row on failure.
 4. The request is foreground/synchronous so the dashboard can reload the affected rows and report aggregate success/failure counts.
 5. Auth-required responses use the shared dashboard reauthentication flow and resume the same selected-keyword request once after auth succeeds.
+6. If keyword popularity remains unavailable with HTTP `503`, the response includes `searchAdsUnavailable=true` so the dashboard can explain the failure alongside its counts.
 
 Known issue to fix: If a user starts a force refresh for a set of `x` keywords, then starts another for `y` different keywords before the first finishes, the dashboard shows `x+y` keywords in progress but appears to refresh only the first `x`. When that request finishes, it reports `x` keywords refreshed. Reproduce by starting the second force refresh while the first is active. Both sets should be processed as one combined refresh, with the final result accounting for all `x+y` keywords and any failures.
 
