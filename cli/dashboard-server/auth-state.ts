@@ -1,5 +1,5 @@
 import type { AsoInteractivePrompt, AsoInteractivePromptResponse } from "../shared/aso-interactive-prompts";
-import type { AsoPromptHandler } from "../services/prompts/aso-prompt-handler";
+import type { ReAuthenticateOptions } from "../services/auth/aso-auth-service";
 import { logger } from "../utils/logger";
 import { createDashboardPromptSession } from "./prompt-session";
 
@@ -15,10 +15,7 @@ export type DashboardAuthState = {
 };
 
 type CreateDashboardAuthStateParams = {
-  reAuthenticate: (options?: {
-    onUserActionRequired?: () => void;
-    promptHandler?: AsoPromptHandler;
-  }) => Promise<unknown>;
+  reAuthenticate: (options: ReAuthenticateOptions) => Promise<unknown>;
   onError: (error: unknown) => void;
 };
 
@@ -89,6 +86,7 @@ export function createDashboardAuthStateManager(
           onUserActionRequired: () => {
             markPrompted();
           },
+          rememberCredentialsByDefault: true,
           promptHandler: promptSession.createPromptHandler(),
         })
         .then(() => {

@@ -672,6 +672,9 @@ describe("dashboard server routes", () => {
         pendingPrompt: null,
       })
     );
+    expect(mockReAuthenticate).toHaveBeenCalledWith(
+      expect.objectContaining({ rememberCredentialsByDefault: true })
+    );
   });
 
   it("returns auth-in-progress when auth start is requested concurrently", async () => {

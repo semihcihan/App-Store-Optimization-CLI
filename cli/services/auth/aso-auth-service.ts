@@ -84,10 +84,11 @@ export type ReauthUserActionReason =
   | "remember_credentials"
   | "two_factor";
 
-type ReAuthenticateOptions = {
+export type ReAuthenticateOptions = {
   onUserActionRequired?: (reason: ReauthUserActionReason) => void;
   forcePromptCredentials?: boolean;
   resetStoredCredentials?: boolean;
+  rememberCredentialsByDefault?: boolean;
   promptHandler?: AsoPromptHandler;
 };
 
@@ -2193,7 +2194,7 @@ export class AsoAuthService {
           kind: "remember_credentials",
           title: "Save Credentials",
           message: "Remember Apple credentials in macOS Keychain?",
-          defaultValue: false,
+          defaultValue: options?.rememberCredentialsByDefault ?? false,
         });
         if (rememberCredentialsResponse.kind !== "remember_credentials") {
           throw new Error("Unexpected remember credentials prompt response.");

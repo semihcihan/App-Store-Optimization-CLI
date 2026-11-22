@@ -785,6 +785,31 @@ describe("aso-auth-service session reuse and keychain flow", () => {
     expect(saveCookiesSpy).toHaveBeenCalledTimes(1);
   });
 
+  it.each([true, false])("respects the dashboard save choice (%s) with saving preselected", async (remember) => {
+    const credentials = { appleId: "user@example.com", password: "pw" };
+    jest.spyOn(asoKeychainService, "isAvailable").mockReturnValue(true);
+    jest.spyOn(asoKeychainService, "loadCredentials").mockReturnValue(null);
+    const saveCredentials = jest.spyOn(asoKeychainService, "saveCredentials").mockImplementation(() => {});
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue([]);
+    jest.spyOn(asoCookieStoreService, "saveCookies").mockImplementation(() => {});
+    jest.spyOn(AsoAuthEngine.prototype, "ensureAuthenticated").mockResolvedValue(undefined);
+
+    await new AsoAuthService().reAuthenticate({
+      rememberCredentialsByDefault: true,
+      promptHandler: {
+        prompt: async (prompt) => {
+          if (prompt.kind === "apple_credentials") {
+            return { kind: "apple_credentials", ...credentials };
+          }
+          expect(prompt).toMatchObject({ kind: "remember_credentials", defaultValue: true });
+          return { kind: "remember_credentials", remember };
+        },
+      },
+    });
+
+    expect(saveCredentials.mock.calls).toEqual(remember ? [[credentials]] : []);
+  });
+
   it("returns the refreshed session when saving credentials to Keychain fails", async () => {
     const service = new AsoAuthService();
     jest.spyOn(asoKeychainService, "isAvailable").mockReturnValue(true);

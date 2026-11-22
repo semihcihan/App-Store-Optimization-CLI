@@ -152,6 +152,7 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
 4. Server runs single-flight `asoAuthService.reAuthenticate()` with a dashboard prompt handler instead of a terminal-only prompt path.
 5. Client polls `GET /api/aso/auth/status` until terminal state and submits prompt answers through `POST /api/aso/auth/respond`.
 6. Shared auth service can request browser-collected credentials, Keychain-save confirmation, 2FA method choice, trusted phone choice, and verification code without duplicating auth logic.
+   - The dashboard preselects **Save credentials in macOS Keychain** when Keychain is available. Clear the checkbox to sign in without saving the credentials.
 7. On success, client can resume a previously paused startup refresh. Add-keyword and retry-failed auth handoffs resume the original dashboard mutation once, using the app/country captured when the user first triggered the action.
 8. If that resumed mutation still returns an auth error, the client stops the automatic resume loop and leaves the user with the normal manual retry path.
 9. On failure, the same dashboard auth modal remains the single recovery surface for add-keyword, retry-failed, and startup-refresh flows.
