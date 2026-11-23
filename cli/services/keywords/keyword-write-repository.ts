@@ -12,6 +12,7 @@ import {
   insertAppKeywordPositionHistoryPoints,
   pruneAppKeywordPositionHistoryBefore,
 } from "../../db/app-keyword-position-history";
+import { getDb } from "../../db/store";
 import { getMetadataValue, setMetadataValue } from "../../db/metadata";
 import {
   computeOrderExpiryIso,
@@ -97,65 +98,68 @@ export class KeywordWriteRepository {
       position: number;
       capturedAt: string;
     }> = [];
-    const existingByNormalized = new Map(
-      getKeywords(
-        country,
-        normalizedItems.map((item) => item.normalizedKeyword)
-      ).map((keyword) => [keyword.normalizedKeyword, keyword] as const)
-    );
+    // The previous and current ranks must become visible in the same commit.
+    getDb().transaction(() => {
+      const existingByNormalized = new Map(
+        getKeywords(
+          country,
+          normalizedItems.map((item) => item.normalizedKeyword)
+        ).map((keyword) => [keyword.normalizedKeyword, keyword] as const)
+      );
 
-    for (const item of normalizedItems) {
-      const existing = existingByNormalized.get(item.normalizedKeyword);
-      const orderedIds = existing?.orderedAppIds ?? [];
-      const associations = getAssociationsForKeyword(item.keyword, country);
-      for (const assoc of associations) {
-        if (orderedIds.length > 0) {
-          const idx = orderedIds.indexOf(assoc.appId);
-          const previousPosition = idx >= 0 ? idx + 1 : 0;
-          if (previousPosition > 0) {
-            setPreviousPosition(item.keyword, country, assoc.appId, previousPosition);
+      for (const item of normalizedItems) {
+        const existing = existingByNormalized.get(item.normalizedKeyword);
+        const orderedIds = existing?.orderedAppIds ?? [];
+        const associations = getAssociationsForKeyword(item.keyword, country);
+        for (const assoc of associations) {
+          if (orderedIds.length > 0) {
+            const idx = orderedIds.indexOf(assoc.appId);
+            const previousPosition = idx >= 0 ? idx + 1 : 0;
+            if (previousPosition > 0) {
+              setPreviousPosition(item.keyword, country, assoc.appId, previousPosition);
+            }
+          }
+
+          const currentIdx = item.orderedAppIds.indexOf(assoc.appId);
+          if (currentIdx >= 0) {
+            positionHistoryPoints.push({
+              appId: assoc.appId,
+              keyword: item.keyword,
+              country,
+              position: currentIdx + 1,
+              capturedAt: item.positionCapturedAt,
+            });
           }
         }
-
-        const currentIdx = item.orderedAppIds.indexOf(assoc.appId);
-        if (currentIdx >= 0) {
-          positionHistoryPoints.push({
-            appId: assoc.appId,
-            keyword: item.keyword,
-            country,
-            position: currentIdx + 1,
-            capturedAt: item.positionCapturedAt,
-          });
-        }
       }
-    }
 
-    upsertKeywords(
-      country,
-      normalizedItems.map((item) => ({
-        keyword: item.keyword,
-        normalizedKeyword: item.normalizedKeyword,
-        popularity: item.popularity,
-        difficultyScore: item.difficultyScore,
-        minDifficultyScore: item.minDifficultyScore,
-        isBrandKeyword: item.isBrandKeyword ?? null,
-        appCount: item.appCount,
-        keywordMatch: item.keywordMatch,
-        orderedAppIds: item.orderedAppIds,
-        createdAt: item.createdAt,
-        updatedAt: item.updatedAt,
-        orderExpiresAt: item.orderExpiresAt ?? computeOrderExpiryIso(),
-        popularityExpiresAt:
-          item.popularityExpiresAt ??
-          existingByNormalized.get(item.normalizedKeyword)?.popularityExpiresAt ??
-          computePopularityExpiryIso(),
-      }))
-    );
+      upsertKeywords(
+        country,
+        normalizedItems.map((item) => ({
+          keyword: item.keyword,
+          normalizedKeyword: item.normalizedKeyword,
+          popularity: item.popularity,
+          difficultyScore: item.difficultyScore,
+          minDifficultyScore: item.minDifficultyScore,
+          isBrandKeyword: item.isBrandKeyword ?? null,
+          appCount: item.appCount,
+          keywordMatch: item.keywordMatch,
+          orderedAppIds: item.orderedAppIds,
+          createdAt: item.createdAt,
+          updatedAt: item.updatedAt,
+          orderExpiresAt: item.orderExpiresAt ?? computeOrderExpiryIso(),
+          popularityExpiresAt:
+            item.popularityExpiresAt ??
+            existingByNormalized.get(item.normalizedKeyword)?.popularityExpiresAt ??
+            computePopularityExpiryIso(),
+        }))
+      );
 
-    if (positionHistoryPoints.length > 0) {
-      insertAppKeywordPositionHistoryPoints(positionHistoryPoints);
-      maybePrunePositionHistory(now);
-    }
+      if (positionHistoryPoints.length > 0) {
+        insertAppKeywordPositionHistoryPoints(positionHistoryPoints);
+      }
+    }).immediate();
+    if (positionHistoryPoints.length > 0) maybePrunePositionHistory(now);
   }
 
   upsertPopularityOnly(

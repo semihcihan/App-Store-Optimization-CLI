@@ -5,6 +5,14 @@ import { keywordPipelineService } from "../services/keywords/keyword-pipeline-se
 import { createServerRequestHandler } from "./server";
 import { logger } from "../utils/logger";
 
+jest.mock("./dashboard-db", () => ({
+  withDashboardDbWrites: (_background: boolean, operation: () => unknown) => operation(),
+  runDashboardDbTask: async (name: string, args: unknown[]) =>
+    jest.requireActual<{
+      executeDashboardDbTask: (name: string, args: unknown[]) => unknown;
+    }>("./dashboard-db-tasks").executeDashboardDbTask(name, args),
+}));
+
 jest.mock("../db/owned-apps", () => ({
   getOwnedAppById: jest.fn(() => null),
   listOwnedApps: jest.fn(() => []),
@@ -164,7 +172,7 @@ describe("dashboard server keyword add flow", () => {
       items: [],
       failedKeywords: [],
     });
-    mockPersistBackgroundEnrichmentCrashFailures.mockImplementation(() => {});
+    mockPersistBackgroundEnrichmentCrashFailures.mockResolvedValue(undefined);
     mockRefreshOrder.mockResolvedValue([]);
     mockRetryFailed.mockResolvedValue({
       retriedCount: 0,

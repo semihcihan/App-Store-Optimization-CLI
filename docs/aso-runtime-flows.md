@@ -160,6 +160,13 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
 9. On failure, the same dashboard auth modal remains the single recovery surface for add-keyword, retry-failed, and startup-refresh flows.
 10. While add-keyword or retry-failed reauth is auto-starting or silently in progress, the dashboard keeps the related keyword action in a visible loading state until a prompt, failure, or success resolves the auth handoff.
 
+## Dashboard database access
+
+- Keyword pages read counts, rows, and app associations in one SQLite snapshot. The dashboard prepares the JSON on the same worker after releasing the snapshot.
+- Startup candidate discovery uses its own read connection. A page request can complete while discovery runs, and both readers can see committed data while a writer waits for a shared SQLite file.
+- Dashboard writes use a bounded queue that gives waiting user actions priority over background work. Writes keep their original app, country, and keyword arguments. Database-backed API requests can return a retryable busy response when the queue is full or a lock times out.
+- Keyword metrics, previous positions, and new history points commit together. The CLI and dashboard continue to share the same database in WAL mode.
+
 ## Flow D: Startup Background Refresh
 1. Dashboard refresh settings are persisted in local ASO config:
    - `refreshMode="startup"` starts refresh after dashboard boot/setup.
@@ -175,7 +182,7 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
    - Auth-required failures skip retry and stop remaining startup batches for that run.
 4. Publish refresh status via `GET /api/aso/refresh-status`, including whether the failure requires Search Ads reauthentication.
 5. Allow explicit refresh via `POST /api/aso/refresh/start`; this is the shared trigger for manual refresh and retry/resume.
-6. Allow stop requests via `POST /api/aso/refresh/stop`; the manager stops at the next batch boundary and marks the run stopped unless an in-flight batch fails with auth-required state, which remains failed for reauthentication recovery.
+6. Allow stop requests via `POST /api/aso/refresh/stop`. A stop during candidate discovery prevents the first batch from starting. An active batch can finish before the manager marks the run stopped. If that batch requires reauthentication, the run is marked failed so the dashboard can recover it.
 7. If auth is required, the dashboard auto-starts the same reauthentication flow used by add-keyword once; silent session reuse stays invisible, while browser prompt steps/failure states surface through the shared auth modal.
 8. While refresh is paused on `requiresReauthentication=true`, dashboard keyword mutations (`Add Keywords`, `Retry Failed`) stay disabled until reauthentication succeeds.
 

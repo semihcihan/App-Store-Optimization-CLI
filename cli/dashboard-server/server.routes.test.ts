@@ -46,6 +46,14 @@ import {
 
 let mockAsoConfig: Record<string, unknown> = {};
 
+jest.mock("./dashboard-db", () => ({
+  withDashboardDbWrites: (_background: boolean, operation: () => unknown) => operation(),
+  runDashboardDbTask: async (name: string, args: unknown[]) =>
+    jest.requireActual<{
+      executeDashboardDbTask: (name: string, args: unknown[]) => unknown;
+    }>("./dashboard-db-tasks").executeDashboardDbTask(name, args),
+}));
+
 jest.mock("../services/runtime/version-check-service", () => ({
   getPackageUpdateStatus: jest.fn(),
 }));
@@ -262,6 +270,7 @@ function createPagedKeywordDbMock(params: {
     params.associations ?? [],
   ];
   return {
+    transaction: (operation: () => unknown) => operation,
     prepare: jest.fn((_: string) => ({
       get: jest.fn(() => getResponses.shift()),
       all: jest.fn(() => allResponses.shift() ?? []),
@@ -311,6 +320,7 @@ describe("dashboard server routes", () => {
     jest.clearAllMocks();
     mockAsoConfig = {};
     mockGetDb.mockReturnValue({
+      transaction: (operation: () => unknown) => operation,
       prepare: jest.fn(() => ({
         get: jest.fn(() => undefined),
         all: jest.fn(() => []),

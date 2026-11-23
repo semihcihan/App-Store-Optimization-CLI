@@ -7,6 +7,7 @@ const { dirname, join, resolve } = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const { parseArgs } = require("node:util");
 const esbuild = require("esbuild");
+const Database = require("better-sqlite3");
 const { chromium } = require("playwright");
 
 const root = resolve(__dirname, "..");
@@ -47,6 +48,7 @@ async function buildFixture(directory) {
   await esbuild.build({
     entryPoints: {
       server: join(__dirname, "dashboard-perf-server.js"),
+      "dashboard-db-worker": join(root, "cli/dashboard-server/dashboard-db-worker.ts"),
       "aso-auth-proof-worker": join(
         root,
         "cli/services/auth/aso-auth-proof-worker.js"
@@ -130,12 +132,13 @@ function startFixture(entry, home, size, scenario, trial) {
   };
 }
 
-async function request(origin, path, method = "GET") {
+async function request(origin, path, method = "GET", json) {
   const started = performance.now();
   const res = await fetch(origin + path, {
     method,
     // A server stall can outlast the idle lifetime of a pooled connection.
-    headers: { Connection: "close" },
+    headers: { Connection: "close", ...(json && { "Content-Type": "application/json" }) },
+    ...(json && { body: JSON.stringify(json) }),
     signal: AbortSignal.timeout(timeoutMs),
   });
   const body = await res.text();
@@ -283,6 +286,48 @@ async function keywordPage(origin, size, appId, page, filter = "") {
   return { durationMs: ms, bytes };
 }
 
+async function editDuringExternalWrite(origin, dbPath) {
+  // The benchmark and dashboard are separate processes sharing the same WAL database.
+  const db = new Database(dbPath, { fileMustExist: true });
+  const keyword = "fixture-000000";
+  const notes = "Saved while another process held the writer lock";
+  let write;
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    db.prepare(`
+      UPDATE app_keywords SET notes = 'external writer'
+      WHERE app_id = ? AND country = 'US' AND keyword = ?
+    `).run(ownedId, keyword);
+    let saved = false;
+    write = request(origin, "/api/aso/keywords/notes", "PATCH", {
+      appId: "research", country: "US", keyword, notes,
+    }).then((response) => {
+      saved = true;
+      return response;
+    });
+    // Observe early failures immediately, then await the request after unlocking.
+    void write.catch(() => {});
+    await delay(50);
+    const [{ data }] = await Promise.all([
+      request(origin, `/api/aso/keywords?appId=${ownedId}&country=US&keyword=${keyword}`),
+      request(origin, "/api/aso/auth/status"),
+    ]);
+    assert.equal(data.items[0].notes, "", "Page should see the committed snapshot");
+    assert.equal(saved, false, "Dashboard write must wait for the external writer");
+    db.exec("COMMIT");
+    const response = await write;
+    assert.equal(response.data.notes, notes);
+    const readNote = db.prepare("SELECT notes FROM app_keywords WHERE app_id = ? AND country = 'US' AND keyword = ?");
+    assert.equal(readNote.get(ownedId, keyword).notes, "external writer");
+    assert.equal(readNote.get("research", keyword).notes, notes);
+    return { durationMs: response.ms };
+  } finally {
+    if (db.inTransaction) db.exec("ROLLBACK");
+    db.close();
+    await write?.catch(() => {});
+  }
+}
+
 async function waitForStatus(origin, route, test) {
   const deadline = performance.now() + timeoutMs;
   while (performance.now() < deadline) {
@@ -382,6 +427,10 @@ async function runFixture(browser, entry, size, scenario, trial, record) {
           "&sortBy=rank&sortDir=asc&maxRank=50"
         )
       )
+    );
+    record(
+      "api/during-external-write",
+      await measure(fixture, origin, () => editDuringExternalWrite(origin, join(home, "fixture.sqlite")))
     );
     const addRequests = [];
     page.on("request", (req) => {

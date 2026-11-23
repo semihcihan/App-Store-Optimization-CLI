@@ -1,15 +1,6 @@
 import * as http from "http";
-import {
-  deleteOwnedAppById,
-  getOwnedAppById,
-  upsertOwnedApps,
-  upsertOwnedAppSnapshots,
-} from "../db/owned-apps";
-import { deleteAppKeywordsByAppId } from "../db/app-keywords";
-import {
-  DEFAULT_RESEARCH_APP_ID,
-  DEFAULT_RESEARCH_APP_NAME,
-} from "../shared/aso-research";
+import { runDashboardDbTask } from "./dashboard-db";
+import { DEFAULT_RESEARCH_APP_ID } from "../shared/aso-research";
 import type { OwnedAppSnapshot } from "./owned-app-details";
 
 type ManualAppAddRequest =
@@ -67,34 +58,6 @@ function slugifyResearchName(name: string): string {
   return base || "research";
 }
 
-function nextResearchAppId(slug: string): string {
-  const baseId = `research:${slug}`;
-  if (!getOwnedAppById(baseId)) {
-    return baseId;
-  }
-  let suffix = 2;
-  while (true) {
-    const candidate = `${baseId}-${suffix}`;
-    if (!getOwnedAppById(candidate)) {
-      return candidate;
-    }
-    suffix += 1;
-  }
-}
-
-export function ensureDefaultResearchAppExists(): void {
-  if (getOwnedAppById(DEFAULT_RESEARCH_APP_ID)) {
-    return;
-  }
-  upsertOwnedApps([
-    {
-      id: DEFAULT_RESEARCH_APP_ID,
-      kind: "research",
-      name: DEFAULT_RESEARCH_APP_NAME,
-    },
-  ]);
-}
-
 export function createAppsHandlers(deps: CreateAppsHandlersDeps) {
   async function handleApiAppsPost(
     req: http.IncomingMessage,
@@ -123,12 +86,12 @@ export function createAppsHandlers(deps: CreateAppsHandlersDeps) {
       }
 
       const country = deps.hydrationCountry;
-      upsertOwnedApps([{ id: appId, kind: "owned", name: appId }]);
+      await runDashboardDbTask("upsertOwnedApps", [[{ id: appId, kind: "owned", name: appId }]]);
       let hydratedName = appId;
       try {
         const snapshots = await deps.fetchOwnedAppSnapshotsFromApi(country, [appId]);
         if (snapshots.length > 0) {
-          upsertOwnedAppSnapshots(country, snapshots);
+          await runDashboardDbTask("upsertOwnedAppSnapshots", [country, snapshots]);
           const first = snapshots[0];
           if (first?.name?.trim()) {
             hydratedName = first.name.trim();
@@ -161,9 +124,7 @@ export function createAppsHandlers(deps: CreateAppsHandlersDeps) {
     }
 
     const slug = slugifyResearchName(name);
-    ensureDefaultResearchAppExists();
-    const id = nextResearchAppId(slug);
-    upsertOwnedApps([{ id, kind: "research", name }]);
+    const id = await runDashboardDbTask("createResearchApp", [slug, name]);
     deps.sendJson(res, 201, {
       success: true,
       data: {
@@ -198,15 +159,8 @@ export function createAppsHandlers(deps: CreateAppsHandlersDeps) {
       return;
     }
 
-    const existing = getOwnedAppById(appId, deps.hydrationCountry);
-    if (!existing) {
-      deps.sendApiError(res, 404, "NOT_FOUND", "App not found.");
-      return;
-    }
-
-    const removedKeywordCount = deleteAppKeywordsByAppId(appId);
-    const removedAppCount = deleteOwnedAppById(appId);
-    if (removedAppCount === 0) {
+    const removedKeywordCount = await runDashboardDbTask("deleteApp", [appId, deps.hydrationCountry]);
+    if (removedKeywordCount === null) {
       deps.sendApiError(res, 404, "NOT_FOUND", "App not found.");
       return;
     }

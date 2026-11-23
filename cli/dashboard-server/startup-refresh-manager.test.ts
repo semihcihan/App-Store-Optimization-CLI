@@ -58,6 +58,30 @@ async function waitForManagerToFinish(
   }
 }
 
+function createManagerForFixtures({
+  listKeywords,
+  listAppKeywords,
+  listAssociatedAppIds,
+  listOrderRelevantAppIds,
+  ...deps
+}: Omit<Parameters<typeof createStartupRefreshManager>[0], "loadCandidates"> & {
+  listKeywords: (country: string) => StoredAsoKeyword[];
+  listAppKeywords: (country: string) => StoredAppKeyword[];
+  listAssociatedAppIds: () => Set<string>;
+  listOrderRelevantAppIds: () => Set<string>;
+}) {
+  return createStartupRefreshManager({
+    ...deps,
+    loadCandidates: async (country, nowMs) => selectKeywordRefreshCandidates({
+      keywords: listKeywords(country),
+      appKeywords: listAppKeywords(country),
+      associatedAppIds: listAssociatedAppIds(),
+      orderRelevantAppIds: listOrderRelevantAppIds(),
+      nowMs,
+    }),
+  });
+}
+
 describe("startup-refresh-manager", () => {
   it("does not select research-only keywords for order-stale refresh", () => {
     const now = Date.parse("2026-03-07T00:00:00.000Z");
@@ -147,7 +171,7 @@ describe("startup-refresh-manager", () => {
     const enrichCalls: KeywordRefreshItem[][] = [];
     const errors: unknown[] = [];
 
-    const manager = createStartupRefreshManager({
+    const manager = createManagerForFixtures({
       country: "US",
       listKeywords: () => [
         buildKeyword({
@@ -204,6 +228,28 @@ describe("startup-refresh-manager", () => {
     expect(errors).toHaveLength(0);
   });
 
+  it("does not start a batch when stopped during candidate discovery", async () => {
+    let finishDiscovery!: (items: KeywordRefreshItem[]) => void;
+    const discovery = new Promise<KeywordRefreshItem[]>((resolve) => {
+      finishDiscovery = resolve;
+    });
+    const enrichKeywords = jest.fn(async () => []);
+    const manager = createStartupRefreshManager({
+      country: "US",
+      loadCandidates: () => discovery,
+      enrichKeywords,
+      isForegroundBusy: () => false,
+    });
+
+    manager.start();
+    expect(manager.getState().status).toBe("running");
+    manager.stop();
+    finishDiscovery([{ keyword: "term", popularity: 10 }]);
+    await waitForManagerToFinish(manager);
+    expect(manager.getState()).toMatchObject({ status: "stopped", stopRequested: false });
+    expect(enrichKeywords).not.toHaveBeenCalled();
+  });
+
   it("stops refresh at the next batch boundary", async () => {
     const enrichCalls: KeywordRefreshItem[][] = [];
     let releaseBatch = () => {};
@@ -212,7 +258,7 @@ describe("startup-refresh-manager", () => {
     });
 
     let manager!: ReturnType<typeof createStartupRefreshManager>;
-    manager = createStartupRefreshManager({
+    manager = createManagerForFixtures({
       country: "US",
       listKeywords: () => [
         buildKeyword({
@@ -265,7 +311,7 @@ describe("startup-refresh-manager", () => {
       rejectBatch = reject;
     });
 
-    const manager = createStartupRefreshManager({
+    const manager = createManagerForFixtures({
       country: "US",
       listKeywords: () => [
         buildKeyword({
@@ -303,7 +349,7 @@ describe("startup-refresh-manager", () => {
   it("marks batch failed when retry also fails", async () => {
     const errors: unknown[] = [];
 
-    const manager = createStartupRefreshManager({
+    const manager = createManagerForFixtures({
       country: "US",
       listKeywords: () => [
         buildKeyword({
@@ -343,7 +389,7 @@ describe("startup-refresh-manager", () => {
   it("does not retry deterministic non-transient batch failures", async () => {
     let enrichCalls = 0;
 
-    const manager = createStartupRefreshManager({
+    const manager = createManagerForFixtures({
       country: "US",
       listKeywords: () => [
         buildKeyword({
@@ -378,7 +424,7 @@ describe("startup-refresh-manager", () => {
   it("marks auth-required failures and allows restart after failure", async () => {
     let attempt = 0;
 
-    const manager = createStartupRefreshManager({
+    const manager = createManagerForFixtures({
       country: "US",
       listKeywords: () => [
         buildKeyword({
@@ -433,7 +479,7 @@ describe("startup-refresh-manager", () => {
   it("stops startup refresh after first auth-required batch failure", async () => {
     let attempt = 0;
 
-    const manager = createStartupRefreshManager({
+    const manager = createManagerForFixtures({
       country: "US",
       listKeywords: () => [
         buildKeyword({
@@ -489,7 +535,7 @@ describe("startup-refresh-manager", () => {
   it("does not retry exhausted all-keywords-failed batches", async () => {
     let enrichCalls = 0;
 
-    const manager = createStartupRefreshManager({
+    const manager = createManagerForFixtures({
       country: "US",
       listKeywords: () => [
         buildKeyword({

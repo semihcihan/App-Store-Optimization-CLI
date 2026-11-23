@@ -716,7 +716,7 @@ class AsoAuthHttpClient {
         ? new URL(finalUrl, requestUrl ?? undefined)
         : requestUrl;
       const cooldown = responseUrl
-        ? recordAppleRetryAfter(
+        ? await recordAppleRetryAfter(
           `auth:${responseUrl.host}`,
           response.status,
           response.headers as Record<string, unknown>

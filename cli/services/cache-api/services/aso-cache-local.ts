@@ -21,7 +21,7 @@ import {
   isStoredKeywordCacheHit,
 } from "../../../shared/aso-keyword-validity";
 import type { KeywordMatchType } from "../../../shared/aso-keyword-match";
-import { keywordWriteRepository } from "../../keywords/keyword-write-repository";
+import { writeKeywordData } from "../../../db/write-dispatch";
 import { normalizeCountry } from "../../../domain/keywords/policy";
 
 function isFiniteFutureIso(iso: string | undefined, nowMs: number): boolean {
@@ -89,7 +89,8 @@ export class LocalAsoCacheRepository implements AsoCacheRepository {
       ...item,
       normalizedKeyword: normalizeKeyword(item.keyword),
     }));
-    keywordWriteRepository.upsertKeywordItems(
+    await writeKeywordData(
+      "upsertKeywordItems",
       country,
       normalizedItems.map((item) => ({
         keyword: item.keyword,
@@ -105,7 +106,8 @@ export class LocalAsoCacheRepository implements AsoCacheRepository {
     );
 
     if (params.appDocs && params.appDocs.length > 0) {
-      keywordWriteRepository.upsertCompetitorDocs(
+      await writeKeywordData(
+        "upsertCompetitorDocs",
         country,
         params.appDocs.map((app) => ({
           appId: app.appId,

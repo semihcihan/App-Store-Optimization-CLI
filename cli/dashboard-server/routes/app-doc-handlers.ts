@@ -1,8 +1,8 @@
+import { runDashboardDbTask } from "../dashboard-db";
 import * as http from "http";
 import { getKeyword } from "../../db/aso-keywords";
 import {
   getCompetitorAppDocs,
-  upsertCompetitorAppDocs,
 } from "../../db/aso-apps";
 import {
   getAsoAppDocsLocal,
@@ -22,7 +22,6 @@ import {
 } from "../../services/sensortower/sensortower-app-service";
 import {
   getSensorTowerAppMetrics,
-  upsertSensorTowerAppMetrics,
 } from "../../db/sensor-tower-app-metrics";
 
 const ASO_APP_DOCS_MAX_BATCH_SIZE = 50;
@@ -268,7 +267,7 @@ export function createAppDocHandlers(deps: AsoRouteDeps) {
       try {
         const fetchedDocs = await fetchAsoAppDocsFromApi(country, missingIds);
         if (fetchedDocs.length > 0) {
-          upsertCompetitorAppDocs(
+          await runDashboardDbTask("upsertCompetitorAppDocs", [
             country,
             fetchedDocs.map((doc) => {
               const merged = mergeHydratedCompetitorDoc(cachedById.get(doc.appId), {
@@ -289,8 +288,8 @@ export function createAppDocHandlers(deps: AsoRouteDeps) {
                 iconArtwork: merged.iconArtwork,
                 expiresAt: merged.expiresAt,
               };
-            })
-          );
+            }),
+          ]);
         }
         appDocs = getCompetitorAppDocs(country, topIds);
       } catch (err) {
@@ -368,7 +367,7 @@ export function createAppDocHandlers(deps: AsoRouteDeps) {
         );
         if (completeMetrics.length > 0) {
           try {
-            upsertSensorTowerAppMetrics(completeMetrics);
+            await runDashboardDbTask("upsertSensorTowerAppMetrics", [completeMetrics]);
           } catch (error) {
             deps.reportDashboardError(error, {
               method: "GET",
@@ -429,10 +428,10 @@ export function createAppDocHandlers(deps: AsoRouteDeps) {
     }
 
     return fetchAsoAppDocsFromApi(country, staleIds, { forceLookup: true })
-      .then((lookupDocs) => {
+      .then(async (lookupDocs) => {
         if (lookupDocs.length > 0) {
           const cachedById = new Map(docs.map((doc) => [doc.appId, doc]));
-          upsertCompetitorAppDocs(
+          await runDashboardDbTask("upsertCompetitorAppDocs", [
             country,
             lookupDocs.map((doc) => {
               const merged = mergeHydratedCompetitorDoc(cachedById.get(doc.appId), {
@@ -453,8 +452,8 @@ export function createAppDocHandlers(deps: AsoRouteDeps) {
                 iconArtwork: merged.iconArtwork,
                 expiresAt: merged.expiresAt,
               };
-            })
-          );
+            }),
+          ]);
         }
         const merged = getCompetitorAppDocs(country, ids);
         deps.sendJson(res, 200, { success: true, data: merged });

@@ -8,6 +8,7 @@ export type DashboardErrorCode =
   | "PRIMARY_APP_ID_RECONFIGURE_REQUIRED"
   | "AUTHORIZATION_FAILED"
   | "RATE_LIMITED"
+  | "DASHBOARD_DB_BUSY"
   | "REQUEST_TIMEOUT"
   | "NETWORK_ERROR"
   | "NOT_FOUND"
@@ -29,6 +30,13 @@ export function mapToDashboardUserSafeError(
 ): DashboardUserSafeError {
   const rawMessage = error instanceof Error ? error.message : String(error ?? "");
   const lower = rawMessage.toLowerCase();
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === "DASHBOARD_DB_BUSY" || (typeof code === "string" && code.startsWith("SQLITE_BUSY"))) {
+    return {
+      errorCode: "DASHBOARD_DB_BUSY",
+      message: "The dashboard database is busy. Retry in a moment.",
+    };
+  }
 
   if (lower.includes("apple credentials")) {
     return {
@@ -108,6 +116,7 @@ export function statusForDashboardErrorCode(errorCode: DashboardErrorCode): numb
   if (errorCode === "NOT_FOUND") return 404;
   if (errorCode === "AUTH_IN_PROGRESS") return 409;
   if (errorCode === "RATE_LIMITED") return 429;
+  if (errorCode === "DASHBOARD_DB_BUSY") return 503;
   return 500;
 }
 

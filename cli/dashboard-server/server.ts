@@ -1,16 +1,13 @@
 import * as http from "http";
 import * as path from "path";
 import { logger } from "../utils/logger";
+import { getOwnedAppById, listOwnedApps } from "../db/owned-apps";
+import { useInitializedDatabase } from "../db/store";
 import {
-  listOwnedAppIdsByKind,
-  listOwnedApps,
-  upsertOwnedAppSnapshots,
-} from "../db/owned-apps";
-import { listKeywords } from "../db/aso-keywords";
-import {
-  listAllAppKeywords,
-  getAppLastKeywordAddedAtMap,
-} from "../db/app-keywords";
+  initializeDashboardDatabase,
+  runDashboardDbTask,
+  withDashboardDbWrites,
+} from "./dashboard-db";
 import {
   keywordPipelineService,
 } from "../services/keywords/keyword-pipeline-service";
@@ -51,11 +48,9 @@ import {
 } from "./static-files";
 import { createDashboardAuthStateManager } from "./auth-state";
 import { createDashboardSetupStateManager } from "./setup-state";
-import {
-  createAppsHandlers,
-  ensureDefaultResearchAppExists,
-} from "./apps-handler";
+import { createAppsHandlers } from "./apps-handler";
 import { fetchOwnedAppSnapshotsFromApi } from "./owned-app-details";
+import { DEFAULT_RESEARCH_APP_ID } from "../shared/aso-research";
 import { ASO_ENV } from "../shared/aso-env";
 import { getPackageUpdateStatus } from "../services/runtime/version-check-service";
 import {
@@ -143,19 +138,14 @@ function runAsForegroundMutationSync(operation: () => void): void {
 
 const startupRefreshManager = createStartupRefreshManager({
   country: DEFAULT_ASO_COUNTRY,
-  listKeywords,
-  listAppKeywords: listAllAppKeywords,
-  listAssociatedAppIds: () => {
-    const settings = readDashboardSettings();
-    const appIds = listOwnedAppIdsByKind("owned");
-    if (settings.includeResearchAppsInKeywordRefresh) {
-      appIds.push(...listOwnedAppIdsByKind("research"));
-    }
-    return new Set(appIds);
-  },
-  listOrderRelevantAppIds: () => new Set(listOwnedAppIdsByKind("owned")),
+  loadCandidates: (country, nowMs) =>
+    runDashboardDbTask("refreshCandidates", [
+      country,
+      readDashboardSettings().includeResearchAppsInKeywordRefresh,
+      nowMs,
+    ]),
   enrichKeywords: (country, items) =>
-    keywordPipelineService.refreshStartup(country, items),
+    withDashboardDbWrites(true, () => keywordPipelineService.refreshStartup(country, items)),
   isForegroundBusy: () => foregroundMutationCount > 0,
   reportError: (error, metadata) => {
     reportDashboardError(error, {
@@ -198,11 +188,13 @@ const dashboardAuthStateManager = createDashboardAuthStateManager({
 const dashboardSetupStateManager = createDashboardSetupStateManager({
   isSetupRequired: () => getConfiguredAsoAdamId() == null,
   resolvePrimaryAppId: (options) =>
-    resolveAsoAdamId({
-      allowPrompt: true,
-      forcePrompt: options?.forcePrompt,
-      promptHandler: options?.promptHandler,
-    }),
+    withDashboardDbWrites(false, () =>
+      resolveAsoAdamId({
+        allowPrompt: true,
+        forcePrompt: options?.forcePrompt,
+        promptHandler: options?.promptHandler,
+      })
+    ),
   onResolved: () => {
     startConfiguredKeywordRefresh();
   },
@@ -487,7 +479,20 @@ const asoRouteHandlers = createAsoRouteHandlers({
   isTruthyQueryParam,
 });
 
-export function createServerRequestHandler(): http.RequestListener {
+let databaseReady: Promise<void> | undefined;
+function prepareDashboardDatabase(): Promise<void> {
+  databaseReady ??= initializeDashboardDatabase()
+    .then(() => useInitializedDatabase({ readonly: true, timeout: 0 }))
+    .catch((error) => {
+      databaseReady = undefined;
+      throw error;
+    });
+  return databaseReady;
+}
+
+export function createServerRequestHandler(
+  prepareDatabase?: () => Promise<void>
+): http.RequestListener {
   return async (req, res) => {
     const url = req.url ?? "/";
     const [pathname] = url.split("?");
@@ -519,8 +524,21 @@ export function createServerRequestHandler(): http.RequestListener {
         return;
       }
 
+      if (prepareDatabase && (
+        pathname === "/api/apps" ||
+        (pathname.startsWith("/api/aso/") &&
+          pathname !== "/api/aso/auth/status" &&
+          !(req.method === "GET" && pathname === "/api/aso/keywords") &&
+          !pathname.startsWith("/api/aso/refresh/") &&
+          pathname !== "/api/aso/refresh-status")
+      )) {
+        await prepareDatabase();
+      }
+
       if (req.method === "GET" && pathname === "/api/apps") {
-        ensureDefaultResearchAppExists();
+        if (!getOwnedAppById(DEFAULT_RESEARCH_APP_ID)) {
+          await runDashboardDbTask("ensureDefaultResearchAppExists", []);
+        }
         let apps = listOwnedApps(DEFAULT_APP_DOCS_HYDRATION_COUNTRY);
         const nowMs = Date.now();
         const refreshMaxAgeMs = ASO_ENV.ownedAppDocRefreshMaxAgeMs;
@@ -542,7 +560,11 @@ export function createServerRequestHandler(): http.RequestListener {
               staleOwnedAppIds
             );
             if (snapshots.length > 0) {
-              upsertOwnedAppSnapshots(DEFAULT_APP_DOCS_HYDRATION_COUNTRY, snapshots);
+              await runDashboardDbTask(
+                "upsertOwnedAppSnapshots",
+                [DEFAULT_APP_DOCS_HYDRATION_COUNTRY, snapshots],
+                { background: true }
+              );
             }
             apps = listOwnedApps(DEFAULT_APP_DOCS_HYDRATION_COUNTRY);
           } catch (error) {
@@ -554,7 +576,7 @@ export function createServerRequestHandler(): http.RequestListener {
             });
           }
         }
-        const appLastAddedAt = getAppLastKeywordAddedAtMap(DEFAULT_ASO_COUNTRY);
+        const appLastAddedAt = await runDashboardDbTask("lastKeywordAddedAt", [DEFAULT_ASO_COUNTRY]);
         const payload = apps
           .map((app) => ({
             id: app.id,
@@ -665,7 +687,7 @@ export function createServerRequestHandler(): http.RequestListener {
       }
 
       if (req.method === "GET" && pathname === "/api/aso/keywords") {
-        asoRouteHandlers.handleApiAsoKeywordsGet(res, query);
+        await asoRouteHandlers.handleApiAsoKeywordsGet(res, query);
         return;
       }
 
@@ -748,14 +770,14 @@ export function createServerRequestHandler(): http.RequestListener {
         method: req.method,
         path: pathname,
       });
-      if (res.writableEnded) return;
+      if (res.writableEnded || res.destroyed) return;
       if (pathname.startsWith("/api/")) {
-        sendApiError(
-          res,
-          500,
-          "INTERNAL_ERROR",
-          "Internal server error."
-        );
+        const publicError = toUserSafeError(error, "Internal server error.");
+        if (publicError.errorCode === "DASHBOARD_DB_BUSY") {
+          sendApiError(res, 503, publicError.errorCode, publicError.message);
+        } else {
+          sendApiError(res, 500, "INTERNAL_ERROR", "Internal server error.");
+        }
         return;
       }
       res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
@@ -765,7 +787,10 @@ export function createServerRequestHandler(): http.RequestListener {
 }
 
 export function createServer(): http.Server {
-  return http.createServer(createServerRequestHandler());
+  const handle = createServerRequestHandler(prepareDashboardDatabase);
+  return http.createServer((req, res) =>
+    withDashboardDbWrites(false, () => handle(req, res))
+  );
 }
 
 export function startDashboard(openBrowser: boolean = true): Promise<never> {
@@ -825,11 +850,18 @@ export function startDashboard(openBrowser: boolean = true): Promise<never> {
         activePort
       );
       if (exposureWarning) logger.warn(exposureWarning);
-      if (getConfiguredAsoAdamId()) {
-        startConfiguredKeywordRefresh();
-      } else {
-        dashboardSetupStateManager.start();
-      }
+      void prepareDashboardDatabase()
+        .then(() => {
+          if (getConfiguredAsoAdamId()) {
+            startConfiguredKeywordRefresh();
+          } else {
+            dashboardSetupStateManager.start();
+          }
+        })
+        .catch((error) => {
+          reportDashboardError(error, { context: "dashboard-database-init" });
+          logger.error("Dashboard could not open its database. Check the database and retry.");
+        });
       if (openBrowser) {
         const launchUrl = getDashboardBrowserUrl(dashboardHost, activePort);
         try {

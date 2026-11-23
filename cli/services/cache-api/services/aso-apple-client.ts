@@ -110,7 +110,7 @@ export async function asoAppleGet<T = unknown>(
       const retryable = shouldRetry(axiosError);
       const statusCode = axiosError.response?.status;
       const headers = axiosError.response?.headers as Record<string, unknown> | undefined;
-      const cooldown = recordAppleRetryAfter(cooldownScope, statusCode, headers);
+      const cooldown = await recordAppleRetryAfter(cooldownScope, statusCode, headers);
       const waitedMs = cooldown
         ? Math.max(0, cooldown.retryAt - Date.now())
         : getRetryDelayMs({

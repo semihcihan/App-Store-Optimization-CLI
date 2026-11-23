@@ -3,6 +3,15 @@ import * as path from "path";
 import Database from "better-sqlite3";
 import { ASO_ENV } from "../shared/aso-env";
 let db: Database.Database | null = null;
+let initializedOptions: { readonly?: boolean; timeout?: number } | undefined;
+
+export function useInitializedDatabase(options: { readonly?: boolean; timeout?: number }): void {
+  initializedOptions = options;
+  if (db && options.timeout !== undefined) {
+    db.pragma(`busy_timeout = ${options.timeout}`);
+  }
+  if (db && options.readonly) db.pragma("query_only = ON");
+}
 
 function ensureAppKeywordFavoriteColumn(database: Database.Database): void {
   const columns = database
@@ -156,8 +165,14 @@ function initializeDatabase(database: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_aso_keyword_failures_country_stage
       ON aso_keyword_failures(country, stage);
   `);
-  ensureAppKeywordFavoriteColumn(database);
-  ensureAppKeywordNotesColumn(database);
+  const columns = database.prepare("PRAGMA table_info(app_keywords)").all() as Array<{ name: string }>;
+  const names = new Set(columns.map((column) => column.name));
+  if (!names.has("is_favorite") || !names.has("notes")) {
+    database.transaction(() => {
+      ensureAppKeywordFavoriteColumn(database);
+      ensureAppKeywordNotesColumn(database);
+    }).immediate();
+  }
   database.exec(`
     CREATE INDEX IF NOT EXISTS idx_app_keywords_country_app_favorite
       ON app_keywords(country, app_id, is_favorite);
@@ -172,18 +187,25 @@ export function getDb(): Database.Database {
   if (db) {
     return db;
   }
-  const dbPath = ASO_ENV.dbPath;
-  const dbDir = path.dirname(dbPath);
-  if (!fs.existsSync(dbDir)) {
-    fs.mkdirSync(dbDir, { recursive: true });
+  const dbPath = getDbPath();
+  if (!initializedOptions) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const database = new Database(
+    dbPath,
+    initializedOptions && { ...initializedOptions, fileMustExist: true }
+  );
+  try {
+    if (initializedOptions) database.pragma("foreign_keys = ON");
+    else initializeDatabase(database);
+    db = database;
+    return database;
+  } catch (error) {
+    database.close();
+    throw error;
   }
-  db = new Database(dbPath);
-  initializeDatabase(db);
-  return db;
 }
 
 export function closeDbForTests(): void {
-  if (!db) return;
-  db.close();
+  db?.close();
   db = null;
+  initializedOptions = undefined;
 }

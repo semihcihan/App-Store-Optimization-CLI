@@ -6,6 +6,7 @@ const rootDir = __dirname;
 const cliBuildConfig = {
   entryPoints: {
     cli: "cli/cli.ts",
+    "dashboard-db-worker": "cli/dashboard-server/dashboard-db-worker.ts",
     "aso-auth-proof-worker": "cli/services/auth/aso-auth-proof-worker.js",
   },
   bundle: true,

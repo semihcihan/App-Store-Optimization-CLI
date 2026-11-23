@@ -1,4 +1,5 @@
 import { getMetadataValue, setMetadataValue } from "../../db/metadata";
+import { dispatchDbWrite } from "../../db/write-dispatch";
 import { ASO_ENV } from "../../shared/aso-env";
 import { promptWithCliAsoPrompt, type AsoPromptHandler } from "../prompts/aso-prompt-handler";
 import type { AsoInteractivePromptResponse } from "../../shared/aso-interactive-prompts";
@@ -27,14 +28,26 @@ export function getConfiguredAsoAdamId(): string | null {
   return getSavedAsoAdamId();
 }
 
-export function saveAsoAdamId(adamId: string): string {
+function requireValidAdamId(adamId: string): string {
   const normalized = normalizeAdamId(adamId);
   if (!normalized) {
     throw new Error(
       "Invalid Primary App ID. Please provide a numeric value, e.g. 1234567890."
     );
   }
+  return normalized;
+}
+
+export function saveAsoAdamId(adamId: string): string {
+  const normalized = requireValidAdamId(adamId);
   setMetadataValue(ASO_POPULARITY_ADAM_ID_METADATA_KEY, normalized);
+  runtimeAdamIdOverride = normalized;
+  return normalized;
+}
+
+async function saveResolvedAdamId(adamId: string): Promise<string> {
+  const normalized = requireValidAdamId(adamId);
+  await dispatchDbWrite("setMetadataValue", [ASO_POPULARITY_ADAM_ID_METADATA_KEY, normalized], setMetadataValue);
   runtimeAdamIdOverride = normalized;
   return normalized;
 }
@@ -46,7 +59,7 @@ export async function resolveAsoAdamId(options?: {
   promptHandler?: AsoPromptHandler;
 }): Promise<string> {
   if (options?.adamId != null) {
-    return saveAsoAdamId(options.adamId);
+    return saveResolvedAdamId(options.adamId);
   }
 
   const configuredAdamId = getConfiguredAsoAdamId();
@@ -82,7 +95,7 @@ export async function resolveAsoAdamId(options?: {
     throw new Error("Primary App ID prompt returned an unexpected response.");
   }
 
-  return saveAsoAdamId(promptResponse.adamId);
+  return saveResolvedAdamId(promptResponse.adamId);
 }
 
 export function resetAsoAdamIdRuntimeOverrideForTests(): void {

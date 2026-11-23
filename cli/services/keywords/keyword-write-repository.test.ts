@@ -11,6 +11,10 @@ import {
 } from "../../db/app-keyword-position-history";
 import { getMetadataValue, setMetadataValue } from "../../db/metadata";
 
+jest.mock("../../db/store", () => ({
+  getDb: () => ({ transaction: (operation: () => unknown) => ({ immediate: operation }) }),
+}));
+
 jest.mock("../../db/aso-keywords", () => ({
   getKeywords: jest.fn(() => []),
   upsertKeywords: jest.fn(),

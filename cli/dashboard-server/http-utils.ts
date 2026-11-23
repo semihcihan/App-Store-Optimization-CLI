@@ -45,11 +45,19 @@ export function sendJson(
   status: number,
   data: unknown
 ): void {
+  sendJsonBody(res, status, JSON.stringify(data));
+}
+
+export function sendJsonBody(
+  res: http.ServerResponse,
+  status: number,
+  body: string
+): void {
   res.writeHead(status, {
     "Content-Type": "application/json",
     "Cache-Control": "no-store, max-age=0",
   });
-  res.end(JSON.stringify(data));
+  res.end(body);
 }
 
 export function sendApiError(

@@ -35,7 +35,7 @@ import {
 import { normalizeAppleUpstreamError } from "../../shared/apple-upstream-error";
 import { getAsoResilienceConfig } from "../../shared/aso-resilience";
 import { withBugsnagMetadata } from "../telemetry/bugsnag-metadata";
-import { keywordWriteRepository } from "./keyword-write-repository";
+import { writeKeywordData } from "../../db/write-dispatch";
 
 export type PendingKeywordPopularityItem = {
   keyword: string;
@@ -339,16 +339,16 @@ export class KeywordPipelineService {
     };
   }
 
-  private persistEnrichmentOutcome(
+  private async persistEnrichmentOutcome(
     country: string,
     outcome: EnrichmentOutcome
-  ): void {
+  ): Promise<void> {
     if (outcome.item) {
-      keywordWriteRepository.clearFailures(country, [outcome.item.keyword]);
+      await writeKeywordData("clearFailures", country, [outcome.item.keyword]);
       return;
     }
     if (outcome.failedKeyword) {
-      keywordWriteRepository.persistFailures(country, [outcome.failedKeyword]);
+      await writeKeywordData("persistFailures", country, [outcome.failedKeyword]);
     }
   }
 
@@ -405,7 +405,7 @@ export class KeywordPipelineService {
           country,
           items[currentIndex]
         );
-        this.persistEnrichmentOutcome(country, outcome);
+        await this.persistEnrichmentOutcome(country, outcome);
         outcomes[currentIndex] = outcome;
       }
     };
@@ -502,7 +502,8 @@ export class KeywordPipelineService {
       });
       failedKeywords.push(...popularityResult.failedKeywords);
       if (fetchedPopularityItems.length > 0) {
-        keywordWriteRepository.upsertPopularityOnly(
+        await writeKeywordData(
+          "upsertPopularityOnly",
           country,
           fetchedPopularityItems
         );
@@ -567,7 +568,7 @@ export class KeywordPipelineService {
       }
     );
 
-    keywordWriteRepository.persistFailures(country, failedKeywords);
+    await writeKeywordData("persistFailures", country, failedKeywords);
 
     return {
       hits,
@@ -591,11 +592,11 @@ export class KeywordPipelineService {
     return this.buildEnrichmentResult(outcomes);
   }
 
-  persistBackgroundEnrichmentCrashFailures(
+  async persistBackgroundEnrichmentCrashFailures(
     country: string,
     items: PendingKeywordPopularityItem[],
     error: unknown
-  ): void {
+  ): Promise<void> {
     if (items.length === 0) return;
 
     const normalizedError = normalizeAppleUpstreamError({
@@ -619,7 +620,8 @@ export class KeywordPipelineService {
     );
     if (unresolvedPendingKeywords.length === 0) return;
 
-    keywordWriteRepository.persistFailures(
+    await writeKeywordData(
+      "persistFailures",
       country,
       unresolvedPendingKeywords.map((keyword) => ({
         keyword,
@@ -699,7 +701,8 @@ export class KeywordPipelineService {
     }
 
     if (refreshed.length > 0) {
-      keywordWriteRepository.upsertKeywordItems(
+      await writeKeywordData(
+        "upsertKeywordItems",
         country,
         refreshed.map((item) => ({
           keyword: item.keyword,
@@ -799,7 +802,7 @@ export class KeywordPipelineService {
       ...missingPopularityFailures,
     ];
 
-    keywordWriteRepository.persistFailures(country, popularityFailures);
+    await writeKeywordData("persistFailures", country, popularityFailures);
 
     const enrichedResult = await this.enrichAndPersist(country, pendingItems);
     const items = enrichedResult.items.map(stripTimestamps);
@@ -807,8 +810,9 @@ export class KeywordPipelineService {
       ...popularityFailures,
       ...enrichedResult.failedKeywords,
     ];
-    keywordWriteRepository.persistFailures(country, failedKeywords);
-    keywordWriteRepository.clearFailures(
+    await writeKeywordData("persistFailures", country, failedKeywords);
+    await writeKeywordData(
+      "clearFailures",
       country,
       items.map((item) => item.keyword)
     );
@@ -861,8 +865,9 @@ export class KeywordPipelineService {
       ...popularityFailures,
       ...enrichedResult.failedKeywords,
     ];
-    keywordWriteRepository.persistFailures(country, failedKeywords);
-    keywordWriteRepository.clearFailures(
+    await writeKeywordData("persistFailures", country, failedKeywords);
+    await writeKeywordData(
+      "clearFailures",
       country,
       items.map((item) => item.keyword)
     );
@@ -926,7 +931,7 @@ export class KeywordPipelineService {
         ])
       );
       if (succeededKeywords.length > 0) {
-        keywordWriteRepository.clearFailures(country, succeededKeywords);
+        await writeKeywordData("clearFailures", country, succeededKeywords);
       }
     }
 

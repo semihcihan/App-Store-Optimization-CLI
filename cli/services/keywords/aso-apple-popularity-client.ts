@@ -167,7 +167,7 @@ export async function requestPopularitiesWithKwsRetry(
     }
     try {
       const response = await requestPopularitiesOnce(terms, cookieHeader, adamId);
-      const cooldown = recordAppleRetryAfter(
+      const cooldown = await recordAppleRetryAfter(
         POPULARITY_COOLDOWN_SCOPE,
         response.statusCode,
         response.headers

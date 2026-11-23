@@ -44,10 +44,7 @@ const RETRY_DELAY_MS = 500;
 
 type StartupRefreshDeps = {
   country: string;
-  listKeywords: (country: string) => StoredAsoKeyword[];
-  listAppKeywords: (country: string) => StoredAppKeyword[];
-  listAssociatedAppIds: () => Set<string>;
-  listOrderRelevantAppIds: () => Set<string>;
+  loadCandidates: (country: string, nowMs: number) => Promise<KeywordRefreshItem[]>;
   enrichKeywords: (
     country: string,
     items: KeywordRefreshItem[]
@@ -215,13 +212,8 @@ export function createStartupRefreshManager(
   };
 
   const refreshKeywordsInBatches = async (): Promise<void> => {
-    const items = selectKeywordRefreshCandidates({
-      keywords: deps.listKeywords(deps.country),
-      appKeywords: deps.listAppKeywords(deps.country),
-      associatedAppIds: deps.listAssociatedAppIds(),
-      orderRelevantAppIds: deps.listOrderRelevantAppIds(),
-      nowMs: nowMs(),
-    });
+    const items = await deps.loadCandidates(deps.country, nowMs());
+    if (stopRequested) return;
     state.counters.eligibleKeywordCount = items.length;
     if (items.length === 0) return;
 

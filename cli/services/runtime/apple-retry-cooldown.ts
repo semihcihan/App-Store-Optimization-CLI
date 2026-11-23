@@ -1,4 +1,5 @@
 import { getMetadataValue, setMetadataValue } from "../../db/metadata";
+import { dispatchDbWrite } from "../../db/write-dispatch";
 import { getDb } from "../../db/store";
 import { getAppleRetryAfterMs } from "../../shared/aso-retry-delay";
 
@@ -37,16 +38,20 @@ export function getAppleRetryCooldown(scope: string): AppleRetryCooldown | null 
   return null;
 }
 
-export function recordAppleRetryAfter(
+export async function recordAppleRetryAfter(
   scope: string,
   statusCode: number | undefined,
   headers: Record<string, unknown> | undefined
-): AppleRetryCooldown | null {
+): Promise<AppleRetryCooldown | null> {
   if (statusCode !== 429 && statusCode !== 503) return null;
   const now = Date.now();
   const delayMs = getAppleRetryAfterMs(statusCode, headers, now);
   if (delayMs == null || delayMs === 0) return null;
   const cooldown: AppleRetryCooldown = { statusCode, retryAt: now + delayMs };
+  return dispatchDbWrite("persistAppleRetryCooldown", [scope, cooldown], persistAppleRetryCooldown);
+}
+
+export function persistAppleRetryCooldown(scope: string, cooldown: AppleRetryCooldown): AppleRetryCooldown {
   return getDb().transaction(() => {
     const active = getAppleRetryCooldown(scope);
     if (active && active.retryAt >= cooldown.retryAt) return active;
