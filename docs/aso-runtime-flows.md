@@ -150,6 +150,8 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
 2. Startup-refresh auth-required failures also enter this same flow automatically once, instead of waiting for a separate explicit auth action.
 3. Client calls `POST /api/aso/auth/start`.
 4. Server runs single-flight `asoAuthService.reAuthenticate()` with a dashboard prompt handler instead of a terminal-only prompt path.
+   - SIRP and Hashcash computations run in workers with a 60-second deadline per computation. Password derivation, Keychain and optional Ruby subprocesses, and session-file I/O are asynchronous, so status and unrelated routes can respond while sign-in is working.
+   - Keychain and Ruby commands time out after 30 seconds. Refreshed cookies are published atomically before the server reports sign-in success.
 5. Client polls `GET /api/aso/auth/status` until terminal state and submits prompt answers through `POST /api/aso/auth/respond`.
 6. Shared auth service can request browser-collected credentials, Keychain-save confirmation, 2FA method choice, trusted phone choice, and verification code without duplicating auth logic.
    - The dashboard preselects **Save credentials in macOS Keychain** when Keychain is available. Clear the checkbox to sign in without saving the credentials.

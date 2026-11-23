@@ -1,7 +1,15 @@
 /** @jest-environment jsdom */
 
 import "@testing-library/jest-dom";
-import { createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { App } from "./App";
 import { DEFAULT_RESEARCH_APP_ID } from "../shared/aso-research";
 import type { PackageUpdateStatus } from "../shared/package-update";
@@ -962,6 +970,63 @@ describe("dashboard app behaviors", () => {
       expect(screen.getByText("non-brand-term")).toBeInTheDocument();
       expect(screen.getByText("unknown-term")).toBeInTheDocument();
     });
+  });
+
+  // TODO.md item 06 should turn this known failure into a regular assertion.
+  it.failing("keeps the new app's rows when an earlier app's favorite save completes", async () => {
+    let releaseFavorite!: () => void;
+    const favoriteResponseGate = new Promise<void>((resolve) => {
+      releaseFavorite = resolve;
+    });
+    const ownedId = "111";
+    const onSetFavorite = jest.fn();
+    const keyword = (name: string) => ({
+      keyword: name,
+      popularity: 65,
+      difficultyScore: 25,
+      isFavorite: false,
+    });
+    const baseFetch = buildFetchMock({
+      apps: [
+        { id: DEFAULT_RESEARCH_APP_ID, name: "Research" },
+        { id: ownedId, name: "Owned App" },
+      ],
+      keywordsByAppId: {
+        [DEFAULT_RESEARCH_APP_ID]: [keyword("shared"), keyword("research-only")],
+        [ownedId]: [keyword("shared"), keyword("owned-only")],
+      },
+      onSetFavorite,
+    });
+    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await baseFetch(input, init);
+      if (String(input) === "/api/aso/keywords/favorite") {
+        await favoriteResponseGate;
+      }
+      return response;
+    }) as typeof fetch;
+
+    render(<App />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Favorite keyword shared" })
+    );
+    expect(onSetFavorite).toHaveBeenCalledWith({
+      appId: DEFAULT_RESEARCH_APP_ID,
+      country: "US",
+      keyword: "shared",
+      isFavorite: true,
+    });
+    const ownedTab = screen.getByRole("tab", { name: /Owned App/ });
+    fireEvent.click(ownedTab);
+    await screen.findByText("owned-only");
+
+    await act(async () => {
+      releaseFavorite();
+    });
+
+    expect(ownedTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByText("owned-only")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Favorite keyword shared" })).toBeEnabled();
   });
 
   it("toggles keyword favorites and filters by favorite status", async () => {

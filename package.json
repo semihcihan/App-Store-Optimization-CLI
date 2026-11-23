@@ -19,6 +19,7 @@
     "build:watch": "node esbuild.config.js --watch",
     "watch": "npm run build:watch",
     "dashboard:build": "vite build --config cli/dashboard-ui/vite.config.ts",
+    "dashboard:perf": "node scripts/dashboard-perf.js",
     "dashboard:watch": "vite build --watch --config cli/dashboard-ui/vite.config.ts",
     "website:dev": "npm run --prefix website dev:watch",
     "website:build": "npm run --prefix website build",

@@ -4,11 +4,14 @@ const { execSync, spawn } = require("child_process");
 const rootDir = __dirname;
 
 const cliBuildConfig = {
-  entryPoints: ["cli/cli.ts"],
+  entryPoints: {
+    cli: "cli/cli.ts",
+    "aso-auth-proof-worker": "cli/services/auth/aso-auth-proof-worker.js",
+  },
   bundle: true,
   platform: "node",
   target: "node18",
-  outfile: "cli/dist/cli.js",
+  outdir: "cli/dist",
   format: "cjs",
   external: [
     "axios",

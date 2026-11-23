@@ -2,8 +2,9 @@ import axios, { type AxiosRequestConfig, type AxiosResponse } from "axios";
 import ora from "ora";
 import type { Ora } from "ora";
 import { logger } from "../../utils/logger";
-import { createHash, pbkdf2Sync, randomBytes, randomUUID } from "crypto";
-import { execFileSync } from "child_process";
+import { createHash, pbkdf2, randomUUID } from "crypto";
+import { execFile } from "child_process";
+import { promisify } from "node:util";
 import {
   asoCookieStoreService,
   type StoredCookie,
@@ -36,6 +37,7 @@ import {
 } from "../prompts/aso-prompt-handler";
 import { isRetryableTransientStatusCode } from "../../shared/aso-transient-error";
 import { getErrorBugsnagMetadata } from "../telemetry/bugsnag-metadata";
+import { runAuthProof } from "./aso-auth-proof";
 
 const APPLE_APP_ADS_URL = "https://app-ads.apple.com/cm/app";
 const APPLE_SEARCH_ADS_URL = "https://app.searchads.apple.com/cm/app";
@@ -51,6 +53,9 @@ const APPLE_AUTH_LANGUAGE = "US-EN";
 const APPLE_AUTH_PATH = "/cm/app";
 const APPLE_WIDGET_CONFIG_URL =
   "https://appstoreconnect.apple.com/olympus/v1/app/config?hostname=itunesconnect.apple.com";
+const MAX_SIRP_ITERATIONS = 1_000_000;
+const derivePassword = promisify(pbkdf2);
+const execFileAsync = promisify(execFile);
 
 export type AsoAuthMode = "auto" | "sirp" | "legacy";
 type AppleAuthFailureReason =
@@ -264,25 +269,6 @@ function toCookieHeader(cookies: StoredCookie[]): string {
   return cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
 }
 
-function buildAuthHashcash(bits: number, challenge: string): string {
-  const version = 1;
-  const date = new Date()
-    .toISOString()
-    .replace(/[-:TZ.]/g, "")
-    .slice(0, 14);
-  let counter = 0;
-  while (true) {
-    const hc = `${version}:${bits}:${date}:${challenge}::${counter}`;
-    const digest = createHash("sha1").update(hc).digest();
-    const binary = Array.from(digest)
-      .map((byte) => byte.toString(2).padStart(8, "0"))
-      .join("");
-    const prefix = binary.slice(0, bits);
-    if (!prefix.includes("1")) return hc;
-    counter += 1;
-  }
-}
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -292,14 +278,14 @@ function buildSirpDerivedPassword(
   salt: Buffer,
   iterations: number,
   protocol: string
-): Buffer {
+): Promise<Buffer> {
   if (protocol !== "s2k" && protocol !== "s2k_fo") {
     throw new Error(`Unsupported SIRP protocol '${protocol}'`);
   }
   const sha = createHash("sha256").update(rawPassword).digest();
   const input =
     protocol === "s2k_fo" ? Buffer.from(sha.toString("hex"), "utf8") : sha;
-  return pbkdf2Sync(input, salt, iterations, 32, "sha256");
+  return derivePassword(input, salt, iterations, 32, "sha256");
 }
 
 function hexToBase64(hexValue: string): string {
@@ -315,156 +301,14 @@ function normalizeHex(hex: string): string {
   return normalized.length % 2 === 1 ? `0${normalized}` : normalized;
 }
 
-function bytesToHex(bytes: Uint8Array): string {
-  return Buffer.from(bytes).toString("hex");
-}
-
-function hexToBigInt(hex: string): bigint {
-  const normalized = hex.replace(/\s+/g, "");
-  return BigInt(`0x${normalized}`);
-}
-
-function bigIntToHex(value: bigint): string {
-  return normalizeHex(value.toString(16));
-}
-
-function positiveModulo(value: bigint, mod: bigint): bigint {
-  const remainder = value % mod;
-  return remainder >= 0n ? remainder : remainder + mod;
-}
-
-function modPow(base: bigint, exponent: bigint, mod: bigint): bigint {
-  let result = 1n;
-  let current = positiveModulo(base, mod);
-  let exp = exponent;
-  while (exp > 0n) {
-    if ((exp & 1n) === 1n) {
-      result = positiveModulo(result * current, mod);
-    }
-    exp >>= 1n;
-    current = positiveModulo(current * current, mod);
-  }
-  return result;
-}
-
-const SRP_N_2048 = hexToBigInt(
-  "AC6BDB41324A9A9BF166DE5E1389582FAF72B6651987EE07FC3192943DB56050" +
-    "A37329CBB4A099ED8193E0757767A13DD52312AB4B03310DCD7F48A9DA04FD50" +
-    "E8083969EDB767B0CF6095179A163AB3661A05FBD5FAAAE82918A9962F0B93B8" +
-    "55F97993EC975EEAA80D740ADBF4FF747359D041D5C33EA71D281E446B14773B" +
-    "CA97B43A23FB801676BD207A436C6481F1D2B9078717461A5B9D32E688F87748" +
-    "544523B524B0D57D5EA77A2775D2ECFA032CFBDBF52FB3786160279004E57AE6" +
-    "AF874E7303CE53299CCC041C7BC308D82A5698F3A8D0C38271AE35F8E9DBFBB6" +
-    "94B5C803D89F7AE435DE236D525F54759B65E372FCD68EF20FA7111F9E4AFF73"
-);
-const SRP_G_2048 = 2n;
-
-function srpShaHex(hexInput: string): string {
-  return createHash("sha256")
-    .update(Buffer.from(hexInput, "hex"))
-    .digest("hex");
-}
-
-function srpShaString(input: string): string {
-  return createHash("sha256").update(input).digest("hex");
-}
-
-function srpH(
-  n: bigint,
-  ...parts: Array<bigint | string | undefined>
-): bigint {
-  const nHexLength = bigIntToHex(n).length;
-  const nlen = 2 * Math.floor((nHexLength * 4 + 7) / 8);
-
-  const combined = parts
-    .filter((part): part is bigint | string => part !== undefined)
-    .map((part) => {
-      const hex =
-        typeof part === "string" ? normalizeHex(part) : bigIntToHex(part);
-      if (hex.length > nlen) {
-        throw new Error(
-          "Bit width does not match - client uses different prime"
-        );
-      }
-      return `${"0".repeat(nlen - hex.length)}${hex}`;
-    })
-    .join("");
-
-  const digestHex = srpShaHex(combined);
-  return hexToBigInt(digestHex) % n;
-}
-
-function srpCalcK(n: bigint, g: bigint): bigint {
-  return srpH(n, n, g);
-}
-
-function srpCalcXHex(
-  encryptedPasswordHex: string,
-  saltHex: string
-): bigint {
-  const inner = srpShaHex(`3a${normalizeHex(encryptedPasswordHex)}`);
-  const outer = srpShaHex(`${normalizeHex(saltHex)}${inner}`);
-  return hexToBigInt(outer);
-}
-
-function srpCalcU(aHex: string, bHex: string, n: bigint): bigint {
-  return srpH(n, aHex, bHex);
-}
-
-function srpCalcClientS(
-  b: bigint,
-  a: bigint,
-  k: bigint,
-  x: bigint,
-  u: bigint,
-  n: bigint,
-  g: bigint
-): bigint {
-  const gx = modPow(g, x, n);
-  const base = positiveModulo(b - k * gx, n);
-  const exponent = a + x * u;
-  return modPow(base, exponent, n);
-}
-
-function srpCalcM(
-  n: bigint,
-  g: bigint,
-  username: string,
-  saltHex: string,
-  aHex: string,
-  bHex: string,
-  kHex: string
-): string {
-  const hxor = srpH(n, n) ^ srpH(n, g);
-  const payloadHex =
-    bigIntToHex(hxor) +
-    srpShaString(username) +
-    normalizeHex(saltHex) +
-    normalizeHex(aHex) +
-    normalizeHex(bHex) +
-    normalizeHex(kHex);
-  return createHash("sha256")
-    .update(Buffer.from(payloadHex, "hex"))
-    .digest("hex");
-}
-
-function srpCalcHamk(aHex: string, mHex: string, kHex: string): string {
-  const payload = Buffer.from(
-    `${normalizeHex(aHex)}${normalizeHex(mHex)}${normalizeHex(kHex)}`,
-    "hex"
-  );
-  const digestHex = createHash("sha256").update(payload).digest("hex");
-  return bigIntToHex(hexToBigInt(digestHex));
-}
-
-function computeSirpWithRubyOracle(params: {
+async function computeSirpWithRubyOracle(params: {
   aHex: string;
   username: string;
   encryptedPasswordHex: string;
   saltHex: string;
   bHex: string;
-}): RubySirpResult {
-const rubyScript = `
+}): Promise<RubySirpResult> {
+  const rubyScript = `
 require "json"
 gem_name = ENV.fetch("ASO_SIRP_RUBY_GEM", ["f", "a", "s", "t", "l", "a", "n", "e", "-", "s", "i", "r", "p"].join)
 require gem_name
@@ -499,17 +343,23 @@ puts({
 }.to_json)
 `;
 
-  const stdout = execFileSync("ruby", ["-e", rubyScript], {
+  const result = execFileAsync("ruby", ["-e", rubyScript], {
     encoding: "utf8",
-    input: JSON.stringify({
+    timeout: 30_000,
+    killSignal: "SIGKILL",
+  });
+  // The process can fail before it reads stdin. The exec result handles that error.
+  result.child.stdin?.on("error", () => {});
+  result.child.stdin?.end(
+    JSON.stringify({
       a_hex: params.aHex,
       username: params.username,
       encrypted_password_hex: params.encryptedPasswordHex,
       salt_hex: params.saltHex,
       b_hex: params.bHex,
-    }),
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+    })
+  );
+  const { stdout } = await result;
   return JSON.parse(stdout) as RubySirpResult;
 }
 
@@ -982,10 +832,7 @@ export class AsoAuthEngine {
     credentials: AppleLoginCredentials
   ): Promise<AxiosResponse> {
     logger.debug("[aso-auth] Starting SIRP login");
-    const aBytes = randomBytes(256);
-    const a = hexToBigInt(bytesToHex(aBytes));
-    const aPublic = modPow(SRP_G_2048, a, SRP_N_2048);
-    const aPublicHex = bigIntToHex(aPublic);
+    const { aHex, aPublicHex } = await runAuthProof("sirpPublicKey", null);
 
     const initResponse = await this.client.request<AppleSirpInitResponse>({
       method: "post",
@@ -1043,6 +890,7 @@ export class AsoAuthEngine {
     if (
       !Number.isInteger(body.iteration) ||
       body.iteration <= 0 ||
+      body.iteration > MAX_SIRP_ITERATIONS ||
       typeof body.salt !== "string" ||
       !body.salt ||
       typeof body.b !== "string" ||
@@ -1066,43 +914,28 @@ export class AsoAuthEngine {
     const salt = Buffer.from(body.salt, "base64");
     const saltHex = salt.toString("hex");
     const bHex = base64ToHex(body.b);
-    const encryptedPassword = buildSirpDerivedPassword(
+    const encryptedPassword = await buildSirpDerivedPassword(
       credentials.password,
       salt,
       body.iteration,
       body.protocol
     );
     const encryptedPasswordHex = encryptedPassword.toString("hex");
-    const b = hexToBigInt(bHex);
-    const k = srpCalcK(SRP_N_2048, SRP_G_2048);
-    const x = srpCalcXHex(encryptedPasswordHex, saltHex);
-    const u = srpCalcU(aPublicHex, bHex, SRP_N_2048);
-    if (u === 0n) {
-      throw new Error("SIRP invalid scramble parameter u=0");
-    }
-
-    const s = srpCalcClientS(b, a, k, x, u, SRP_N_2048, SRP_G_2048);
-    const sHex = bigIntToHex(s);
-    const kHex = srpShaHex(sHex);
-    const mHex = srpCalcM(
-      SRP_N_2048,
-      SRP_G_2048,
-      credentials.appleId,
-      saltHex,
+    const { m1Hex, m2Hex } = await runAuthProof("sirpProof", {
+      aHex,
       aPublicHex,
+      username: credentials.appleId,
+      encryptedPasswordHex,
+      saltHex,
       bHex,
-      kHex
-    );
-    const m1Base64 = hexToBase64(mHex);
-    const m2Hex = srpCalcHamk(aPublicHex, mHex, kHex);
-    const m2Base64 = hexToBase64(m2Hex);
+    });
 
-    let finalM1Base64 = m1Base64;
-    let finalM2Base64 = m2Base64;
+    let finalM1Base64 = hexToBase64(m1Hex);
+    let finalM2Base64 = hexToBase64(m2Hex);
     if (ASO_ENV.sirpRubyOracle) {
       try {
-        const ruby = computeSirpWithRubyOracle({
-          aHex: bigIntToHex(a),
+        const ruby = await computeSirpWithRubyOracle({
+          aHex,
           username: credentials.appleId,
           encryptedPasswordHex,
           saltHex,
@@ -1110,10 +943,10 @@ export class AsoAuthEngine {
         });
         if (!ruby.ok || !ruby.m1_hex || !ruby.m2_hex) {
           logger.debug(
-            `[aso-auth] Ruby SIRP oracle failed: ${ruby.error || "unknown"}`
+            "[aso-auth] Ruby SIRP oracle did not return proofs."
           );
         } else {
-          const sameM1 = normalizeHex(ruby.m1_hex) === normalizeHex(mHex);
+          const sameM1 = normalizeHex(ruby.m1_hex) === normalizeHex(m1Hex);
           const sameM2 = normalizeHex(ruby.m2_hex) === normalizeHex(m2Hex);
           const sameA =
             normalizeHex(ruby.a_public_hex || "") === normalizeHex(aPublicHex);
@@ -1126,8 +959,8 @@ export class AsoAuthEngine {
             logger.debug("[aso-auth] Using Ruby oracle m1/m2 proofs");
           }
         }
-      } catch (error) {
-        logger.debug(`[aso-auth] Ruby oracle exception: ${String(error)}`);
+      } catch {
+        logger.debug("[aso-auth] Ruby SIRP oracle process failed.");
       }
     }
 
@@ -1358,10 +1191,13 @@ export class AsoAuthEngine {
     const challenge = response.headers["x-apple-hc-challenge"];
     const bits = typeof bitsValue === "string" ? Number(bitsValue) : Number.NaN;
 
-    if (!challenge || Number.isNaN(bits) || bits <= 0) {
+    if (typeof challenge !== "string" || !challenge || !Number.isInteger(bits) || bits <= 0) {
       return undefined;
     }
-    return buildAuthHashcash(bits, challenge);
+    if (bits > 160) {
+      throw new Error("Unsupported Apple sign-in proof challenge.");
+    }
+    return runAuthProof("hashcash", { bits, challenge });
   }
 
   private extractSessionHeaders(
@@ -2059,13 +1895,13 @@ export class AsoAuthEngine {
 }
 
 export class AsoAuthService {
-  getCookieHeader(targetUrl = APPLE_SEARCH_ADS_URL): string {
-    const jar = new CookieJar(asoCookieStoreService.loadCookies());
+  async getCookieHeader(targetUrl = APPLE_SEARCH_ADS_URL): Promise<string> {
+    const jar = new CookieJar(await asoCookieStoreService.loadCookies());
     return jar.toCookieHeaderFor(targetUrl);
   }
 
   async isAppAdsSignInRequired(): Promise<boolean> {
-    const jar = new CookieJar(asoCookieStoreService.loadCookies());
+    const jar = new CookieJar(await asoCookieStoreService.loadCookies());
     try {
       const response = await new AsoAuthHttpClient(jar).request({
         method: "get",
@@ -2110,7 +1946,7 @@ export class AsoAuthService {
       const authenticateWith = async (
         credentials: AppleLoginCredentials
       ): Promise<string> => {
-        const jar = new CookieJar(asoCookieStoreService.loadCookies());
+        const jar = new CookieJar(await asoCookieStoreService.loadCookies());
         const client = new AsoAuthHttpClient(jar);
         const mode: AsoAuthMode = authMode;
         const engine = new AsoAuthEngine(
@@ -2124,7 +1960,7 @@ export class AsoAuthService {
 
         spinner.text = "Saving refreshed Apple session...";
         const storedCookies = jar.toStoredCookies();
-        asoCookieStoreService.saveCookies(storedCookies);
+        await asoCookieStoreService.saveCookies(storedCookies);
         logger.debug(
           `[aso-auth] Saved ${storedCookies.length} cookies using mode=${mode}`
         );
@@ -2136,7 +1972,7 @@ export class AsoAuthService {
         if (options?.forcePromptCredentials || options?.resetStoredCredentials) {
           return null;
         }
-        const existingCookies = asoCookieStoreService.loadCookies();
+        const existingCookies = await asoCookieStoreService.loadCookies();
         if (existingCookies.length === 0) return null;
 
         const jar = new CookieJar(existingCookies);
@@ -2148,7 +1984,7 @@ export class AsoAuthService {
           await engine.establishAppAdsSession();
           spinner.text = "Saving refreshed Apple session...";
           const storedCookies = jar.toStoredCookies();
-          asoCookieStoreService.saveCookies(storedCookies);
+          await asoCookieStoreService.saveCookies(storedCookies);
           logger.debug(
             `[aso-auth] Reused existing session with ${storedCookies.length} cookies using mode=${mode}`
           );
@@ -2185,7 +2021,7 @@ export class AsoAuthService {
           appleId: promptedCredentials.appleId.trim(),
           password: promptedCredentials.password,
         };
-        if (!asoKeychainService.isAvailable()) {
+        if (!(await asoKeychainService.isAvailable())) {
           return { credentials, shouldRememberCredentials: false };
         }
 
@@ -2206,7 +2042,7 @@ export class AsoAuthService {
       };
 
       if (options?.resetStoredCredentials) {
-        asoKeychainService.clearCredentials();
+        await asoKeychainService.clearCredentials();
       }
 
       const reusedSessionHeader = await tryReuseExistingSession();
@@ -2214,7 +2050,7 @@ export class AsoAuthService {
 
       const keychainCredentials = options?.forcePromptCredentials
         ? null
-        : asoKeychainService.loadCredentials();
+        : await asoKeychainService.loadCredentials();
       const promptedCredentials = keychainCredentials
         ? null
         : await promptForCredentials();
@@ -2227,7 +2063,7 @@ export class AsoAuthService {
       try {
         const cookieHeader = await authenticateWith(credentials);
         if (promptedCredentials?.shouldRememberCredentials) {
-          asoKeychainService.saveCredentials(promptedCredentials.credentials);
+          await asoKeychainService.saveCredentials(promptedCredentials.credentials);
         }
         return cookieHeader;
       } catch (error) {
@@ -2238,13 +2074,13 @@ export class AsoAuthService {
         logger.debug(
           "[aso-auth] Stored keychain credentials were rejected by Apple. Clearing and prompting again."
         );
-        asoKeychainService.clearCredentials();
+        await asoKeychainService.clearCredentials();
         const fallbackPromptedCredentials = await promptForCredentials();
         const cookieHeader = await authenticateWith(
           fallbackPromptedCredentials.credentials
         );
         if (fallbackPromptedCredentials.shouldRememberCredentials) {
-          asoKeychainService.saveCredentials(
+          await asoKeychainService.saveCredentials(
             fallbackPromptedCredentials.credentials
           );
         }

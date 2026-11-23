@@ -33,7 +33,7 @@ const mockReportAppleContractChange = jest.mocked(reportAppleContractChange);
 describe("AsoPopularityService", () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    jest.mocked(asoAuthService.getCookieHeader).mockReturnValue("cookie=value");
+    jest.mocked(asoAuthService.getCookieHeader).mockResolvedValue("cookie=value");
     jest.mocked(asoAuthService.isAppAdsSignInRequired).mockResolvedValue(false);
     jest.mocked(getConfiguredAsoAdamId).mockReturnValue("1234567890");
   });
@@ -150,7 +150,7 @@ describe("AsoPopularityService", () => {
     });
 
     it("reauthenticates when getCookieHeader returns empty and retries", async () => {
-      jest.mocked(asoAuthService.getCookieHeader).mockReturnValue("");
+      jest.mocked(asoAuthService.getCookieHeader).mockResolvedValue("");
       jest
         .mocked(asoAuthService.reAuthenticate)
         .mockResolvedValue("new-cookie");
@@ -173,7 +173,7 @@ describe("AsoPopularityService", () => {
     });
 
     it("throws auth-required error without interactive recovery when cookie is missing", async () => {
-      jest.mocked(asoAuthService.getCookieHeader).mockReturnValue("");
+      jest.mocked(asoAuthService.getCookieHeader).mockResolvedValue("");
 
       await expect(
         asoPopularityService.fetchKeywordPopularities(["x"], {

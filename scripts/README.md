@@ -2,6 +2,38 @@
 
 This folder contains utility scripts for local debugging, telemetry inspection, and experiments.
 
+## Dashboard performance baseline
+
+Install the repository dependencies and Playwright's Chromium once. The benchmark itself runs offline.
+
+```bash
+npx playwright install chromium
+npm run dashboard:perf
+npm run dashboard:perf -- --sizes=1000 --samples=1
+```
+
+Each sample builds on a fresh SQLite fixture with 1,000, 10,000, or 50,000 keywords associated with both a research app and an owned app. Each keyword has 200 ordered app IDs. The script runs the production UI build and dashboard server on an ephemeral loopback port. It deletes its temporary build and fixture data after the run. Apple and npm HTTP responses are simulated, browser requests outside the dashboard origin are blocked, and the server uses a temporary home and a simulated credential store.
+
+The startup scenarios use fresh keywords, expired keyword rankings with the first refresh batch held open, and fresh keywords with a 250 ms delay on a stale owned-app lookup. The paging scenarios cover a browser Next click, shallow and deep API pages in each app, and an owned-app rank filter and sort. The reauthentication scenario starts from an Add Keywords action. It checks auth status, a cached page read, and duplicate-start rejection during a held Keychain lookup. It then holds Apple's proof challenge until the input and app selector have been exercised and runs the real SIRP and proof computation against synthetic data. It checks that the add resumes once against the original app. Live Apple, Keychain, and keyword enrichment timing are outside the fixture.
+
+The JSON lines include sample counts, p50, p95, and max. Compare runs on the same machine with the same browser, Node version, fixture size, and sample count. The default is three samples per size, so increase `--samples` for more reliable tail percentiles. Use `npm run --silent dashboard:perf` to capture the JSON lines without the npm header.
+
+| Field | Measurement |
+| --- | --- |
+| `durationMs` | Navigation until the first visible keyword row, selected app, and enabled input. For paging it is click to replacement rows or HTTP request to full body. For reauth it is challenge release to successful auth status. The control scenarios time input and app selection while a simulated upstream response is held. |
+| `listeningToUsableMs` | Server bind announcement until the browser can use the first view, including startup refresh work ahead of the first HTTP response. |
+| `healthMs` | Lightweight `/health` round trips during each operation, with one probe at a time and a 20 ms gap. |
+| `serverLoopPerRun` | How late a 10 ms server timer fires, with p95 and maximum reported per run. Short samples may have few readings. |
+| `browserLongTasksMs` | Browser main-thread tasks of at least 50 ms observed during each browser measurement. An `n` of zero means no long tasks were recorded. |
+| `responseBytes` | Keyword page response size in bytes. |
+| `proofAttemptsPerRun` | Hash attempts per 18-bit challenge. The production proof includes the current UTC timestamp, so attempts vary between runs. Use this count when comparing auth wall time. |
+
+The dashboard behavior tests also include a deterministic reproduction of the known favorite-save race. The test holds the earlier app's reply until the new app's rows have loaded. Item 06 can convert the expected failure to a regular regression test after the fix.
+
+```bash
+npm test -- --watchman=false --runInBand -t "keeps the new app's rows"
+```
+
 ## Bugsnag Export
 
 Use [`bugsnag-export-events.sh`](./bugsnag-export-events.sh) to export hosted Bugsnag events (full reports) and generate a quick noise summary.

@@ -249,8 +249,8 @@ const asoCommand: CommandModule = {
     const primaryAppId = argv["primary-app-id"] as string | undefined;
 
     if (subcommand === "reset-credentials") {
-      asoKeychainService.clearCredentials();
-      asoCookieStoreService.clearCookies();
+      await asoKeychainService.clearCredentials();
+      await asoCookieStoreService.clearCookies();
       logger.info("Reset ASO credentials/cookies.");
       return;
     }

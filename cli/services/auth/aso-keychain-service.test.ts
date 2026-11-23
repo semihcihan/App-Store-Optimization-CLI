@@ -1,21 +1,32 @@
-import { jest } from "@jest/globals";
-import { execFileSync } from "child_process";
-import fs from "fs";
+import childProcess, { type ChildProcess } from "child_process";
+import fs from "node:fs/promises";
 import os from "os";
 import { AsoKeychainService } from "./aso-keychain-service";
 
-jest.mock("child_process", () => ({
-  execFileSync: jest.fn(),
-}));
-
 describe("AsoKeychainService", () => {
-  const mockExecFileSync = jest.mocked(execFileSync);
   const service = new AsoKeychainService();
+  const credentials = {
+    appleId: "fixture@example.invalid",
+    password: "fixture",
+  };
+  const commandOptions = {
+    encoding: "utf8",
+    timeout: 30_000,
+    killSignal: "SIGKILL",
+  };
+
+  function mockSecurityCommand(stdout: string, error: Error | null = null) {
+    return jest
+      .spyOn(childProcess, "execFile")
+      .mockImplementation((_file, _args, _options, callback) => {
+        setImmediate(() => callback!(error, stdout, ""));
+        return {} as ChildProcess;
+      });
+  }
 
   beforeEach(() => {
-    mockExecFileSync.mockReset();
     jest.spyOn(os, "platform").mockReturnValue("darwin");
-    jest.spyOn(fs, "existsSync").mockReturnValue(true);
+    jest.spyOn(fs, "access").mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -26,73 +37,53 @@ describe("AsoKeychainService", () => {
     { platform: "win32", hasSecurity: true },
     { platform: "linux", hasSecurity: true },
     { platform: "darwin", hasSecurity: false },
-  ] as const)("skips Keychain on $platform with security present=$hasSecurity", ({
-    platform,
-    hasSecurity,
-  }) => {
-    jest.mocked(os.platform).mockReturnValue(platform);
-    jest.mocked(fs.existsSync).mockReturnValue(hasSecurity);
+  ] as const)(
+    "skips Keychain on $platform with security present=$hasSecurity",
+    async ({ platform, hasSecurity }) => {
+      const execFile = mockSecurityCommand("");
+      jest.mocked(os.platform).mockReturnValue(platform);
+      if (!hasSecurity)
+        jest.mocked(fs.access).mockRejectedValue(new Error("missing"));
 
-    expect(service.isAvailable()).toBe(false);
-    expect(service.loadCredentials()).toBeNull();
-    service.saveCredentials({ appleId: "user@example.com", password: "pw" });
-    service.clearCredentials();
-    expect(mockExecFileSync).not.toHaveBeenCalled();
-  });
+      await expect(service.isAvailable()).resolves.toBe(false);
+      await expect(service.loadCredentials()).resolves.toBeNull();
+      await service.saveCredentials(credentials);
+      await service.clearCredentials();
+      expect(execFile).not.toHaveBeenCalled();
+    }
+  );
 
-  it("loads credentials from keychain when payload is valid", () => {
-    mockExecFileSync.mockReturnValue(
-      JSON.stringify({ appleId: "user@example.com", password: "pw" }) as any
-    );
+  it("waits for the security command and loads a valid payload", async () => {
+    const execFile = mockSecurityCommand(JSON.stringify(credentials));
 
-    const credentials = service.loadCredentials();
-
-    expect(credentials).toEqual({
-      appleId: "user@example.com",
-      password: "pw",
-    });
-    expect(mockExecFileSync).toHaveBeenCalledWith(
+    await expect(service.loadCredentials()).resolves.toEqual(credentials);
+    expect(execFile).toHaveBeenCalledWith(
       "/usr/bin/security",
-      [
-        "find-generic-password",
-        "-s",
-        "aso.cli.apple",
-        "-a",
-        "default",
-        "-w",
-      ],
-      {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      }
+      ["find-generic-password", "-s", "aso.cli.apple", "-a", "default", "-w"],
+      commandOptions,
+      expect.any(Function)
     );
   });
 
-  it("returns null when payload is malformed or missing fields", () => {
-    mockExecFileSync.mockReturnValue("{}" as any);
-    expect(service.loadCredentials()).toBeNull();
+  it.each(["{}", "not-json"])(
+    "ignores malformed or incomplete credential payloads (%s)",
+    async (payload) => {
+      mockSecurityCommand(payload);
+      await expect(service.loadCredentials()).resolves.toBeNull();
+    }
+  );
 
-    mockExecFileSync.mockReturnValue("not-json" as any);
-    expect(service.loadCredentials()).toBeNull();
+  it("returns null when keychain lookup fails", async () => {
+    mockSecurityCommand("", new Error("not found"));
+    await expect(service.loadCredentials()).resolves.toBeNull();
   });
 
-  it("returns null when keychain lookup fails", () => {
-    mockExecFileSync.mockImplementation(() => {
-      throw new Error("not found");
-    });
+  it("saves credentials to keychain", async () => {
+    const execFile = mockSecurityCommand("");
 
-    expect(service.loadCredentials()).toBeNull();
-  });
+    await service.saveCredentials(credentials);
 
-  it("saves credentials to keychain", () => {
-    mockExecFileSync.mockReturnValue("" as any);
-
-    service.saveCredentials({
-      appleId: "user@example.com",
-      password: "pw",
-    });
-
-    expect(mockExecFileSync).toHaveBeenCalledWith(
+    expect(execFile).toHaveBeenCalledWith(
       "/usr/bin/security",
       [
         "add-generic-password",
@@ -102,34 +93,22 @@ describe("AsoKeychainService", () => {
         "-a",
         "default",
         "-w",
-        JSON.stringify({ appleId: "user@example.com", password: "pw" }),
+        JSON.stringify(credentials),
       ],
-      {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      }
+      commandOptions,
+      expect.any(Function)
     );
   });
 
-  it("swallows clear errors", () => {
-    mockExecFileSync.mockImplementation(() => {
-      throw new Error("delete failed");
-    });
+  it("swallows clear errors", async () => {
+    const execFile = mockSecurityCommand("", new Error("delete failed"));
 
-    expect(() => service.clearCredentials()).not.toThrow();
-    expect(mockExecFileSync).toHaveBeenCalledWith(
+    await expect(service.clearCredentials()).resolves.toBeUndefined();
+    expect(execFile).toHaveBeenCalledWith(
       "/usr/bin/security",
-      [
-        "delete-generic-password",
-        "-s",
-        "aso.cli.apple",
-        "-a",
-        "default",
-      ],
-      {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      }
+      ["delete-generic-password", "-s", "aso.cli.apple", "-a", "default"],
+      commandOptions,
+      expect.any(Function)
     );
   });
 });

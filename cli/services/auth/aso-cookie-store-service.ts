@@ -1,4 +1,5 @@
-import fs from "fs";
+import fs from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import os from "os";
 import path from "path";
 
@@ -34,13 +35,10 @@ export class AsoCookieStoreService {
     "aso-cookies.json"
   );
 
-  loadCookies(): StoredCookie[] {
+  async loadCookies(): Promise<StoredCookie[]> {
     try {
-      if (!fs.existsSync(this.cookiePath)) {
-        return [];
-      }
       const payload = JSON.parse(
-        fs.readFileSync(this.cookiePath, "utf8")
+        await fs.readFile(this.cookiePath, "utf8")
       ) as CookieStorePayload;
       if (!Array.isArray(payload.cookies)) {
         return [];
@@ -51,29 +49,32 @@ export class AsoCookieStoreService {
     }
   }
 
-  saveCookies(cookies: StoredCookie[]): void {
+  async saveCookies(cookies: StoredCookie[]): Promise<void> {
     const dir = path.dirname(this.cookiePath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    }
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     const sanitizedCookies = pruneExpiredCookies(cookies);
     const payload: CookieStorePayload = {
       cookies: sanitizedCookies,
       updatedAt: new Date().toISOString(),
     };
-    const tempPath = `${this.cookiePath}.tmp`;
-    fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2), {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    fs.renameSync(tempPath, this.cookiePath);
+    // Independent writers each publish a complete session with an atomic rename.
+    const tempPath = `${this.cookiePath}.${randomUUID()}.tmp`;
+    try {
+      await fs.writeFile(tempPath, JSON.stringify(payload, null, 2), {
+        encoding: "utf8",
+        flag: "wx",
+        mode: 0o600,
+      });
+      await fs.rename(tempPath, this.cookiePath);
+    } catch (error) {
+      await fs.rm(tempPath, { force: true }).catch(() => {});
+      throw error;
+    }
   }
 
-  clearCookies(): void {
+  async clearCookies(): Promise<void> {
     try {
-      if (fs.existsSync(this.cookiePath)) {
-        fs.unlinkSync(this.cookiePath);
-      }
+      await fs.unlink(this.cookiePath);
     } catch {
       return;
     }

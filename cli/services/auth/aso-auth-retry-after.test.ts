@@ -54,7 +54,7 @@ describe("Apple auth Retry-After", () => {
     [200, undefined, false],
     [503, undefined, false],
   ] as const)("checks for an Apple sign-in redirect (HTTP %i, %s)", async (status, location, required) => {
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue([
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([
       {
         name: "session",
         value: "fixture",
@@ -81,7 +81,7 @@ describe("Apple auth Retry-After", () => {
   });
 
   it("surfaces a SIRP init deadline on the first sign-in attempt", async () => {
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue([]);
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([]);
     request
       .mockResolvedValueOnce({ status: 200, data: { authServiceKey: "key" }, headers: {} })
       .mockResolvedValueOnce({ status: 200, data: {}, headers: {} })
@@ -111,7 +111,7 @@ describe("Apple auth Retry-After", () => {
   });
 
   it("records the redirect destination and blocks a later redirect before it is sent", async () => {
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue([
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([
       {
         name: "session",
         value: "1",

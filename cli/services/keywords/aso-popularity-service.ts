@@ -165,7 +165,7 @@ export class AsoPopularityService {
 
     const allowInteractiveAuthRecovery =
       options?.allowInteractiveAuthRecovery !== false;
-    let cookieHeader = asoAuthService.getCookieHeader(APPLE_POPULARITY_URL);
+    let cookieHeader = await asoAuthService.getCookieHeader(APPLE_POPULARITY_URL);
     let checkedAppAdsSession = false;
     if (!cookieHeader.trim()) {
       if (!allowInteractiveAuthRecovery) {

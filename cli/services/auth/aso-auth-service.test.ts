@@ -684,11 +684,11 @@ describe("aso-auth-service session reuse and keychain flow", () => {
       .mockResolvedValue(undefined);
     const loadKeychainSpy = jest
       .spyOn(asoKeychainService, "loadCredentials")
-      .mockReturnValue({
+      .mockResolvedValue({
         appleId: "user@example.com",
         password: "pw",
       });
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue([
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([
       {
         name: "appads",
         value: "1",
@@ -699,7 +699,7 @@ describe("aso-auth-service session reuse and keychain flow", () => {
         secure: true,
       },
     ]);
-    jest.spyOn(asoCookieStoreService, "saveCookies").mockImplementation(() => {});
+    jest.spyOn(asoCookieStoreService, "saveCookies").mockResolvedValue(undefined);
 
     const cookieHeader = await service.reAuthenticate();
     expect(cookieHeader).toContain("appads=1");
@@ -710,7 +710,7 @@ describe("aso-auth-service session reuse and keychain flow", () => {
 
   it("clears invalid keychain credentials and retries with prompted credentials", async () => {
     const service = new AsoAuthService();
-    jest.spyOn(asoKeychainService, "isAvailable").mockReturnValue(true);
+    jest.spyOn(asoKeychainService, "isAvailable").mockResolvedValue(true);
     const ensureSpy = jest
       .spyOn(AsoAuthEngine.prototype, "ensureAuthenticated")
       .mockRejectedValueOnce(
@@ -723,22 +723,22 @@ describe("aso-auth-service session reuse and keychain flow", () => {
       )
       .mockResolvedValueOnce(undefined);
 
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue([]);
-    jest.spyOn(asoCookieStoreService, "saveCookies").mockImplementation(() => {});
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([]);
+    jest.spyOn(asoCookieStoreService, "saveCookies").mockResolvedValue(undefined);
     jest
       .spyOn(asoKeychainService, "loadCredentials")
-      .mockReturnValueOnce({
+      .mockResolvedValueOnce({
         appleId: "old@example.com",
         password: "old-pw",
       })
-      .mockReturnValueOnce(null);
+      .mockResolvedValueOnce(null);
 
     const clearSpy = jest
       .spyOn(asoKeychainService, "clearCredentials")
-      .mockImplementation(() => {});
+      .mockResolvedValue(undefined);
     const saveSpy = jest
       .spyOn(asoKeychainService, "saveCredentials")
-      .mockImplementation(() => {});
+      .mockResolvedValue(undefined);
     const promptSpy = jest
       .spyOn(inquirer, "prompt")
       .mockResolvedValueOnce({
@@ -764,10 +764,10 @@ describe("aso-auth-service session reuse and keychain flow", () => {
     const ensureSpy = jest
       .spyOn(AsoAuthEngine.prototype, "ensureAuthenticated")
       .mockResolvedValue(undefined);
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue([]);
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([]);
     const saveCookiesSpy = jest
       .spyOn(asoCookieStoreService, "saveCookies")
-      .mockImplementation(() => {});
+      .mockResolvedValue(undefined);
     const promptSpy = jest.spyOn(inquirer, "prompt").mockResolvedValueOnce({
       appleId: "user@example.com",
       password: "pw",
@@ -787,11 +787,11 @@ describe("aso-auth-service session reuse and keychain flow", () => {
 
   it.each([true, false])("respects the dashboard save choice (%s) with saving preselected", async (remember) => {
     const credentials = { appleId: "user@example.com", password: "pw" };
-    jest.spyOn(asoKeychainService, "isAvailable").mockReturnValue(true);
-    jest.spyOn(asoKeychainService, "loadCredentials").mockReturnValue(null);
-    const saveCredentials = jest.spyOn(asoKeychainService, "saveCredentials").mockImplementation(() => {});
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue([]);
-    jest.spyOn(asoCookieStoreService, "saveCookies").mockImplementation(() => {});
+    jest.spyOn(asoKeychainService, "isAvailable").mockResolvedValue(true);
+    jest.spyOn(asoKeychainService, "loadCredentials").mockResolvedValue(null);
+    const saveCredentials = jest.spyOn(asoKeychainService, "saveCredentials").mockResolvedValue(undefined);
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([]);
+    jest.spyOn(asoCookieStoreService, "saveCookies").mockResolvedValue(undefined);
     jest.spyOn(AsoAuthEngine.prototype, "ensureAuthenticated").mockResolvedValue(undefined);
 
     await new AsoAuthService().reAuthenticate({
@@ -812,11 +812,12 @@ describe("aso-auth-service session reuse and keychain flow", () => {
 
   it("returns the refreshed session when saving credentials to Keychain fails", async () => {
     const service = new AsoAuthService();
-    jest.spyOn(asoKeychainService, "isAvailable").mockReturnValue(true);
+    jest.spyOn(asoKeychainService, "isAvailable").mockResolvedValue(true);
     const execSpy = jest
-      .spyOn(childProcess, "execFileSync")
-      .mockImplementation(() => {
-        throw new Error("Keychain write failed");
+      .spyOn(childProcess, "execFile")
+      .mockImplementation((_file, _args, _options, callback) => {
+        callback!(new Error("Keychain write failed"), "", "");
+        return {} as childProcess.ChildProcess;
       });
     const warnSpy = jest.spyOn(logger, "warn").mockImplementation(() => {});
     const cookies = [
@@ -830,10 +831,10 @@ describe("aso-auth-service session reuse and keychain flow", () => {
         secure: true,
       },
     ];
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue(cookies);
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue(cookies);
     const saveCookiesSpy = jest
       .spyOn(asoCookieStoreService, "saveCookies")
-      .mockImplementation(() => {});
+      .mockResolvedValue(undefined);
     jest
       .spyOn(AsoAuthEngine.prototype, "ensureAuthenticated")
       .mockResolvedValue(undefined);
@@ -867,8 +868,8 @@ describe("aso-auth-service session reuse and keychain flow", () => {
       value: false,
     });
 
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue([]);
-    jest.spyOn(asoKeychainService, "loadCredentials").mockReturnValue(null);
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([]);
+    jest.spyOn(asoKeychainService, "loadCredentials").mockResolvedValue(null);
 
     await expect(service.reAuthenticate()).rejects.toThrow(
       "Interactive terminal is required to enter Apple credentials"
@@ -881,9 +882,9 @@ describe("aso-auth-service cookie header scoping", () => {
     jest.restoreAllMocks();
   });
 
-  it("filters cookies by target URL domain/path/secure rules", () => {
+  it("filters cookies by target URL domain/path/secure rules", async () => {
     const service = new AsoAuthService();
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue([
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([
       {
         name: "searchads-path-match",
         value: "1",
@@ -913,14 +914,14 @@ describe("aso-auth-service cookie header scoping", () => {
       },
     ]);
 
-    const httpsHeader = service.getCookieHeader(
+    const httpsHeader = await service.getCookieHeader(
       "https://app.searchads.apple.com/cm/api/v4"
     );
     expect(httpsHeader).toContain("searchads-path-match=1");
     expect(httpsHeader).not.toContain("searchads-path-miss=2");
     expect(httpsHeader).not.toContain("app-ads-domain=3");
 
-    const httpHeader = service.getCookieHeader(
+    const httpHeader = await service.getCookieHeader(
       "http://app.searchads.apple.com/cm/api/v4"
     );
     expect(httpHeader).toBe("");

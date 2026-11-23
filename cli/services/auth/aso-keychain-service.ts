@@ -1,5 +1,5 @@
-import { execFileSync } from "child_process";
-import { existsSync } from "fs";
+import { execFile } from "child_process";
+import { access } from "node:fs/promises";
 import { platform } from "os";
 import { logger } from "../../utils/logger";
 
@@ -12,22 +12,35 @@ export interface AppleLoginCredentials {
   password: string;
 }
 
-function runSecurityCommand(args: string[]): string {
-  return execFileSync(SECURITY_PATH, args, {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
-  }).trim();
+function runSecurityCommand(args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      SECURITY_PATH,
+      args,
+      { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" },
+      (error, stdout) => {
+        if (error) reject(error);
+        else resolve(stdout.trim());
+      }
+    );
+  });
 }
 
 export class AsoKeychainService {
-  isAvailable(): boolean {
-    return platform() === "darwin" && existsSync(SECURITY_PATH);
+  async isAvailable(): Promise<boolean> {
+    if (platform() !== "darwin") return false;
+    try {
+      await access(SECURITY_PATH);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
-  loadCredentials(): AppleLoginCredentials | null {
-    if (!this.isAvailable()) return null;
+  async loadCredentials(): Promise<AppleLoginCredentials | null> {
+    if (!(await this.isAvailable())) return null;
     try {
-      const raw = runSecurityCommand([
+      const raw = await runSecurityCommand([
         "find-generic-password",
         "-s",
         SERVICE_NAME,
@@ -44,10 +57,10 @@ export class AsoKeychainService {
     }
   }
 
-  saveCredentials(credentials: AppleLoginCredentials): void {
+  async saveCredentials(credentials: AppleLoginCredentials): Promise<void> {
     try {
-      if (!this.isAvailable()) return;
-      runSecurityCommand([
+      if (!(await this.isAvailable())) return;
+      await runSecurityCommand([
         "add-generic-password",
         "-U",
         "-s",
@@ -62,10 +75,10 @@ export class AsoKeychainService {
     }
   }
 
-  clearCredentials(): void {
-    if (!this.isAvailable()) return;
+  async clearCredentials(): Promise<void> {
+    if (!(await this.isAvailable())) return;
     try {
-      runSecurityCommand([
+      await runSecurityCommand([
         "delete-generic-password",
         "-s",
         SERVICE_NAME,
