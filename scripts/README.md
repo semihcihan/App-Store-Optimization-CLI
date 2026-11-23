@@ -22,6 +22,7 @@ The JSON lines include sample counts, p50, p95, and max. Compare runs on the sam
 | --- | --- |
 | `durationMs` | Navigation until the first visible keyword row, selected app, and enabled input. For paging it is click to replacement rows or HTTP request to full body. For reauth it is challenge release to successful auth status. The control scenarios time input and app selection while a simulated upstream response is held. |
 | `listeningToUsableMs` | Server bind announcement until the browser can use the first view, including startup refresh work ahead of the first HTTP response. |
+| `discoveryMs` | Server bind announcement until refresh reports the eligible count, or completes with zero candidates. The fixture polls refresh status while the browser loads its first page. |
 | `healthMs` | Lightweight `/health` round trips during each operation, with one probe at a time and a 20 ms gap. |
 | `serverLoopPerRun` | How late a 10 ms server timer fires, with p95 and maximum reported per run. Short samples may have few readings. |
 | `browserLongTasksMs` | Browser main-thread tasks of at least 50 ms observed during each browser measurement. An `n` of zero means no long tasks were recorded. |

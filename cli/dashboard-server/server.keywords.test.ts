@@ -16,13 +16,11 @@ jest.mock("./dashboard-db", () => ({
 jest.mock("../db/owned-apps", () => ({
   getOwnedAppById: jest.fn(() => null),
   listOwnedApps: jest.fn(() => []),
-  listOwnedAppIdsByKind: jest.fn(() => []),
   upsertOwnedApps: jest.fn(),
   upsertOwnedAppSnapshots: jest.fn(),
 }));
 
 jest.mock("../db/aso-keywords", () => ({
-  listKeywords: jest.fn(() => []),
   getKeyword: jest.fn(() => null),
 }));
 
@@ -32,7 +30,6 @@ jest.mock("../db/aso-apps", () => ({
 }));
 
 jest.mock("../db/app-keywords", () => ({
-  listAllAppKeywords: jest.fn(() => []),
   listByApp: jest.fn(() => []),
   createAppKeywords: jest.fn(),
   deleteAppKeywords: jest.fn(() => 0),

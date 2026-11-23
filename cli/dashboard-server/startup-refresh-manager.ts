@@ -1,14 +1,8 @@
-import type { StoredAppKeyword, StoredAsoKeyword } from "../db/types";
-import { normalizeKeyword } from "../shared/aso-keyword-utils";
+import type { KeywordRefreshItem } from "../db/keyword-refresh-candidates";
 import {
   isKnownTransientStatusCode,
   isTransientTransportFailure,
 } from "../shared/aso-transient-error";
-import {
-  isCompleteStoredAsoKeyword,
-  isStoredKeywordOrderFresh,
-  isStoredKeywordPopularityFresh,
-} from "../shared/aso-keyword-validity";
 
 export type StartupRefreshStatus =
   | "idle"
@@ -33,9 +27,10 @@ export type StartupRefreshState = {
   counters: StartupRefreshCounters;
 };
 
-export type KeywordRefreshItem = {
-  keyword: string;
-  popularity: number;
+export type StartupRefreshCandidates = {
+  count: number;
+  readBatch: (offset: number, limit: number) => Promise<KeywordRefreshItem[]>;
+  close: () => Promise<void>;
 };
 
 export const STARTUP_KEYWORD_REFRESH_BATCH_SIZE = 25;
@@ -44,7 +39,10 @@ const RETRY_DELAY_MS = 500;
 
 type StartupRefreshDeps = {
   country: string;
-  loadCandidates: (country: string, nowMs: number) => Promise<KeywordRefreshItem[]>;
+  loadCandidates: (
+    country: string,
+    nowMs: number
+  ) => Promise<StartupRefreshCandidates>;
   enrichKeywords: (
     country: string,
     items: KeywordRefreshItem[]
@@ -62,63 +60,6 @@ export type StartupRefreshManager = {
   stop: () => void;
   getState: () => StartupRefreshState;
 };
-
-export function selectKeywordRefreshCandidates(params: {
-  keywords: StoredAsoKeyword[];
-  appKeywords: StoredAppKeyword[];
-  associatedAppIds: Set<string>;
-  orderRelevantAppIds: Set<string>;
-  nowMs: number;
-}): KeywordRefreshItem[] {
-  const associatedKeywords = new Set(
-    params.appKeywords
-      .filter((row) => params.associatedAppIds.has(row.appId))
-      .map((row) => normalizeKeyword(row.keyword))
-      .filter(Boolean)
-  );
-  const orderRelevantKeywords = new Set(
-    params.appKeywords
-      .filter((row) => params.orderRelevantAppIds.has(row.appId))
-      .map((row) => normalizeKeyword(row.keyword))
-      .filter(Boolean)
-  );
-
-  return params.keywords
-    .filter((keyword) => associatedKeywords.has(keyword.normalizedKeyword))
-    .filter(
-      (keyword) =>
-        typeof keyword.popularity === "number" &&
-        Number.isFinite(keyword.popularity)
-    )
-    .filter((keyword) => {
-      const orderFresh = isStoredKeywordOrderFresh(keyword, params.nowMs);
-      const popularityFresh = isStoredKeywordPopularityFresh(
-        keyword,
-        params.nowMs
-      );
-      if (!isCompleteStoredAsoKeyword(keyword) || !popularityFresh) {
-        return true;
-      }
-      if (!orderRelevantKeywords.has(keyword.normalizedKeyword)) {
-        return false;
-      }
-      return !orderFresh;
-    })
-    .map((keyword) => ({
-      keyword: keyword.keyword,
-      popularity: keyword.popularity,
-    }));
-}
-
-function chunkItems<T>(items: T[], size: number): T[][] {
-  if (items.length === 0) return [];
-  const chunkSize = Math.max(1, Math.floor(size));
-  const result: T[][] = [];
-  for (let i = 0; i < items.length; i += chunkSize) {
-    result.push(items.slice(i, i + chunkSize));
-  }
-  return result;
-}
 
 function initialCounters(): StartupRefreshCounters {
   return {
@@ -192,7 +133,7 @@ export function createStartupRefreshManager(
     ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const keywordBatchSize = Math.min(
     100,
-    Math.max(1, deps.keywordBatchSize ?? STARTUP_KEYWORD_REFRESH_BATCH_SIZE)
+    Math.max(1, Math.floor(deps.keywordBatchSize ?? STARTUP_KEYWORD_REFRESH_BATCH_SIZE))
   );
 
   let state: StartupRefreshState = initialState();
@@ -212,46 +153,55 @@ export function createStartupRefreshManager(
   };
 
   const refreshKeywordsInBatches = async (): Promise<void> => {
-    const items = await deps.loadCandidates(deps.country, nowMs());
-    if (stopRequested) return;
-    state.counters.eligibleKeywordCount = items.length;
-    if (items.length === 0) return;
-
-    const batches = chunkItems(items, keywordBatchSize);
-    for (const batch of batches) {
-      if (stopRequested) break;
-      while (deps.isForegroundBusy()) {
+    const candidates = await deps.loadCandidates(deps.country, nowMs());
+    try {
+      if (stopRequested) return;
+      state.counters.eligibleKeywordCount = candidates.count;
+      for (
+        let offset = 0;
+        offset < candidates.count && !stopRequested;
+        offset += keywordBatchSize
+      ) {
+        const batch = await candidates.readBatch(offset, keywordBatchSize);
+        while (deps.isForegroundBusy()) {
+          if (stopRequested) break;
+          await sleep(FOREGROUND_PAUSE_MS);
+        }
         if (stopRequested) break;
-        await sleep(FOREGROUND_PAUSE_MS);
-      }
-      if (stopRequested) break;
-      try {
-        await withOneRetry(async () => {
-          await deps.enrichKeywords(deps.country, batch);
-        }, sleep, (error) => {
-          if (deps.isAuthReauthRequiredError?.(error) === true) {
-            return false;
+        try {
+          await withOneRetry(
+            async () => {
+              await deps.enrichKeywords(deps.country, batch);
+            },
+            sleep,
+            (error) => {
+              if (deps.isAuthReauthRequiredError?.(error) === true) {
+                return false;
+              }
+              if (isExhaustedBatchFailure(error)) {
+                return false;
+              }
+              return isTransientStartupFailure(error);
+            }
+          );
+          state.counters.refreshedKeywordCount += batch.length;
+        } catch (error) {
+          const isAuthReauthRequired =
+            deps.isAuthReauthRequiredError?.(error) === true;
+          state.counters.failedKeywordCount += batch.length;
+          setFailure(error, {
+            phase: "startup-keyword-refresh",
+            batchSize: batch.length,
+            keywordPreview: batch.slice(0, 5).map((item) => item.keyword),
+            isAuthReauthRequired,
+          });
+          if (isAuthReauthRequired) {
+            break;
           }
-          if (isExhaustedBatchFailure(error)) {
-            return false;
-          }
-          return isTransientStartupFailure(error);
-        });
-        state.counters.refreshedKeywordCount += batch.length;
-      } catch (error) {
-        const isAuthReauthRequired =
-          deps.isAuthReauthRequiredError?.(error) === true;
-        state.counters.failedKeywordCount += batch.length;
-        setFailure(error, {
-          phase: "startup-keyword-refresh",
-          batchSize: batch.length,
-          keywordPreview: batch.slice(0, 5).map((item) => item.keyword),
-          isAuthReauthRequired,
-        });
-        if (isAuthReauthRequired) {
-          break;
         }
       }
+    } finally {
+      await candidates.close();
     }
   };
 

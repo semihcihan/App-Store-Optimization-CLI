@@ -142,6 +142,8 @@ const lanes: Record<DashboardDbTaskName, DashboardDbLane> = {
   keywordsToAdd: interactiveReads,
   lastKeywordAddedAt: interactiveReads,
   refreshCandidates: refreshReads,
+  refreshCandidateBatch: refreshReads,
+  releaseRefreshCandidates: refreshReads,
   createAppKeywords: writes,
   deleteAppKeywords: writes,
   setAppKeywordFavorite: writes,

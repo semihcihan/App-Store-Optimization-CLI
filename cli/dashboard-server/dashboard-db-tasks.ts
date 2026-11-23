@@ -1,18 +1,20 @@
+import { randomUUID } from "node:crypto";
 import {
   createAppKeywords,
   deleteAppKeywords,
   deleteAppKeywordsByAppId,
   getAppLastKeywordAddedAtMap,
-  listAllAppKeywords,
   listByApp,
   setAppKeywordFavorite,
   setAppKeywordNotes,
 } from "../db/app-keywords";
-import { listKeywords } from "../db/aso-keywords";
+import {
+  readKeywordRefreshCandidates,
+  type KeywordRefreshItem,
+} from "../db/keyword-refresh-candidates";
 import {
   deleteOwnedAppById,
   getOwnedAppById,
-  listOwnedAppIdsByKind,
   upsertOwnedApps,
   upsertOwnedAppSnapshots,
 } from "../db/owned-apps";
@@ -27,7 +29,10 @@ import {
   DEFAULT_RESEARCH_APP_NAME,
 } from "../shared/aso-research";
 import { readKeywordPage } from "./keyword-page";
-import { selectKeywordRefreshCandidates } from "./startup-refresh-manager";
+
+// Keep the selection on the refresh worker. Batches share its snapshot without
+// keeping a SQLite read transaction open during network calls.
+let refreshSelection: { id: string; items: KeywordRefreshItem[] } | undefined;
 
 export function ensureDefaultResearchAppExists(): void {
   if (!getOwnedAppById(DEFAULT_RESEARCH_APP_ID)) {
@@ -61,20 +66,28 @@ export const dashboardDbTasks = {
     country: string,
     includeResearch: boolean,
     nowMs: number
-  ) =>
-    getDb().transaction(() => {
-      const ownedAppIds = listOwnedAppIdsByKind("owned");
-      const researchAppIds = includeResearch
-        ? listOwnedAppIdsByKind("research")
-        : [];
-      return selectKeywordRefreshCandidates({
-        keywords: listKeywords(country),
-        appKeywords: listAllAppKeywords(country),
-        associatedAppIds: new Set([...ownedAppIds, ...researchAppIds]),
-        orderRelevantAppIds: new Set(ownedAppIds),
-        nowMs,
-      });
-    })(),
+  ) => {
+    const items = readKeywordRefreshCandidates(
+      getDb(),
+      country,
+      includeResearch,
+      nowMs
+    );
+    const id = randomUUID();
+    refreshSelection = { id, items };
+    return { id, count: items.length };
+  },
+  refreshCandidateBatch: (id: string, offset: number, limit: number) => {
+    if (refreshSelection?.id !== id) {
+      throw new Error(
+        "Startup refresh candidate selection is no longer available."
+      );
+    }
+    return refreshSelection.items.slice(offset, offset + limit);
+  },
+  releaseRefreshCandidates: (id: string) => {
+    if (refreshSelection?.id === id) refreshSelection = undefined;
+  },
   createAppKeywords,
   deleteAppKeywords,
   setAppKeywordFavorite,

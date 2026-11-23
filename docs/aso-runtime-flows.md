@@ -163,7 +163,7 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
 ## Dashboard database access
 
 - Keyword pages read counts, rows, and app associations in one SQLite snapshot. The dashboard prepares the JSON on the same worker after releasing the snapshot.
-- Startup candidate discovery uses its own read connection. A page request can complete while discovery runs, and both readers can see committed data while a writer waits for a shared SQLite file.
+- Startup candidate discovery uses its own read connection. The query returns only the keyword and popularity of eligible rows. The worker holds that selection and hands the server one batch at a time. Page reads can complete during discovery, and both readers can see committed data while a writer waits for a shared SQLite file.
 - Dashboard writes use a bounded queue that gives waiting user actions priority over background work. Writes keep their original app, country, and keyword arguments. Database-backed API requests can return a retryable busy response when the queue is full or a lock times out.
 - Keyword metrics, previous positions, and new history points commit together. The CLI and dashboard continue to share the same database in WAL mode.
 
@@ -174,9 +174,9 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
    - `includeResearchAppsInKeywordRefresh` controls whether research-associated keywords are eligible for popularity/difficulty refresh. Owned-app associations are always eligible.
 2. Select eligible keywords with finite popularity where at least one is true:
    - popularity TTL is stale
-   - difficulty has never been computed
+   - one or more required keyword metrics are missing
    - order TTL is stale (owned-associated keywords only; research-only keywords do not use order staleness as a refresh trigger)
-3. Run the same keyword pipeline used by CLI fetch in non-interactive mode, in batches while pausing for foreground mutations.
+3. Run the same keyword pipeline used by CLI fetch in non-interactive mode. The refresh pauses before sending the next batch while a foreground mutation is active. A new run after reauthentication checks the current database again.
    - Transient non-auth batch failures get one bounded retry.
    - Exhausted `All keywords failed (...)` batch failures are not retried at startup-manager level.
    - Auth-required failures skip retry and stop remaining startup batches for that run.

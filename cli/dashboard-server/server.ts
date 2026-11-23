@@ -138,12 +138,19 @@ function runAsForegroundMutationSync(operation: () => void): void {
 
 const startupRefreshManager = createStartupRefreshManager({
   country: DEFAULT_ASO_COUNTRY,
-  loadCandidates: (country, nowMs) =>
-    runDashboardDbTask("refreshCandidates", [
+  loadCandidates: async (country, nowMs) => {
+    const { id, count } = await runDashboardDbTask("refreshCandidates", [
       country,
       readDashboardSettings().includeResearchAppsInKeywordRefresh,
       nowMs,
-    ]),
+    ]);
+    return {
+      count,
+      readBatch: (offset, limit) =>
+        runDashboardDbTask("refreshCandidateBatch", [id, offset, limit]),
+      close: () => runDashboardDbTask("releaseRefreshCandidates", [id]),
+    };
+  },
   enrichKeywords: (country, items) =>
     withDashboardDbWrites(true, () => keywordPipelineService.refreshStartup(country, items)),
   isForegroundBusy: () => foregroundMutationCount > 0,

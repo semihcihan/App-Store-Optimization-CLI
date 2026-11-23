@@ -1,44 +1,17 @@
 import {
   createStartupRefreshManager,
-  selectKeywordRefreshCandidates,
-  type KeywordRefreshItem,
+  type StartupRefreshCandidates,
 } from "./startup-refresh-manager";
-import type { StoredAppKeyword, StoredAsoKeyword } from "../db";
+import type { KeywordRefreshItem } from "../db/keyword-refresh-candidates";
 
-function buildKeyword(
-  overrides: Partial<StoredAsoKeyword>
-): StoredAsoKeyword {
+function fixtureCandidates(...keywords: string[]): StartupRefreshCandidates {
   return {
-    keyword: "term",
-    normalizedKeyword: "term",
-    country: "US",
-    popularity: 10,
-    difficultyScore: 20,
-    minDifficultyScore: 5,
-    isBrandKeyword: null,
-    appCount: 10,
-    keywordMatch: "titleExactPhrase",
-    orderedAppIds: ["app-1"],
-    createdAt: "2026-01-01T00:00:00.000Z",
-    updatedAt: "2026-01-01T00:00:00.000Z",
-    orderExpiresAt: "2099-01-01T00:00:00.000Z",
-    popularityExpiresAt: "2099-01-30T00:00:00.000Z",
-    ...overrides,
-  };
-}
-
-function buildAssociation(
-  overrides: Partial<StoredAppKeyword>
-): StoredAppKeyword {
-  return {
-    appId: "app-1",
-    keyword: "term",
-    country: "US",
-    isFavorite: false,
-    notes: "",
-    previousPosition: null,
-    addedAt: "2026-01-01T00:00:00.000Z",
-    ...overrides,
+    count: keywords.length,
+    readBatch: async (offset, limit) =>
+      keywords
+        .slice(offset, offset + limit)
+        .map((keyword) => ({ keyword, popularity: 10 })),
+    close: async () => {},
   };
 }
 
@@ -56,147 +29,18 @@ async function waitForManagerToFinish(
     }
     await Promise.resolve();
   }
-}
-
-function createManagerForFixtures({
-  listKeywords,
-  listAppKeywords,
-  listAssociatedAppIds,
-  listOrderRelevantAppIds,
-  ...deps
-}: Omit<Parameters<typeof createStartupRefreshManager>[0], "loadCandidates"> & {
-  listKeywords: (country: string) => StoredAsoKeyword[];
-  listAppKeywords: (country: string) => StoredAppKeyword[];
-  listAssociatedAppIds: () => Set<string>;
-  listOrderRelevantAppIds: () => Set<string>;
-}) {
-  return createStartupRefreshManager({
-    ...deps,
-    loadCandidates: async (country, nowMs) => selectKeywordRefreshCandidates({
-      keywords: listKeywords(country),
-      appKeywords: listAppKeywords(country),
-      associatedAppIds: listAssociatedAppIds(),
-      orderRelevantAppIds: listOrderRelevantAppIds(),
-      nowMs,
-    }),
-  });
+  throw new Error("Refresh did not reach a terminal state");
 }
 
 describe("startup-refresh-manager", () => {
-  it("does not select research-only keywords for order-stale refresh", () => {
-    const now = Date.parse("2026-03-07T00:00:00.000Z");
-    const selected = selectKeywordRefreshCandidates({
-      keywords: [
-        buildKeyword({
-          keyword: "order-stale",
-          normalizedKeyword: "order-stale",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-        buildKeyword({ keyword: "fresh", normalizedKeyword: "fresh" }),
-        buildKeyword({
-          keyword: "difficulty-missing",
-          normalizedKeyword: "difficulty-missing",
-          difficultyScore: null,
-          minDifficultyScore: null,
-          appCount: null,
-          keywordMatch: null,
-        }),
-        buildKeyword({
-          keyword: "popularity-stale",
-          normalizedKeyword: "popularity-stale",
-          popularityExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-        buildKeyword({
-          keyword: "research-order-stale",
-          normalizedKeyword: "research-order-stale",
-          popularity: 30,
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-        buildKeyword({
-          keyword: "research-popularity-stale",
-          normalizedKeyword: "research-popularity-stale",
-          popularity: 31,
-          popularityExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-        buildKeyword({
-          keyword: "research-difficulty-missing",
-          normalizedKeyword: "research-difficulty-missing",
-          popularity: 32,
-          difficultyScore: null,
-          minDifficultyScore: null,
-          appCount: null,
-          keywordMatch: null,
-        }),
-        buildKeyword({
-          keyword: "no-popularity",
-          normalizedKeyword: "no-popularity",
-          popularity: Number.NaN,
-        }),
-      ],
-      appKeywords: [
-        buildAssociation({ appId: "app-1", keyword: "order-stale" }),
-        buildAssociation({ appId: "app-1", keyword: "fresh" }),
-        buildAssociation({ appId: "app-1", keyword: "difficulty-missing" }),
-        buildAssociation({ appId: "app-1", keyword: "popularity-stale" }),
-        buildAssociation({
-          appId: "research:ideas",
-          keyword: "research-order-stale",
-        }),
-        buildAssociation({
-          appId: "research:ideas",
-          keyword: "research-popularity-stale",
-        }),
-        buildAssociation({
-          appId: "research:ideas",
-          keyword: "research-difficulty-missing",
-        }),
-        buildAssociation({ appId: "app-1", keyword: "no-popularity" }),
-      ],
-      associatedAppIds: new Set(["app-1", "research:ideas"]),
-      orderRelevantAppIds: new Set(["app-1"]),
-      nowMs: now,
-    });
-
-    expect(selected).toEqual<KeywordRefreshItem[]>([
-      { keyword: "order-stale", popularity: 10 },
-      { keyword: "difficulty-missing", popularity: 10 },
-      { keyword: "popularity-stale", popularity: 10 },
-      { keyword: "research-popularity-stale", popularity: 31 },
-      { keyword: "research-difficulty-missing", popularity: 32 },
-    ]);
-  });
-
   it("retries failed batch once and records successful counters", async () => {
     let now = Date.parse("2026-03-07T00:00:00.000Z");
     const enrichCalls: KeywordRefreshItem[][] = [];
     const errors: unknown[] = [];
 
-    const manager = createManagerForFixtures({
+    const manager = createStartupRefreshManager({
       country: "US",
-      listKeywords: () => [
-        buildKeyword({
-          keyword: "k1",
-          normalizedKeyword: "k1",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-        buildKeyword({
-          keyword: "k2",
-          normalizedKeyword: "k2",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-        buildKeyword({
-          keyword: "k3",
-          normalizedKeyword: "k3",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-      ],
-      listAppKeywords: () => [
-        buildAssociation({ keyword: "k1", appId: "app-1" }),
-        buildAssociation({ keyword: "k2", appId: "app-1" }),
-        buildAssociation({ keyword: "k3", appId: "app-1" }),
-      ],
-      listAssociatedAppIds: () => new Set(["app-1"]),
-      listOrderRelevantAppIds: () => new Set(["app-1"]),
+      loadCandidates: async () => fixtureCandidates("k1", "k2", "k3"),
       enrichKeywords: async (_country, items) => {
         enrichCalls.push(items);
         if (enrichCalls.length === 1) {
@@ -224,13 +68,66 @@ describe("startup-refresh-manager", () => {
     expect(state.counters.refreshedKeywordCount).toBe(3);
     expect(state.counters.failedKeywordCount).toBe(0);
     expect(state.requiresReauthentication).toBe(false);
-    expect(enrichCalls).toHaveLength(3);
+    expect(enrichCalls.map((batch) => batch.map(({ keyword }) => keyword))).toEqual([
+      ["k1", "k2"],
+      ["k1", "k2"],
+      ["k3"],
+    ]);
     expect(errors).toHaveLength(0);
   });
 
+  it("waits for a foreground edit that starts while the batch is being read", async () => {
+    const candidates = fixtureCandidates("term");
+    let finishRead!: (items: KeywordRefreshItem[]) => void;
+    const reading = new Promise<KeywordRefreshItem[]>((resolve) => {
+      finishRead = resolve;
+    });
+    let notifyRead!: () => void;
+    const readStarted = new Promise<void>((resolve) => {
+      notifyRead = resolve;
+    });
+    candidates.readBatch = async () => {
+      notifyRead();
+      return reading;
+    };
+    let foregroundBusy = false;
+    let finishEdit!: () => void;
+    const editing = new Promise<void>((resolve) => {
+      finishEdit = resolve;
+    });
+    let notifyPaused!: () => void;
+    const foregroundPause = new Promise<void>((resolve) => {
+      notifyPaused = resolve;
+    });
+    const sleep = async () => {
+      notifyPaused();
+      await editing;
+    };
+    const enrichKeywords = jest.fn(async () => []);
+    const manager = createStartupRefreshManager({
+      country: "US",
+      loadCandidates: async () => candidates,
+      enrichKeywords,
+      isForegroundBusy: () => foregroundBusy,
+      sleep,
+    });
+
+    manager.start();
+    await readStarted;
+    foregroundBusy = true;
+    finishRead([{ keyword: "term", popularity: 10 }]);
+    await foregroundPause;
+    expect(enrichKeywords).not.toHaveBeenCalled();
+    foregroundBusy = false;
+    finishEdit();
+    await waitForManagerToFinish(manager);
+    expect(manager.getState().status).toBe("completed");
+    expect(enrichKeywords).toHaveBeenCalledTimes(1);
+  });
+
   it("does not start a batch when stopped during candidate discovery", async () => {
-    let finishDiscovery!: (items: KeywordRefreshItem[]) => void;
-    const discovery = new Promise<KeywordRefreshItem[]>((resolve) => {
+    let finishDiscovery!: (items: StartupRefreshCandidates) => void;
+    const discovery = new Promise<StartupRefreshCandidates>((resolve) => {
       finishDiscovery = resolve;
     });
     const enrichKeywords = jest.fn(async () => []);
@@ -244,42 +141,38 @@ describe("startup-refresh-manager", () => {
     manager.start();
     expect(manager.getState().status).toBe("running");
     manager.stop();
-    finishDiscovery([{ keyword: "term", popularity: 10 }]);
+    const candidates = fixtureCandidates("term");
+    const close = jest.spyOn(candidates, "close");
+    const readBatch = jest.spyOn(candidates, "readBatch");
+    finishDiscovery(candidates);
     await waitForManagerToFinish(manager);
-    expect(manager.getState()).toMatchObject({ status: "stopped", stopRequested: false });
+    expect(manager.getState()).toMatchObject({
+      status: "stopped",
+      stopRequested: false,
+    });
     expect(enrichKeywords).not.toHaveBeenCalled();
+    expect(readBatch).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(1);
   });
 
   it("stops refresh at the next batch boundary", async () => {
     const enrichCalls: KeywordRefreshItem[][] = [];
     let releaseBatch = () => {};
+    let notifyStarted!: () => void;
+    const batchStarted = new Promise<void>((resolve) => {
+      notifyStarted = resolve;
+    });
     const batchGate = new Promise<void>((resolve) => {
       releaseBatch = resolve;
     });
 
     let manager!: ReturnType<typeof createStartupRefreshManager>;
-    manager = createManagerForFixtures({
+    manager = createStartupRefreshManager({
       country: "US",
-      listKeywords: () => [
-        buildKeyword({
-          keyword: "k1",
-          normalizedKeyword: "k1",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-        buildKeyword({
-          keyword: "k2",
-          normalizedKeyword: "k2",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-      ],
-      listAppKeywords: () => [
-        buildAssociation({ keyword: "k1", appId: "app-1" }),
-        buildAssociation({ keyword: "k2", appId: "app-1" }),
-      ],
-      listAssociatedAppIds: () => new Set(["app-1"]),
-      listOrderRelevantAppIds: () => new Set(["app-1"]),
+      loadCandidates: async () => fixtureCandidates("k1", "k2"),
       enrichKeywords: async (_country, items) => {
         enrichCalls.push(items);
+        notifyStarted();
         await batchGate;
       },
       isForegroundBusy: () => false,
@@ -289,7 +182,7 @@ describe("startup-refresh-manager", () => {
     });
 
     manager.start();
-    await Promise.resolve();
+    await batchStarted;
     manager.stop();
     releaseBatch();
     await waitForManagerToFinish(manager);
@@ -307,23 +200,19 @@ describe("startup-refresh-manager", () => {
       "Apple Search Ads session expired. Reauthentication is required."
     );
     let rejectBatch!: (error: Error) => void;
+    let notifyStarted!: () => void;
+    const batchStarted = new Promise<void>((resolve) => {
+      notifyStarted = resolve;
+    });
     const batchGate = new Promise<void>((_resolve, reject) => {
       rejectBatch = reject;
     });
 
-    const manager = createManagerForFixtures({
+    const manager = createStartupRefreshManager({
       country: "US",
-      listKeywords: () => [
-        buildKeyword({
-          keyword: "k1",
-          normalizedKeyword: "k1",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-      ],
-      listAppKeywords: () => [buildAssociation({ keyword: "k1", appId: "app-1" })],
-      listAssociatedAppIds: () => new Set(["app-1"]),
-      listOrderRelevantAppIds: () => new Set(["app-1"]),
+      loadCandidates: async () => fixtureCandidates("k1"),
       enrichKeywords: async () => {
+        notifyStarted();
         await batchGate;
       },
       isForegroundBusy: () => false,
@@ -334,7 +223,7 @@ describe("startup-refresh-manager", () => {
     });
 
     manager.start();
-    await Promise.resolve();
+    await batchStarted;
     manager.stop();
     rejectBatch(authError);
     await waitForManagerToFinish(manager);
@@ -349,18 +238,9 @@ describe("startup-refresh-manager", () => {
   it("marks batch failed when retry also fails", async () => {
     const errors: unknown[] = [];
 
-    const manager = createManagerForFixtures({
+    const manager = createStartupRefreshManager({
       country: "US",
-      listKeywords: () => [
-        buildKeyword({
-          keyword: "k1",
-          normalizedKeyword: "k1",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-      ],
-      listAppKeywords: () => [buildAssociation({ keyword: "k1", appId: "app-1" })],
-      listAssociatedAppIds: () => new Set(["app-1"]),
-      listOrderRelevantAppIds: () => new Set(["app-1"]),
+      loadCandidates: async () => fixtureCandidates("k1"),
       enrichKeywords: async () => {
         throw Object.assign(new Error("always fails transiently"), {
           code: "ETIMEDOUT",
@@ -389,18 +269,9 @@ describe("startup-refresh-manager", () => {
   it("does not retry deterministic non-transient batch failures", async () => {
     let enrichCalls = 0;
 
-    const manager = createManagerForFixtures({
+    const manager = createStartupRefreshManager({
       country: "US",
-      listKeywords: () => [
-        buildKeyword({
-          keyword: "k1",
-          normalizedKeyword: "k1",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-      ],
-      listAppKeywords: () => [buildAssociation({ keyword: "k1", appId: "app-1" })],
-      listAssociatedAppIds: () => new Set(["app-1"]),
-      listOrderRelevantAppIds: () => new Set(["app-1"]),
+      loadCandidates: async () => fixtureCandidates("k1"),
       enrichKeywords: async () => {
         enrichCalls += 1;
         throw new Error("deterministic failure");
@@ -422,23 +293,17 @@ describe("startup-refresh-manager", () => {
   });
 
   it("marks auth-required failures and allows restart after failure", async () => {
-    let attempt = 0;
+    const attemptedKeywords: string[] = [];
+    const loadCandidates = jest
+      .fn(async () => fixtureCandidates("after-auth"))
+      .mockResolvedValueOnce(fixtureCandidates("before-auth"));
 
-    const manager = createManagerForFixtures({
+    const manager = createStartupRefreshManager({
       country: "US",
-      listKeywords: () => [
-        buildKeyword({
-          keyword: "k1",
-          normalizedKeyword: "k1",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-      ],
-      listAppKeywords: () => [buildAssociation({ keyword: "k1", appId: "app-1" })],
-      listAssociatedAppIds: () => new Set(["app-1"]),
-      listOrderRelevantAppIds: () => new Set(["app-1"]),
-      enrichKeywords: async () => {
-        attempt += 1;
-        if (attempt === 1) {
+      loadCandidates: loadCandidates,
+      enrichKeywords: async (_country, [item]) => {
+        attemptedKeywords.push(item.keyword);
+        if (attemptedKeywords.length === 1) {
           throw new Error(
             "Apple Search Ads session expired. Reauthentication is required."
           );
@@ -473,38 +338,16 @@ describe("startup-refresh-manager", () => {
         requiresReauthentication: false,
       })
     );
-    expect(attempt).toBe(2);
+    expect(loadCandidates).toHaveBeenCalledTimes(2);
+    expect(attemptedKeywords).toEqual(["before-auth", "after-auth"]);
   });
 
   it("stops startup refresh after first auth-required batch failure", async () => {
     let attempt = 0;
 
-    const manager = createManagerForFixtures({
+    const manager = createStartupRefreshManager({
       country: "US",
-      listKeywords: () => [
-        buildKeyword({
-          keyword: "k1",
-          normalizedKeyword: "k1",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-        buildKeyword({
-          keyword: "k2",
-          normalizedKeyword: "k2",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-        buildKeyword({
-          keyword: "k3",
-          normalizedKeyword: "k3",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-      ],
-      listAppKeywords: () => [
-        buildAssociation({ keyword: "k1", appId: "app-1" }),
-        buildAssociation({ keyword: "k2", appId: "app-1" }),
-        buildAssociation({ keyword: "k3", appId: "app-1" }),
-      ],
-      listAssociatedAppIds: () => new Set(["app-1"]),
-      listOrderRelevantAppIds: () => new Set(["app-1"]),
+      loadCandidates: async () => fixtureCandidates("k1", "k2", "k3"),
       enrichKeywords: async () => {
         attempt += 1;
         throw new Error(
@@ -535,32 +378,9 @@ describe("startup-refresh-manager", () => {
   it("does not retry exhausted all-keywords-failed batches", async () => {
     let enrichCalls = 0;
 
-    const manager = createManagerForFixtures({
+    const manager = createStartupRefreshManager({
       country: "US",
-      listKeywords: () => [
-        buildKeyword({
-          keyword: "k1",
-          normalizedKeyword: "k1",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-        buildKeyword({
-          keyword: "k2",
-          normalizedKeyword: "k2",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-        buildKeyword({
-          keyword: "k3",
-          normalizedKeyword: "k3",
-          orderExpiresAt: "2026-03-06T00:00:00.000Z",
-        }),
-      ],
-      listAppKeywords: () => [
-        buildAssociation({ keyword: "k1", appId: "app-1" }),
-        buildAssociation({ keyword: "k2", appId: "app-1" }),
-        buildAssociation({ keyword: "k3", appId: "app-1" }),
-      ],
-      listAssociatedAppIds: () => new Set(["app-1"]),
-      listOrderRelevantAppIds: () => new Set(["app-1"]),
+      loadCandidates: async () => fixtureCandidates("k1", "k2", "k3"),
       enrichKeywords: async () => {
         enrichCalls += 1;
         throw new Error("All keywords failed (1): k1:INSUFFICIENT_DOCS(503)");

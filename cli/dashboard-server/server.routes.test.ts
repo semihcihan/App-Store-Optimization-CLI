@@ -3,7 +3,6 @@ import { jest } from "@jest/globals";
 import {
   deleteOwnedAppById,
   getOwnedAppById,
-  listOwnedAppIdsByKind,
   listOwnedApps,
   upsertOwnedApps,
   upsertOwnedAppSnapshots,
@@ -12,12 +11,11 @@ import {
   deleteAppKeywords,
   deleteAppKeywordsByAppId,
   getAppLastKeywordAddedAtMap,
-  listAllAppKeywords,
   setAppKeywordFavorite,
   setAppKeywordNotes,
 } from "../db/app-keywords";
 import { listAppKeywordPositionHistory } from "../db/app-keyword-position-history";
-import { getKeyword, listKeywords } from "../db/aso-keywords";
+import { getKeyword } from "../db/aso-keywords";
 import {
   getKeywordFailures,
 } from "../db/aso-keyword-failures";
@@ -45,13 +43,19 @@ import {
 } from "../db/sensor-tower-app-metrics";
 
 let mockAsoConfig: Record<string, unknown> = {};
+const mockDiscoverRefresh = jest.fn(async (..._args: unknown[]) => ({ id: "fixture", count: 0 }));
+const mockReleaseRefresh = jest.fn();
+
 
 jest.mock("./dashboard-db", () => ({
   withDashboardDbWrites: (_background: boolean, operation: () => unknown) => operation(),
-  runDashboardDbTask: async (name: string, args: unknown[]) =>
-    jest.requireActual<{
+  runDashboardDbTask: async (name: string, args: unknown[]) => {
+    if (name === "refreshCandidates") return mockDiscoverRefresh(...args);
+    if (name === "releaseRefreshCandidates") return mockReleaseRefresh(...args);
+    return jest.requireActual<{
       executeDashboardDbTask: (name: string, args: unknown[]) => unknown;
-    }>("./dashboard-db-tasks").executeDashboardDbTask(name, args),
+    }>("./dashboard-db-tasks").executeDashboardDbTask(name, args);
+  },
 }));
 
 jest.mock("../services/runtime/version-check-service", () => ({
@@ -61,14 +65,12 @@ jest.mock("../services/runtime/version-check-service", () => ({
 jest.mock("../db/owned-apps", () => ({
   deleteOwnedAppById: jest.fn(() => 0),
   getOwnedAppById: jest.fn(() => null),
-  listOwnedAppIdsByKind: jest.fn(() => []),
   listOwnedApps: jest.fn(() => []),
   upsertOwnedApps: jest.fn(),
   upsertOwnedAppSnapshots: jest.fn(),
 }));
 
 jest.mock("../db/app-keywords", () => ({
-  listAllAppKeywords: jest.fn(() => []),
   listByApp: jest.fn(() => []),
   createAppKeywords: jest.fn(),
   deleteAppKeywords: jest.fn(() => 0),
@@ -83,7 +85,6 @@ jest.mock("../db/app-keyword-position-history", () => ({
 }));
 
 jest.mock("../db/aso-keywords", () => ({
-  listKeywords: jest.fn(() => []),
   getKeyword: jest.fn(() => null),
   upsertKeywords: jest.fn(),
 }));
@@ -283,7 +284,6 @@ describe("dashboard server routes", () => {
   const mockGetDb = jest.mocked(getDb);
   const mockGetOwnedAppById = jest.mocked(getOwnedAppById);
   const mockDeleteOwnedAppById = jest.mocked(deleteOwnedAppById);
-  const mockListOwnedAppIdsByKind = jest.mocked(listOwnedAppIdsByKind);
   const mockListOwnedApps = jest.mocked(listOwnedApps);
   const mockUpsertOwnedApps = jest.mocked(upsertOwnedApps);
   const mockUpsertOwnedAppSnapshots = jest.mocked(upsertOwnedAppSnapshots);
@@ -291,8 +291,6 @@ describe("dashboard server routes", () => {
   const mockListAppKeywordPositionHistory = jest.mocked(
     listAppKeywordPositionHistory
   );
-  const mockListKeywords = jest.mocked(listKeywords);
-  const mockListAllAppKeywords = jest.mocked(listAllAppKeywords);
   const mockGetKeywordFailures = jest.mocked(getKeywordFailures);
   const mockDeleteAppKeywords = jest.mocked(deleteAppKeywords);
   const mockDeleteAppKeywordsByAppId = jest.mocked(deleteAppKeywordsByAppId);
@@ -328,11 +326,8 @@ describe("dashboard server routes", () => {
     } as any);
     mockGetOwnedAppById.mockReturnValue(null);
     mockDeleteOwnedAppById.mockReturnValue(0);
-    mockListOwnedAppIdsByKind.mockReturnValue([]);
     mockListOwnedApps.mockReturnValue([]);
     mockGetAppLastKeywordAddedAtMap.mockReturnValue(new Map());
-    mockListKeywords.mockReturnValue([]);
-    mockListAllAppKeywords.mockReturnValue([]);
     mockGetKeywordFailures.mockReturnValue([]);
     mockDeleteAppKeywords.mockReturnValue(0);
     mockDeleteAppKeywordsByAppId.mockReturnValue(0);
@@ -418,34 +413,47 @@ describe("dashboard server routes", () => {
     );
   });
 
-  it("starts startup refresh on demand", async () => {
-    const response = await request({
-      method: "POST",
-      path: "/api/aso/refresh/start",
-    });
+  it("serves the cached page and accepts stop while manual refresh discovers candidates", async () => {
+    mockAsoConfig.dashboardSettings = {
+      refreshMode: "manual",
+      includeResearchAppsInKeywordRefresh: false,
+    };
+    mockGetDb.mockReturnValue(createPagedKeywordDbMock({
+      summary: { total_count: 1, failed_count: 0, pending_count: 0 },
+      filteredCount: 1,
+      rows: [{ keyword: "cached", normalized_keyword: "cached", ordered_app_ids: "[]" }],
+    }) as any);
 
-    expect(response.statusCode).toBe(202);
-    expect(response.json?.success).toBe(true);
-    expect(response.json?.data).toEqual(
-      expect.objectContaining({
-        status: expect.any(String),
-      })
-    );
-  });
+    let finishDiscovery!: (selection: { id: string; count: number }) => void;
+    mockDiscoverRefresh.mockImplementationOnce(() => new Promise((resolve) => {
+      finishDiscovery = resolve;
+    }));
 
-  it("stops startup refresh on demand", async () => {
-    const response = await request({
-      method: "POST",
-      path: "/api/aso/refresh/stop",
-    });
+    try {
+      const start = await request({ method: "POST", path: "/api/aso/refresh/start" });
+      expect(start.statusCode).toBe(202);
+      expect(start.json?.data.status).toBe("running");
+      expect(mockDiscoverRefresh).toHaveBeenCalledWith("US", false, expect.any(Number));
 
-    expect(response.statusCode).toBe(202);
-    expect(response.json?.success).toBe(true);
-    expect(response.json?.data).toEqual(
-      expect.objectContaining({
-        status: expect.any(String),
-      })
-    );
+      const cached = await request({
+        method: "GET",
+        path: "/api/aso/keywords?country=US&appId=research",
+      });
+      expect(cached.statusCode).toBe(200);
+      expect(cached.json?.data.items).toEqual([expect.objectContaining({ keyword: "cached" })]);
+
+      const stop = await request({ method: "POST", path: "/api/aso/refresh/stop" });
+      expect(stop.statusCode).toBe(202);
+      expect(stop.json?.data.stopRequested).toBe(true);
+    } finally {
+      finishDiscovery({ id: "pending-discovery", count: 1 });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+
+    const stopped = await request({ method: "GET", path: "/api/aso/refresh-status" });
+    expect(stopped.json?.data.status).toBe("stopped");
+    expect(mockReleaseRefresh).toHaveBeenCalledWith("pending-discovery");
+    expect(keywordPipelineService.refreshStartup).not.toHaveBeenCalled();
   });
 
   it("returns default dashboard settings", async () => {

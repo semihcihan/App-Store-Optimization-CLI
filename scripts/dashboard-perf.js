@@ -360,15 +360,18 @@ async function runFixture(browser, entry, size, scenario, trial, record) {
   try {
     const listening = await fixture.waitFor("listening");
     origin = listening.origin;
-    record(
-      `startup/${scenario}`,
-      await measure(
+    const [startup, discoveryMs] = await Promise.all([
+      measure(
         fixture,
         origin,
         () => firstUsableView(page, origin, listening.at),
         { startup: true }
-      )
-    );
+      ),
+      waitForStatus(origin, "/api/aso/refresh-status", (data) =>
+        data.status === "completed" || data.counters.eligibleKeywordCount > 0
+      ).then(() => Date.now() - listening.at),
+    ]);
+    record(`startup/${scenario}`, { ...startup, discoveryMs });
 
     if (scenario === "eligible") {
       await fixture.waitFor("refresh-waiting");
@@ -594,6 +597,9 @@ async function main() {
                 listeningToUsableMs: percentiles(
                   runs.map((run) => run.listeningToUsableMs)
                 ),
+              }),
+              ...(runs[0].discoveryMs !== undefined && {
+                discoveryMs: percentiles(runs.map((run) => run.discoveryMs)),
               }),
               ...(runs[0].browserLongTasksMs && {
                 browserLongTasksMs: percentiles(
