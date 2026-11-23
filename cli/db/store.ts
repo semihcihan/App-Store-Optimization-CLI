@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import Database from "better-sqlite3";
 import { ASO_ENV } from "../shared/aso-env";
+import { migrateAppKeywordRanks } from "./app-keyword-ranks";
 let db: Database.Database | null = null;
 let initializedOptions: { readonly?: boolean; timeout?: number } | undefined;
 
@@ -176,7 +177,12 @@ function initializeDatabase(database: Database.Database): void {
   database.exec(`
     CREATE INDEX IF NOT EXISTS idx_app_keywords_country_app_favorite
       ON app_keywords(country, app_id, is_favorite);
+    CREATE INDEX IF NOT EXISTS idx_aso_keywords_dashboard_page
+      ON aso_keywords(
+        country, normalized_keyword, keyword, popularity, difficulty_score, app_count, is_brand_keyword, updated_at
+      );
   `);
+  migrateAppKeywordRanks(database);
 }
 
 export function getDbPath(): string {

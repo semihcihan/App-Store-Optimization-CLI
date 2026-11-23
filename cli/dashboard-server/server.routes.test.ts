@@ -259,7 +259,7 @@ async function request(params: {
 function createPagedKeywordDbMock(params: {
   summary: { total_count: number; failed_count: number; pending_count: number };
   filteredCount: number;
-  rows: unknown[];
+  rows: Array<{ normalized_keyword: string } & Record<string, unknown>>;
   associations?: unknown[];
 }) {
   const getResponses: unknown[] = [
@@ -267,6 +267,7 @@ function createPagedKeywordDbMock(params: {
     { total_count: params.filteredCount },
   ];
   const allResponses: unknown[][] = [
+    params.rows.map(({ normalized_keyword }) => ({ normalized_keyword })),
     params.rows,
     params.associations ?? [],
   ];

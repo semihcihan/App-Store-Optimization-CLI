@@ -99,6 +99,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 7. `GET /api/aso/keywords` (app-scoped) keeps app-associated failed keywords visible with `keywordStatus="failed"` even when no `aso_keywords` row exists yet (for example, popularity-stage failures).
    - App-scoped keyword reads are always paginated and require `appId`, with server-side search/filter/sort (`keyword`, `minPopularity`, `maxDifficulty`, `brand`, `favorite`, `minRank`, `maxRank`, `sortBy`, `sortDir`, `page`, `pageSize`); `sortBy=addedAt` uses the app-specific association timestamp.
    - Paginated response shape is `{ items, page, pageSize, totalCount, totalPages, hasPrevPage, hasNextPage, associatedCount, failedCount, pendingCount }`.
+   - The dashboard requests `view=table` for the visible row fields, full notes, status, and the selected app's rank. The default response includes ordered app IDs, all associated positions, expiry timestamps, and failure details.
 8. Run background keyword work for misses:
    - full enrichment for `pendingItems`
      - enrichment is persisted per keyword as each worker finishes (progressive visibility on regular keyword polling).
@@ -162,7 +163,9 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
 
 ## Dashboard database access
 
-- Keyword pages read counts, rows, and app associations in one SQLite snapshot. The dashboard prepares the JSON on the same worker after releasing the snapshot.
+- Keyword pages read counts, ordered page keys, and row details in one SQLite snapshot. The page worker reuses counts for the same app, country, and filters while the database version stays the same. This also accounts for writes from other processes using the local database.
+- SQLite maintains the current rank on each keyword association when associations or stored rankings change. Existing databases backfill ranks once on upgrade. The page worker reads the stored rank for filtering and sorting, and loads details only for the selected keys.
+- Numbered pages use offsets over the ordered keys, with a deterministic tie-breaker. The dashboard prepares the response JSON after releasing the read snapshot.
 - Startup candidate discovery uses its own read connection. The query returns only the keyword and popularity of eligible rows. The worker holds that selection and hands the server one batch at a time. Page reads can complete during discovery, and both readers can see committed data while a writer waits for a shared SQLite file.
 - Dashboard writes use a bounded queue that gives waiting user actions priority over background work. Writes keep their original app, country, and keyword arguments. Database-backed API requests can return a retryable busy response when the queue is full or a lock times out.
 - Keyword metrics, previous positions, and new history points commit together. The CLI and dashboard continue to share the same database in WAL mode.

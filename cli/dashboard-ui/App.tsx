@@ -91,7 +91,6 @@ type KeywordItem = {
   addedAt?: string | null;
   updatedAt?: string;
   keywordStatus?: "ok" | "pending" | "failed";
-  orderedAppIds?: string[];
   positions?: Array<{ appId: string; previousPosition: number | null; currentPosition: number | null }>;
 };
 type KeywordPagedPayload = {
@@ -780,6 +779,7 @@ export function App() {
     const params = new URLSearchParams({
       country: DEFAULT_ASO_COUNTRY,
       appId,
+      view: "table",
       page: String(Math.max(1, requestedPage)),
       pageSize: String(KEYWORDS_PAGE_SIZE),
       sortBy,

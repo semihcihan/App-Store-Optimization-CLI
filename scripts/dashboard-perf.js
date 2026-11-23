@@ -275,7 +275,7 @@ async function exerciseControls(page) {
 }
 
 async function keywordPage(origin, size, appId, page, filter = "") {
-  const query = `appId=${appId}&country=US&pageSize=${pageSize}&page=${page}${filter}`;
+  const query = `appId=${appId}&country=US&view=table&pageSize=${pageSize}&page=${page}${filter}`;
   const { ms, bytes, data } = await request(
     origin,
     `/api/aso/keywords?${query}`
@@ -409,6 +409,7 @@ async function runFixture(browser, entry, size, scenario, trial, record) {
     ]) {
       for (const [depth, number] of [
         ["first", 1],
+        ["middle", Math.ceil(size / pageSize / 2)],
         ["last", size / pageSize],
       ]) {
         record(
