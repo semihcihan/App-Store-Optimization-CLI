@@ -517,6 +517,8 @@ export function App() {
   const {
     keywordFilter,
     setKeywordFilter,
+    keywordSearch,
+    clearKeywordFilter,
     maxDifficulty,
     setMaxDifficulty,
     minPopularity,
@@ -539,7 +541,6 @@ export function App() {
     setSortDir,
   } = useFiltersSort({ showRankingColumns });
 
-  const keywordSearch = keywordFilter.trim().toLowerCase();
   const queryMinRank = showRankingColumns ? minRank : DEFAULT_MIN_RANK;
   const queryMaxRank = showRankingColumns ? maxRank : DEFAULT_MAX_RANK;
   const keywordQuery = useMemo(() => {
@@ -2283,6 +2284,7 @@ export function App() {
     (minRank !== DEFAULT_MIN_RANK || maxRank !== DEFAULT_MAX_RANK);
   const hasFilters =
     keywordFilter.trim() !== "" ||
+    keywordSearch !== "" ||
     maxDifficulty !== DEFAULT_MAX_DIFFICULTY ||
     minPopularity !== DEFAULT_MIN_POPULARITY ||
     brandFilter !== DEFAULT_BRAND_FILTER ||
@@ -2650,7 +2652,7 @@ export function App() {
             size="sm"
             type="button"
             onClick={() => {
-              setKeywordFilter("");
+              clearKeywordFilter();
               setMaxDifficulty(DEFAULT_MAX_DIFFICULTY);
               setMinPopularity(DEFAULT_MIN_POPULARITY);
               setBrandFilter(DEFAULT_BRAND_FILTER);
@@ -2688,7 +2690,7 @@ export function App() {
                 variant="outline"
                 size="sm"
                 type="button"
-                disabled={keywordTable.navigationPage <= 1 || showLoading}
+                disabled={keywordTable.navigationPage <= 1}
                 onClick={() => keywordTable.move(-1)}
               >
                 Prev
@@ -2702,7 +2704,7 @@ export function App() {
                 variant="outline"
                 size="sm"
                 type="button"
-                disabled={keywordTable.navigationPage >= keywordTotalPages || showLoading}
+                disabled={keywordTable.navigationPage >= keywordTotalPages}
                 onClick={() => keywordTable.move(1)}
               >
                 Next

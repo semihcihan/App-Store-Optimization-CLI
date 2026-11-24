@@ -108,8 +108,10 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 
 ### Dashboard keyword views
 
-- Table reads are scoped to app, country, filters, sort, and requested page. A replacement request supersedes earlier results, errors, and loading updates.
+- Table reads are scoped to the app instance, country, filters, sort, and requested page. A replacement request supersedes earlier results, errors, and loading updates.
+- Keyword search applies the normalized text after a 300 ms pause in typing and starts on page 1. Reset filters cancels any pending search and applies the cleared filters immediately.
 - When paging under the same filters and sort, the table keeps the displayed rows and page label together until the next result arrives. Switching apps, filters, or sort clears the previous rows while the requested view loads. Row selection follows the displayed page.
+- Page controls follow the table's page bounds while keyword writes, refreshes, or background sign-in checks are in progress.
 - A keyword save refreshes the current page if that page belongs to the affected app and country. If the user has moved to another app, the save keeps its original target and the current page keeps its rows and selection.
 - The sidebar supplies an `instanceId` for each app record. The dashboard includes it in keyword reads and mutations, including retries after reauthentication. If the app was removed or re-added, the server returns `409 APP_CHANGED`. Requests without an instance ID capture the current record when the mutation starts. Delayed pipeline writes recheck that record at commit.
 - Keyword pages supply an `associationId` for each row. Re-adding a keyword creates a new ID. Notes, favorites, delete confirmations, and selected refreshes use the displayed ID so delayed actions cannot affect the replacement row.

@@ -1188,6 +1188,66 @@ describe("dashboard app behaviors", () => {
     expect(screen.getByText("match-page-2")).toBeInTheDocument();
   });
 
+  it("pages in both directions during an add and keeps repeat submissions disabled", async () => {
+    const instanceId = "research-instance";
+    const baseFetch = buildFetchMock({
+      apps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research", instanceId }],
+      keywordsByAppId: {},
+    });
+    const add = deferredResponse();
+    const addRequests = jest.fn((_payload: unknown) => add.response);
+    const reads: Array<[string | null, number]> = [];
+    global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname !== "/api/aso/keywords") return baseFetch(input, init);
+      if (init?.method === "POST") {
+        return addRequests(JSON.parse(String(init.body)));
+      }
+      const page = Number(url.searchParams.get("page"));
+      reads.push([url.searchParams.get("instanceId"), page]);
+      return Promise.resolve(jsonResponse(200, {
+        success: true,
+        data: { items: [{ keyword: `page-${page}-row`, difficultyScore: 10 }], page, totalPages: 2 },
+      }));
+    }) as typeof fetch;
+
+    render(<App />);
+    const firstRow = await screen.findByText("page-1-row");
+    fireEvent.click(firstRow);
+    const input = screen.getByPlaceholderText("Add keywords (comma-separated)");
+    fireEvent.change(input, { target: { value: "new keyword" } });
+    const submit = screen.getByRole("button", { name: "Add Keywords" });
+    fireEvent.click(submit);
+    expect(screen.getByText("Adding 1 keyword...")).toBeVisible();
+    expect(submit).toBeDisabled();
+
+    const next = screen.getByRole("button", { name: "Next" });
+    const prev = screen.getByRole("button", { name: "Prev" });
+    expect(prev).toBeDisabled();
+    expect(next).toBeEnabled();
+    fireEvent.click(next);
+    const secondRow = await screen.findByText("page-2-row");
+    expect(screen.getByText("Page 2 of 2")).toBeVisible();
+    expect(secondRow.closest("tr")).not.toHaveClass("selected");
+    expect(next).toBeDisabled();
+    expect(prev).toBeEnabled();
+    fireEvent.click(prev);
+    expect((await screen.findByText("page-1-row")).closest("tr")).not.toHaveClass("selected");
+    fireEvent.click(next);
+    const activeRow = (await screen.findByText("page-2-row")).closest("tr")!;
+    fireEvent.click(activeRow);
+    expect(submit).toBeDisabled();
+    fireEvent.click(submit);
+    expect(addRequests.mock.calls).toEqual([[{
+      appId: DEFAULT_RESEARCH_APP_ID, instanceId, country: "US", keywords: ["new keyword"],
+    }]]);
+
+    await act(async () => add.finish(jsonResponse(201, { success: true, data: {} })));
+    expect(reads).toEqual([1, 2, 1, 2, 2].map((page) => [instanceId, page]));
+    expect(screen.getByText("page-2-row").closest("tr")).toHaveClass("selected");
+    expect(submit).toBeEnabled();
+  });
+
   it("keeps the displayed page label and discards a superseded page error", async () => {
     const baseFetch = buildFetchMock({
       apps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
@@ -1247,7 +1307,10 @@ describe("dashboard app behaviors", () => {
     global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname === "/api/aso/keywords") {
-        if (url.searchParams.get("keyword") === "research") {
+        if (
+          url.searchParams.get("appId") === DEFAULT_RESEARCH_APP_ID &&
+          url.searchParams.get("keyword") === "research"
+        ) {
           heldSignals.push(init?.signal);
           return olderApp.response;
         }
@@ -1263,12 +1326,14 @@ describe("dashboard app behaviors", () => {
     await screen.findByText("research-row");
     const search = screen.getByRole("textbox", { name: "Keyword search" });
     fireEvent.change(search, { target: { value: "research" } });
+    await waitFor(() => expect(heldSignals).toHaveLength(1));
     fireEvent.click(screen.getByRole("tab", { name: /Owned App/ }));
     expect(screen.queryByText("research-row")).not.toBeInTheDocument();
     fireEvent.change(search, { target: { value: "middle" } });
+    await waitFor(() => expect(heldSignals).toHaveLength(2));
     fireEvent.change(search, { target: { value: "latest" } });
     await screen.findByText("latest", { selector: ".keyword-cell-label" });
-    expect(heldSignals.map((signal) => signal?.aborted)).toEqual([true, true, true]);
+    expect(heldSignals.map((signal) => signal?.aborted)).toEqual([true, true]);
     await act(async () => {
       olderApp.finish(jsonResponse(500, { success: false }));
       olderSearch.finish(jsonResponse(200, {
@@ -1280,6 +1345,53 @@ describe("dashboard app behaviors", () => {
     expect(screen.getByText("latest", { selector: ".keyword-cell-label" })).toBeInTheDocument();
     expect(screen.queryByText("middle")).not.toBeInTheDocument();
     expect(screen.queryByText("Failed to load keywords")).not.toBeInTheDocument();
+  });
+
+  it("searches once after typing settles and cancels a pending search when filters reset", async () => {
+    const fetchMock = buildFetchMock({
+      apps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
+      keywordsByAppId: {
+        [DEFAULT_RESEARCH_APP_ID]: [
+          { keyword: "other row", difficultyScore: 10 },
+          { keyword: "final match", difficultyScore: 10 },
+        ],
+      },
+    });
+    global.fetch = fetchMock as typeof fetch;
+    const keywordReads = () => fetchMock.mock.calls
+      .map(([input]) => new URL(String(input), "http://localhost"))
+      .filter((url) => url.pathname === "/api/aso/keywords")
+      .map((url) => [url.searchParams.get("keyword"), url.searchParams.get("page")]);
+
+    render(<App />);
+    const oldRow = await screen.findByText("other row");
+    fireEvent.click(oldRow);
+    const search = screen.getByRole("textbox", { name: "Keyword search" });
+
+    jest.useFakeTimers();
+    try {
+      for (const value of ["f", "fi", "fi ", "  FiNaL  "]) {
+        fireEvent.change(search, { target: { value } });
+        act(() => jest.advanceTimersByTime(200));
+      }
+      expect(search).toHaveValue("  FiNaL  ");
+      expect(keywordReads()).toEqual([[null, "1"]]);
+      expect(oldRow.closest("tr")).toHaveClass("selected");
+
+      await act(async () => jest.advanceTimersByTime(100));
+      expect(keywordReads()).toEqual([[null, "1"], ["final", "1"]]);
+      expect(oldRow).not.toBeInTheDocument();
+      expect(screen.getByText("final match").closest("tr")).not.toHaveClass("selected");
+
+      fireEvent.change(search, { target: { value: "discard this" } });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Reset filters" })));
+      expect(search).toHaveValue("");
+      expect(screen.getByText("other row")).toBeInTheDocument();
+      await act(async () => jest.advanceTimersByTime(300));
+      expect(keywordReads()).toEqual([[null, "1"], ["final", "1"], [null, "1"]]);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it.each([

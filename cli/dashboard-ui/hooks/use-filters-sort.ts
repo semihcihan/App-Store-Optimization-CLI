@@ -19,6 +19,7 @@ export type SortDir = "asc" | "desc";
 
 const SORT_STORAGE_KEY = "aso-dashboard:keyword-sort";
 const FILTERS_STORAGE_KEY = "aso-dashboard:keyword-filters";
+const KEYWORD_SEARCH_DEBOUNCE_MS = 300;
 const DEFAULT_SORT_STATE: { key: SortKey; dir: SortDir } = {
   key: "updatedAt",
   dir: "desc",
@@ -150,6 +151,7 @@ function getStoredFilterState(): typeof DEFAULT_FILTER_STATE {
 export function useFiltersSort({ showRankingColumns }: { showRankingColumns: boolean }) {
   const [initialFilterState] = useState(() => getStoredFilterState());
   const [keywordFilter, setKeywordFilter] = useState("");
+  const [keywordSearch, setKeywordSearch] = useState("");
   const [maxDifficulty, setMaxDifficulty] = useState(initialFilterState.maxDifficulty);
   const [minPopularity, setMinPopularity] = useState(initialFilterState.minPopularity);
   const [customMinPopularity, setCustomMinPopularity] = useState(
@@ -164,6 +166,21 @@ export function useFiltersSort({ showRankingColumns }: { showRankingColumns: boo
   const [maxRank, setMaxRank] = useState(initialFilterState.maxRank);
   const [sortBy, setSortBy] = useState<SortKey>(() => getStoredSortState().key);
   const [sortDir, setSortDir] = useState<SortDir>(() => getStoredSortState().dir);
+
+  useEffect(() => {
+    const normalized = keywordFilter.trim().toLowerCase();
+    if (normalized === keywordSearch) return;
+    const timer = window.setTimeout(
+      () => setKeywordSearch(normalized),
+      KEYWORD_SEARCH_DEBOUNCE_MS
+    );
+    return () => window.clearTimeout(timer);
+  }, [keywordFilter, keywordSearch]);
+
+  const clearKeywordFilter = () => {
+    setKeywordFilter("");
+    setKeywordSearch("");
+  };
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -215,6 +232,8 @@ export function useFiltersSort({ showRankingColumns }: { showRankingColumns: boo
   return {
     keywordFilter,
     setKeywordFilter,
+    keywordSearch,
+    clearKeywordFilter,
     maxDifficulty,
     setMaxDifficulty,
     minPopularity,
