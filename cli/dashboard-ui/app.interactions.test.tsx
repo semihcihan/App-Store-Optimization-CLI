@@ -626,6 +626,89 @@ describe("dashboard app interactions", () => {
     expect(within(dialog).getByText(/Worst rank:/)).toBeInTheDocument();
   });
 
+  it("cancels detail reads on replacement, app selection, and Escape", async () => {
+    const ownedId = "111";
+    localStorage.setItem("aso-dashboard:selected-app-id", ownedId);
+    const fallbackFetch = buildFetchMock({
+      initialApps: [
+        { id: DEFAULT_RESEARCH_APP_ID, name: "Research", instanceId: "research-instance" },
+        { id: ownedId, name: "Owned App", instanceId: "owned-instance" },
+      ],
+      keywordsByAppId: {
+        [ownedId]: [{
+          keyword: "owned term", difficultyScore: 10,
+          positions: [{ appId: ownedId, previousPosition: 5, currentPosition: 4 }],
+        }],
+        [DEFAULT_RESEARCH_APP_ID]: [{ keyword: "research term", difficultyScore: 10 }],
+      },
+    });
+    const pending = [deferredResponse(), deferredResponse(), deferredResponse()];
+    const reads: Array<{ path: string; scope: string | null; signal?: AbortSignal | null }> = [];
+    global.fetch = (async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname !== "/api/aso/top-apps" && url.pathname !== "/api/aso/keywords/history") {
+        return fallbackFetch(input, init);
+      }
+      const request = pending[reads.length];
+      reads.push({ path: url.pathname, scope: url.searchParams.get("appId"), signal: init?.signal });
+      return request.response;
+    }) satisfies typeof fetch;
+
+    render(<App />);
+    const row = (await screen.findByText("owned term")).closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: "Top Apps" }));
+    expect(screen.getByRole("dialog", { name: "Top apps for owned term" })).toBeVisible();
+
+    fireEvent.click(within(row).getByRole("button", { name: "4" }));
+    expect(screen.getByRole("dialog", { name: "Position history for owned term" })).toBeVisible();
+    expect(screen.queryByRole("dialog", { name: "Top apps for owned term" })).not.toBeInTheDocument();
+    expect(reads[0].signal?.aborted).toBe(true);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Research" }));
+    const researchRow = (await screen.findByText("research term")).closest("tr")!;
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(reads[1].signal?.aborted).toBe(true);
+    expect(reads.map(({ path, scope }) => [path, scope])).toEqual([
+      ["/api/aso/top-apps", null],
+      ["/api/aso/keywords/history", ownedId],
+    ]);
+
+    fireEvent.click(within(researchRow).getByRole("button", { name: "Top Apps" }));
+    expect(screen.getByRole("dialog", { name: "Top apps for research term" })).toBeVisible();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(reads[2].signal?.aborted).toBe(true);
+    await act(async () => {
+      for (const response of pending) response.finish(jsonResponse(500, { success: false }));
+    });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("dismisses an old context menu when another opens and clears confirmations outside", async () => {
+    const ownedId = "111";
+    localStorage.setItem("aso-dashboard:selected-app-id", ownedId);
+    global.fetch = buildFetchMock({
+      initialApps: [{ id: ownedId, name: "Owned App" }],
+      keywordsByAppId: { [ownedId]: [{ keyword: "menu term", difficultyScore: 10 }] },
+    }) as typeof fetch;
+    render(<App />);
+    const keyword = (await screen.findByText("menu term")).closest("tr")!;
+    const app = screen.getByRole("tab", { name: /Owned App/ });
+
+    fireEvent.contextMenu(app);
+    expect(screen.getByRole("menu", { name: "App actions" })).toBeVisible();
+    fireEvent.contextMenu(keyword);
+    expect(screen.queryByRole("menu", { name: "App actions" })).not.toBeInTheDocument();
+    expect(screen.getByRole("menu", { name: "Keyword actions" })).toBeVisible();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    fireEvent.contextMenu(keyword);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    expect(screen.getByRole("dialog", { name: "Delete keywords?" })).toBeVisible();
+    fireEvent.mouseDown(screen.getByRole("textbox", { name: "Keyword search" }));
+    expect(screen.queryByRole("dialog", { name: "Delete keywords?" })).not.toBeInTheDocument();
+  });
+
   it("opens top apps dialog and supports context delete", async () => {
     let deletedBody: any = null;
     const fetchMock = buildFetchMock({

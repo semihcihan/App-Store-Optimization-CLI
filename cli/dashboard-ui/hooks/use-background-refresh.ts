@@ -31,7 +31,6 @@ type RefreshBanner = { text: string; tone: "muted" | "error"; canRetry?: boolean
 
 type BackgroundRefreshOptions = {
   authStatus: DashboardAuthStatus;
-  checkingKeywordSignIn: boolean;
   requestReauthentication: () => Promise<boolean>;
   onRunCompleted: () => Promise<unknown>;
   showError: (message: string) => void;
@@ -79,7 +78,7 @@ function getBanner(
 }
 
 export function useBackgroundRefresh({
-  authStatus, checkingKeywordSignIn, requestReauthentication, onRunCompleted, showError,
+  authStatus, requestReauthentication, onRunCompleted, showError,
 }: BackgroundRefreshOptions) {
   const [view, setView] = useState<RefreshView>({ run: null, command: null });
   const current = useRef(view);
@@ -206,7 +205,7 @@ export function useBackgroundRefresh({
   const blockedBySignIn = blocksKeywordMutations(view, authStatus);
 
   return {
-    banner: getBanner(view, authStatus, checkingKeywordSignIn, blockedBySignIn),
+    getBanner: (checkingKeywordSignIn: boolean) => getBanner(view, authStatus, checkingKeywordSignIn, blockedBySignIn),
     blockedBySignIn,
     settingsStatus,
     settingsAction,

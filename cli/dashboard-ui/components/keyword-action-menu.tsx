@@ -1,4 +1,5 @@
 import { createPortal } from "react-dom";
+import { useMenuDismissal } from "../hooks/use-menu-dismissal";
 
 type KeywordActionMenuProps = {
   x: number;
@@ -7,9 +8,11 @@ type KeywordActionMenuProps = {
   onForceRefresh: () => void;
   onCopy: () => void;
   onDelete: () => void;
+  onDismiss: () => void;
 };
 
 export function KeywordActionMenu(props: KeywordActionMenuProps) {
+  useMenuDismissal({ selector: ".keyword-action-menu:not(.app-action-menu)", onDismiss: props.onDismiss });
   const menu = (
     <div
       className="keyword-action-menu"

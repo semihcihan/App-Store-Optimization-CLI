@@ -30,6 +30,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 - `keywordPipelineService` (`cli/services/keywords/keyword-pipeline-service.ts`) is the only keyword orchestration entrypoint.
 - `keywordWriteRepository` (`cli/services/keywords/keyword-write-repository.ts`) is the only write-side owner for keyword cache rows, failure rows, competitor app docs, and previous-position updates.
 - Interactive setup/auth prompts are emitted from shared services and fulfilled by either CLI prompts or dashboard prompt sessions; the prompt transport is not duplicated per surface.
+- Dashboard `App` composes the sidebar, keyword workspace, settings, and prompt dialogs. It passes the selected app and shared refresh and sign-in controls to those features. Table actions and menus live with the keyword workspace, app commands and menus live with the sidebar, and settings owns its form reads and writes.
 - Dashboard HTTP wiring is split by concern:
   - bootstrap (`server.ts`)
   - auth state (`auth-state.ts`)
@@ -116,7 +117,8 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 - Notes, favorites, and deletes share one scoped refresh path. The write uses the target captured before submission or confirmation. After it commits, the table fetches the latest filters and page for the affected app instance and country, superseding any older poll. Another app's rows and selection stay in place.
 - The sidebar supplies an `instanceId` for each app record. The dashboard includes it in keyword reads and mutations, including retries after reauthentication. If the app was removed or re-added, the server returns `409 APP_CHANGED`. Requests without an instance ID capture the current record when the mutation starts. Delayed pipeline writes recheck that record at commit.
 - Keyword pages supply an `associationId` for each row. Re-adding a keyword creates a new ID. Notes, favorites, delete confirmations, and selected refreshes use the displayed ID so delayed actions cannot affect the replacement row.
-- Top Apps and rank history use the request for the open dialog. Closing the dialog, opening a different one, or switching apps cancels the earlier read.
+- The workspace opens one keyword detail dialog at a time. Top Apps and Position History each own their request and cancel it on close, replacement, or app switch. Position History also owns the chart and hover state.
+- Context menus and confirmations dismiss on outside interaction or Escape. An outside mouse click applies a valid pending numeric filter edit. Escape closes the filter and discards the draft.
 
 ### Dashboard Keyword Delete (`DELETE /api/aso/keywords`)
 

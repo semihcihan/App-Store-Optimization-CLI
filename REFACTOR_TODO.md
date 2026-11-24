@@ -1,8 +1,8 @@
 # Dashboard simplification
 
-The biggest opportunity is in how the dashboard coordinates actions. `App.tsx` starts requests, manages feedback, and replays work after sign-in. `useAuthFlow` separately tracks which action is waiting. Give each piece of state one owner, then remove the duplicate flags, effects, and request handling that ownership replaces.
+The first eight items give dashboard actions and views clear owners. The remaining work moves server workflows out of HTTP handlers, consolidates dispatch policy, and verifies the final result.
 
-Start with **Add Keywords and Refresh failed keywords**. A temporary test held an add open, completed a retry, and saw the shared progress banner go blank while the add was still pending. The first refactor should make that test pass. All 191 existing dashboard tests passed during the review. [Add and retry handlers](cli/dashboard-ui/App.tsx#L1472) · [Auth handoff state](cli/dashboard-ui/hooks/use-auth-flow.ts#L180)
+The original regression involved **Add Keywords and Refresh failed keywords**. Holding an add open and completing a retry made the shared progress banner go blank while the add was still pending. [Keyword action lifecycle](cli/dashboard-ui/hooks/use-keyword-actions.ts) · [Overlap and ordering tests](cli/dashboard-ui/app.behaviors.test.tsx)
 
 ## Checklist
 
@@ -14,8 +14,8 @@ Start with **Add Keywords and Refresh failed keywords**. A temporary test held a
 | 04 | Done | Give background refresh and its controls one owner | 03 | Startup and manual refresh share one run state. Start, stop, and sign-in recovery act on the intended run. |
 | 05 | Done | Group the keyword table and its local edits | 02 | The table owns its active view and selection. Notes, favorites, and delete refresh the affected view through one path. |
 | 06 | Done | Consolidate sidebar data and app selection | — | One owner loads and merges app data, and delayed responses respect the user's selected app. |
-| 07 | Open | Move keyword detail dialogs and menu behavior to their features | 05 | Top Apps and Position History own their reads. Shared menu dismissal replaces the repeated listeners where behavior matches. |
-| 08 | Open | Reduce `App` to dashboard composition | 03–07 | The root wires features together through a small set of values and callbacks. Feature-specific state and markup live together. |
+| 07 | Done | Move keyword detail dialogs and menu behavior to their features | 05 | Top Apps and Position History own their reads. Shared menu dismissal replaces the repeated listeners where behavior matches. |
+| 08 | Done | Reduce `App` to dashboard composition | 03–07 | The root wires features together through a small set of values and callbacks. Feature-specific state and markup live together. |
 | 09 | Open | Pull keyword workflows out of HTTP handlers | — | Retry, Force Refresh, and Add can be exercised with typed inputs and results, including auth and partial failures. |
 | 10 | Open | Put API routes and request policy in one place | 09 | Each route declares its handler, database preparation, and foreground treatment together. |
 | 11 | Optional | Consolidate duplicated auth and setup prompt mechanics | 04, 10 | Shared mechanics remove duplicate code and each flow retains its own lifecycle rules. |
@@ -32,7 +32,7 @@ Use the deferred-response pattern in `app.behaviors.test.tsx`. Start Add with a 
 - Keep one record per active invocation with its action ID, captured target, and phase. Derive busy state and feedback from those records. Give active progress precedence in the shared banner, and let completion remove only that invocation's progress. Each action still determines its own messages and counts.
 - Give the lifecycle one place to request or join sign-in and resume work after the matching operation succeeds. Keep the app ID, app instance ID, country, and keyword selection from submission time, along with Add's deletion IDs or Retry's `retryResumeId` from the server. A resumed request that still needs sign-in falls back to the existing manual retry path.
 - Keep `useAuthFlow` focused on sign-in status and prompts as each action migrates. Delete the corresponding pending-action copies, special-case busy flags, and replay branches when their replacements are in use. Preserve Add's rule for clearing the input only if its normalized keywords still match the submitted input.
-- Test silent sign-in, joining an active sign-in, switching apps during sign-in, and a second auth error after resume. Keep the full-dashboard scenarios and exercise the shared transitions directly with deferred promises. [Browser auth tests](cli/dashboard-ui/app.auth.test.tsx) · [Current replay effect](cli/dashboard-ui/App.tsx#L1650)
+- Test silent sign-in, joining an active sign-in, switching apps during sign-in, and a second auth error after resume. Keep the full-dashboard scenarios and exercise the shared transitions directly with deferred promises. [Browser auth tests](cli/dashboard-ui/app.auth.test.tsx) · [Shared lifecycle tests](cli/dashboard-ui/hooks/use-keyword-actions.test.tsx)
 
 ### 03 · Move Force Refresh onto the same lifecycle
 
@@ -40,7 +40,7 @@ Capture the action-menu selection, including association IDs, in the action reco
 
 ### 04 · Give background refresh one run owner
 
-Move polling, start and stop commands, manual completion feedback, and the refresh banner's state behind one refresh owner used by the settings controls. Reuse `useStatusPoll` for superseded reads. Hand sign-in recovery through the lifecycle from item 02 with the failed `runId`, and resume once for that run. Keep settings form state local. Check that a late poll or old stop cannot affect a newer run, stopping during discovery works, and manual completion feedback belongs to the run that requested it. [Refresh commands](cli/dashboard-ui/App.tsx#L694) · [Status polling](cli/dashboard-ui/hooks/use-status-poll.ts) · [Refresh contract](docs/aso-runtime-flows.md#flow-d-startup-background-refresh)
+Move polling, start and stop commands, manual completion feedback, and the refresh banner's state behind one refresh owner used by the settings controls. Reuse `useStatusPoll` for superseded reads. Hand sign-in recovery through the lifecycle from item 02 with the failed `runId`, and resume once for that run. Keep settings form state local. Check that a late poll or old stop cannot affect a newer run, stopping during discovery works, and manual completion feedback belongs to the run that requested it. [Refresh commands](cli/dashboard-ui/hooks/use-background-refresh.ts) · [Status polling](cli/dashboard-ui/hooks/use-status-poll.ts) · [Refresh contract](docs/aso-runtime-flows.md#flow-d-startup-background-refresh)
 
 ### 05 · Group the keyword table and local edits
 
@@ -48,15 +48,15 @@ Keep filters, sorting, pagination, selection, and query construction together ar
 
 ### 06 · Consolidate sidebar data and app selection
 
-Give the sidebar's data one owner for cached list reads, background metadata merging, and list refresh after app additions and deletions. Expose the selected app to the table and use one selection path for the sidebar, startup fallback, and selecting a newly added app. Preserve selection changes made while requests are pending, including a switch away and back. Merge metadata only for the matching app instance, and make cached rows usable before Apple responds. Check missing saved selections, partial add failures, delayed metadata after delete and re-add, and an older cached response arriving after metadata. [Sidebar loading and hydration](cli/dashboard-ui/App.tsx#L683) · [Server metadata](cli/dashboard-server/owned-app-metadata.ts) · [Sidebar contracts](docs/aso-runtime-flows.md#flow-e-app-doc-hydration)
+Give the sidebar's data one owner for cached list reads, background metadata merging, and list refresh after app additions and deletions. Expose the selected app to the table and use one selection path for the sidebar, startup fallback, and selecting a newly added app. Preserve selection changes made while requests are pending, including a switch away and back. Merge metadata only for the matching app instance, and make cached rows usable before Apple responds. Check missing saved selections, partial add failures, delayed metadata after delete and re-add, and an older cached response arriving after metadata. [Sidebar loading and hydration](cli/dashboard-ui/hooks/use-sidebar-apps.ts) · [Server metadata](cli/dashboard-server/owned-app-metadata.ts) · [Sidebar contracts](docs/aso-runtime-flows.md#flow-e-app-doc-hydration)
 
 ### 07 · Localize detail dialogs and menu behavior
 
-Keep one active keyword detail selection. Let the mounted Top Apps or Position History dialog own its request, loading, error, and display state. Reuse `useLatestRead` to discard superseded results. Move history chart and hover handling with the history dialog. Bring the outside-click and Escape behavior into the relevant menus and reuse the identical dismissal logic. Keep the numeric filter's apply-on-outside-click behavior explicit. Check closing or replacing dialogs with requests pending, app switching, keyboard dismissal, and applying or discarding filter edits. [Dialog requests](cli/dashboard-ui/App.tsx#L1770) · [Menu dismissal](cli/dashboard-ui/App.tsx#L909) · [Latest-read helper](cli/dashboard-ui/hooks/use-latest-read.ts)
+Keep one active keyword detail selection. Let the mounted Top Apps or Position History dialog own its request, loading, error, and display state. Reuse `useLatestRead` to discard superseded results. Move history chart and hover handling with the history dialog. Bring the outside-click and Escape behavior into the relevant menus and reuse the identical dismissal logic. Keep the numeric filter's apply-on-outside-click behavior explicit. Check closing or replacing dialogs with requests pending, app switching, keyboard dismissal, and applying or discarding filter edits. [Top Apps](cli/dashboard-ui/components/top-apps-dialog.tsx) · [Position History](cli/dashboard-ui/components/position-history-dialog.tsx) · [Menu dismissal](cli/dashboard-ui/hooks/use-menu-dismissal.ts) · [Latest-read helper](cli/dashboard-ui/hooks/use-latest-read.ts)
 
 ### 08 · Make the dashboard root compose features
 
-Once state has moved with its features, compose the sidebar, keyword workspace, settings, and prompt dialogs from `App`. Pass the selected app, scoped refresh requests, and other cross-feature inputs through direct props and callbacks. Remove forwarding functions and effects whose only job was to synchronize the former split ownership. Check whether a developer adding a table action or changing a dialog can find the relevant implementation and tests from that feature. [Current dashboard root](cli/dashboard-ui/App.tsx#L423)
+Once state has moved with its features, compose the sidebar, keyword workspace, settings, and prompt dialogs from `App`. Pass the selected app, scoped refresh requests, and other cross-feature inputs through direct props and callbacks. Remove forwarding functions and effects whose only job was to synchronize the former split ownership. Check whether a developer adding a table action or changing a dialog can find the relevant implementation and tests from that feature. [Dashboard root](cli/dashboard-ui/App.tsx) · [Keyword workspace](cli/dashboard-ui/components/keyword-workspace.tsx) · [Sidebar](cli/dashboard-ui/components/dashboard-sidebar.tsx)
 
 ### 09 · Pull keyword workflows out of HTTP handlers
 

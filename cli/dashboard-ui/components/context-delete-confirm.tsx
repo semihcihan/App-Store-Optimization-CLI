@@ -1,4 +1,7 @@
 import { createPortal } from "react-dom";
+import { useMenuDismissal } from "../hooks/use-menu-dismissal";
+
+export const DELETE_CONFIRM_MENU_SIZE = { width: 300, height: 156 };
 
 type ContextDeleteConfirmProps = {
   x: number;
@@ -10,6 +13,7 @@ type ContextDeleteConfirmProps = {
 };
 
 export function ContextDeleteConfirm(props: ContextDeleteConfirmProps) {
+  useMenuDismissal({ selector: ".context-confirm-menu", onDismiss: props.onCancel });
   const dialog = (
     <div
       className="context-confirm-menu"

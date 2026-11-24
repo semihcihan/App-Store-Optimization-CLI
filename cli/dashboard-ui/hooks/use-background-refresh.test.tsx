@@ -30,7 +30,6 @@ function renderRefresh(requestReauthentication = jest.fn(async () => false)) {
   const showError = jest.fn();
   const hook = renderHook(() => useBackgroundRefresh({
     authStatus: "in_progress",
-    checkingKeywordSignIn: false,
     requestReauthentication,
     onRunCompleted,
     showError,
@@ -71,10 +70,12 @@ it.each(["manual", "replacement"])(
     await act(async () => jest.advanceTimersByTimeAsync(10_000));
     expect(onRunCompleted).toHaveBeenCalledTimes(1);
     if (completedRun === "manual") {
-      expect(result.current).toMatchObject({ settingsStatus: "Refreshed", banner: { text: "Refreshed." } });
+      expect(result.current.settingsStatus).toBe("Refreshed");
+      expect(result.current.getBanner(false)).toMatchObject({ text: "Refreshed." });
       await act(async () => jest.advanceTimersByTimeAsync(4_000));
     }
-    expect(result.current).toMatchObject({ settingsStatus: "", settingsAction: "start", banner: null });
+    expect(result.current).toMatchObject({ settingsStatus: "", settingsAction: "start" });
+    expect(result.current.getBanner(false)).toBeNull();
   }
 );
 
@@ -111,7 +112,8 @@ it("reconciles a superseded stop and stops only the run the control was rendered
   expect(postStop).toHaveBeenLastCalledWith({ runId: "new" });
   expect(result.current).toMatchObject({ settingsStatus: "Stopping refresh", settingsAction: null });
   await act(async () => jest.advanceTimersByTimeAsync(10_000));
-  expect(result.current).toMatchObject({ settingsStatus: "", settingsAction: "start", banner: null });
+  expect(result.current).toMatchObject({ settingsStatus: "", settingsAction: "start" });
+  expect(result.current.getBanner(false)).toBeNull();
   expect(onRunCompleted).not.toHaveBeenCalled();
 });
 
@@ -131,7 +133,8 @@ it("resumes only the current failed run when two runs joined the same sign-in", 
   const { result } = renderRefresh(requestReauthentication);
   await act(async () => {});
   expect(requestReauthentication).toHaveBeenCalledTimes(1);
-  expect(result.current).toMatchObject({ blockedBySignIn: true, banner: { text: "Reauthenticating with Apple..." } });
+  expect(result.current.blockedBySignIn).toBe(true);
+  expect(result.current.getBanner(false)).toMatchObject({ text: "Reauthenticating with Apple..." });
 
   await act(async () => jest.advanceTimersByTimeAsync(10_000));
   expect(requestReauthentication).toHaveBeenCalledTimes(2);
