@@ -13,9 +13,11 @@ type RefreshSnapshot = {
   finishedAt: string | null;
   requiresReauthentication: boolean;
   stopRequested?: boolean;
+  retryAt?: number | null;
   counters: {
     eligibleKeywordCount: number;
     refreshedKeywordCount: number;
+    failedKeywordCount?: number;
   };
 };
 
@@ -64,15 +66,25 @@ function getBanner(
   if (blockedBySignIn) return { text: "Apple reauthentication required.", tone: "error" };
   if (command?.kind === "start") return { text: "Refreshing local data in background...", tone: "muted" };
   if (!run) return null;
-  const { status, counters } = run.snapshot;
+  const { status, counters, retryAt, stopRequested } = run.snapshot;
   if (status === "completed" && run.showCompletion) return { text: "Refreshed.", tone: "muted" };
-  const { eligibleKeywordCount, refreshedKeywordCount } = counters;
+  const { eligibleKeywordCount, refreshedKeywordCount, failedKeywordCount = 0 } = counters;
   const progress = eligibleKeywordCount > 0 ? `${refreshedKeywordCount}/${eligibleKeywordCount} keywords` : "";
   if (status === "running") {
+    if (command?.kind === "stop" || stopRequested) return { text: "Stopping background refresh...", tone: "muted" };
+    if (retryAt != null) {
+      const time = new Date(retryAt).toLocaleTimeString(undefined, {
+        hour: "numeric", minute: "2-digit", second: "2-digit",
+      });
+      return { text: `Waiting for Apple. Refresh resumes at ${time} (${progress}).`, tone: "muted" };
+    }
     return { text: `Refreshing local data in background${progress ? ` (${progress})` : ""}...`, tone: "muted" };
   }
   if (status === "failed") {
-    return { text: `Background refresh failed${progress ? ` after ${progress}` : ""}.`, tone: "error", canRetry: true };
+    const text = failedKeywordCount > 0
+      ? `Refreshed ${progress}. ${failedKeywordCount} failed.`
+      : "Background refresh failed.";
+    return { text, tone: "error", canRetry: true };
   }
   return null;
 }
@@ -196,6 +208,7 @@ export function useBackgroundRefresh({
   const stopping = running && (view.command?.kind === "stop" || snapshot.stopRequested === true);
   const settingsStatus = stopping
     ? "Stopping refresh"
+    : running && snapshot.retryAt != null ? "Waiting for Apple"
     : view.command || running
       ? "Refreshing"
       : completionFeedbackKey ? "Refreshed" : "";
@@ -203,12 +216,17 @@ export function useBackgroundRefresh({
     ? "stop"
     : settingsStatus ? null : "start";
   const blockedBySignIn = blocksKeywordMutations(view, authStatus);
+  const settledDataKey = snapshot && !running &&
+    (snapshot.counters.refreshedKeywordCount > 0 || (snapshot.counters.failedKeywordCount ?? 0) > 0)
+    ? runKey(snapshot)
+    : null;
 
   return {
     getBanner: (checkingKeywordSignIn: boolean) => getBanner(view, authStatus, checkingKeywordSignIn, blockedBySignIn),
     blockedBySignIn,
     settingsStatus,
     settingsAction,
+    settledDataKey,
     start: () => runCommand({ kind: "start" }),
     stop: () => snapshot?.runId ? runCommand({ kind: "stop", runId: snapshot.runId }) : undefined,
   };

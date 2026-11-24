@@ -81,7 +81,11 @@ function maybePrunePositionHistory(now: Date): void {
 }
 
 export class KeywordWriteRepository {
-  upsertKeywordItems(country: string, items: KeywordWriteItem[]): void {
+  upsertKeywordItems(
+    country: string,
+    items: KeywordWriteItem[],
+    options?: { clearOrderFailures?: boolean }
+  ): void {
     if (items.length === 0) return;
 
     const now = new Date();
@@ -156,6 +160,9 @@ export class KeywordWriteRepository {
         }))
       );
 
+      if (options?.clearOrderFailures) {
+        deleteKeywordFailures(country, normalizedItems.map(({ normalizedKeyword }) => normalizedKeyword), "order");
+      }
       if (positionHistoryPoints.length > 0) {
         insertAppKeywordPositionHistoryPoints(positionHistoryPoints);
       }

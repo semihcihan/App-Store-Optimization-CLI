@@ -2013,7 +2013,7 @@ describe("dashboard auth modal UI flow", () => {
     render(<App />);
 
     expect(
-      await screen.findByText("Background refresh failed after 500/517 keywords.")
+      await screen.findByText("Refreshed 500/517 keywords. 17 failed.")
     ).toBeInTheDocument();
     expect(screen.queryByText(/INSUFFICIENT_DOCS/)).not.toBeInTheDocument();
     expect(

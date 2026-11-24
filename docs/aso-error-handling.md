@@ -50,7 +50,8 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - When search fallback fails, enrichment preserves an active retry deadline from either search source.
 - Enrichment applies a short in-process cooldown for top-app IDs that still return incomplete lookup docs, so nearby keywords do not repeat the same expensive lookup loop immediately.
 - App-doc hydration falls back to country-specific iTunes Lookup for unavailable, malformed, or incomplete App Store lookup results. Search-identified Arcade apps use iTunes directly and never fall back to primary App Store lookup.
-- Startup refresh manager retries each unit once for transient non-auth failures; it does not retry exhausted `All keywords failed (...)` batch failures, and auth-required failures are terminal for the current run and stop remaining batches.
+- Background refresh retries transient batch errors once. When a keyword is deferred by an Apple retry deadline, the run pauses and retries only the deferred keywords in that batch. Deferred keywords stay pending while waiting, and Stop cancels the wait. Terminal outcomes count per keyword. Auth-required errors end the current run and stop remaining batches.
+- When Apple returns usable ranks without a result count, background refresh updates the ranks and retains the cached count. If the rank refresh fails, the keyword keeps its cached difficulty score and can be retried from the dashboard.
 - Startup refresh auth failures are exposed as structured refresh-status state so the dashboard can prompt for reauthentication instead of silently stopping.
 - Dashboard add, force refresh, retry-failed, and startup refresh each get one automatic auth-start attempt. If Apple requires user input, the browser explains that the session needs to be renewed and presents the requested sign-in step. After authentication succeeds, the dashboard resumes the original keyword operation once.
 - Concurrent Add, Retry, and Force Refresh actions can share one sign-in operation. Each action resumes its captured request after the matching sign-in succeeds. If the resumed request also requires sign-in, the dashboard displays the error and releases the action for manual retry.
@@ -139,11 +140,11 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - Unknown auth responses that propagate are reported once by the outer CLI/server boundary. SIRP drift is reported manually only when legacy fallback recovers it or replaces it with a different failure.
 - Apple 2FA challenge payloads with service code `-28248` (verification code delivery unavailable) are classified as verification-delivery `user_fault` instead of contract drift.
 - Apple HTTP trace metadata attached to Bugsnag is size-bounded (string/array/object/depth truncation) so contract-drift events retain actionable metadata instead of being dropped for oversized payloads.
-- All-keyword failure telemetry preserves every status code separately from the five-item message preview and includes aggregate counts for popularity and enrichment failures. Status-based suppression applies only when every failure is a confirmed non-retryable `4xx`.
+- Keyword batch failure telemetry preserves every terminal status code separately from the five-item message preview and includes counts by stage. Status-based suppression applies only when every failure is a confirmed non-retryable `4xx`.
 - MCP parse-json shape drift (`MCP expected JSON output from aso keywords`) is classified as `user_fault` and suppressed.
 - Unsupported-country requests use a typed validation error and are suppressed as user input rather than reported as bugs.
 - MCP reports runtime/transport/parse-contract failures; non-zero child CLI exits are suppressed by default.
-- Startup refresh state (`status`, counters, timestamps, lastError) is exposed via API.
+- Background refresh status includes per-keyword counters and `retryAt` (Unix milliseconds) while the run is waiting for Apple.
 - Startup refresh can be restarted explicitly from the dashboard after recovery (`POST /api/aso/refresh/start`).
 - CLI ASO retry/fallback diagnostics (auth, popularity, and enrichment fallback traces) are logged at `debug`; user-facing flows should surface terminal outcomes and actionable prompts/errors instead of intermediate warning noise.
 

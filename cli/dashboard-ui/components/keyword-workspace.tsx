@@ -62,7 +62,7 @@ type KeywordWorkspaceProps = {
   reloadApps: () => Promise<void>;
   auth: Pick<ReturnType<typeof useAuthFlow>, "authModalOpen" | "requestKeywordReauthentication">;
   openSetupForAccessError: (error: unknown) => boolean;
-  refresh: Pick<ReturnType<typeof useBackgroundRefresh>, "getBanner" | "blockedBySignIn" | "start">;
+  refresh: Pick<ReturnType<typeof useBackgroundRefresh>, "getBanner" | "blockedBySignIn" | "start" | "settledDataKey">;
 };
 
 export function KeywordWorkspace({
@@ -105,6 +105,13 @@ export function KeywordWorkspace({
   const failedKeywordCount = keywordView?.failedCount ?? 0;
   const keywordTotalCount = keywordView?.totalCount ?? 0;
   const keywordTotalPages = keywordView?.totalPages ?? 1;
+  const lastSyncedRefresh = useRef<string | null>(null);
+  const { settledDataKey } = refresh;
+  useEffect(() => {
+    if (isInitialLoad || !settledDataKey || lastSyncedRefresh.current === settledDataKey) return;
+    lastSyncedRefresh.current = settledDataKey;
+    void refreshAffectedKeywords(keywordScope);
+  }, [isInitialLoad, settledDataKey, refreshAffectedKeywords, keywordScope]);
 
   const closeMenu = useCallback(() => setMenu(null), []);
   const closeDetail = useCallback(() => setDetailSelection(null), []);
@@ -418,6 +425,7 @@ export function KeywordWorkspace({
           >
             <p
               className="startup-refresh-status-copy"
+              role="status"
               title={refreshBanner?.text}
             >
               {refreshBanner?.text}
@@ -541,7 +549,7 @@ export function KeywordWorkspace({
                       </td>
                       <td className="num col-middle">{row.popularity > 0 ? row.popularity : "-"}</td>
                       <td className="num col-middle">
-                        {row.keywordStatus === "failed"
+                        {row.keywordStatus === "failed" && (row.failureStage !== "order" || row.difficultyScore == null)
                           ? "-"
                           : row.difficultyScore == null
                             ? "Calculating..."

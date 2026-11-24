@@ -1,6 +1,7 @@
 import type { StoredAsoKeywordFailure } from "./types";
 import { getDb } from "./store";
 import { normalizeKeyword } from "../domain/keywords/policy";
+import { normalizeFailedKeywordStage, type FailedKeywordStage } from "../shared/aso-keyword-types";
 
 type KeywordFailureRow = {
   country: string;
@@ -23,10 +24,7 @@ function toStoredKeywordFailure(row: KeywordFailureRow): StoredAsoKeywordFailure
     normalizedKeyword: row.normalized_keyword,
     keyword: row.keyword,
     status: "failed",
-    stage:
-      row.stage === "popularity" || row.stage === "enrichment"
-        ? row.stage
-        : "enrichment",
+    stage: normalizeFailedKeywordStage(row.stage),
     reasonCode: row.reason_code,
     message: row.message,
     statusCode: row.status_code,
@@ -97,7 +95,7 @@ export function upsertKeywordFailures(
   country: string,
   failures: Array<{
     keyword: string;
-    stage: "popularity" | "enrichment";
+    stage: FailedKeywordStage;
     reasonCode: string;
     message: string;
     statusCode?: number;
@@ -154,7 +152,8 @@ export function upsertKeywordFailures(
 
 export function deleteKeywordFailures(
   country: string,
-  keywords: string[]
+  keywords: string[],
+  stage?: FailedKeywordStage
 ): number {
   const normalized = Array.from(
     new Set(keywords.map((keyword) => normalizeKeyword(keyword)).filter(Boolean))
@@ -165,8 +164,8 @@ export function deleteKeywordFailures(
   const result = db
     .prepare(
       `DELETE FROM aso_keyword_failures
-       WHERE country = ? AND normalized_keyword IN (${placeholders})`
+       WHERE country = ? AND normalized_keyword IN (${placeholders})${stage ? " AND stage = ?" : ""}`
     )
-    .run(country, ...normalized);
+    .run(country, ...normalized, ...(stage ? [stage] : []));
   return result.changes;
 }

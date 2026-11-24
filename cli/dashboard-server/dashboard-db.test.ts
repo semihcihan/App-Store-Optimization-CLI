@@ -123,6 +123,40 @@ describe("app-scoped database writes", () => {
     ]));
     expect(listByApp(id, "CA")).toHaveLength(1);
   });
+
+  it("clears only order failures when a scoped rank write succeeds", () => {
+    const appId = "123";
+    const country = "US";
+    const keywords = ["ranked", "enriching"];
+    upsertOwnedApps([{ id: appId, kind: "owned", name: "Owned app" }]);
+    createAppKeywords(appId, keywords, country);
+    keywordWriteRepository.persistFailures(country, keywords.map((keyword) => ({
+      keyword,
+      stage: keyword === "ranked" ? "order" : "enrichment",
+      reasonCode: "UNAVAILABLE",
+      message: "Apple lookup failed.",
+      attempts: 1,
+      retryable: true,
+    })));
+    const app = resolveAppTarget(appId);
+    const targets = executeDashboardDbTask("readKeywordTargets", [appId, country, keywords], app);
+    const items = keywords.map((keyword) => ({
+      keyword,
+      popularity: 42,
+      difficultyScore: 24,
+      minDifficultyScore: 10,
+      appCount: 2,
+      keywordMatch: "none" as const,
+      orderedAppIds: [appId],
+    }));
+
+    executeDashboardDbTask("upsertKeywordItems",
+      [country, items, { clearOrderFailures: true }], app, { country, targets }
+    );
+    expect(listKeywordFailuresForApp(appId, country)).toEqual([
+      expect.objectContaining({ keyword: "enriching", stage: "enrichment" }),
+    ]);
+  });
 });
 
 it("preserves foreground priority and recovers accepted keywords when the writer fills and times out", async () => {

@@ -24,6 +24,7 @@ import {
   enrichAsoKeywordsLocal,
 } from "./aso-local-cache-service";
 import { asoPopularityService } from "./aso-popularity-service";
+import { AppleRetryCooldownError } from "../runtime/apple-retry-cooldown";
 import {
   AllKeywordsFailedError,
   keywordPipelineService,
@@ -109,6 +110,116 @@ describe("keyword-pipeline-service", () => {
     closeDbForTests();
     cleanDbFiles();
     delete process.env.ASO_DB_PATH;
+  });
+
+  it("returns startup cooldowns for popularity, enrichment, and stale ranks without persisting them as failures", async () => {
+    const retryAt = Date.now() + 60_000;
+    const fresh = "2099-01-01T00:00:00.000Z";
+    upsertKeywords("US", [
+      {
+        keyword: "order",
+        popularity: 50,
+        difficultyScore: 10,
+        minDifficultyScore: 5,
+        appCount: 2,
+        keywordMatch: "titleExactPhrase",
+        orderedAppIds: ["app-1", "app-2"],
+        orderExpiresAt: "2000-01-01T00:00:00.000Z",
+        popularityExpiresAt: fresh,
+      },
+      ...["enrich", "forbidden"].map((keyword) => ({
+        keyword,
+        popularity: 50,
+        difficultyScore: null,
+        minDifficultyScore: null,
+        appCount: null,
+        keywordMatch: null,
+        orderedAppIds: [],
+        orderExpiresAt: fresh,
+        popularityExpiresAt: fresh,
+      })),
+    ]);
+    mockLookupAsoCacheLocal.mockResolvedValue({
+      hits: [],
+      misses: ["order", "enrich", "popularity", "forbidden"],
+    });
+    mockFetchKeywordPopularitiesWithFailures.mockResolvedValue({
+      popularities: {},
+      failedKeywords: [{
+        keyword: "popularity",
+        stage: "popularity",
+        reasonCode: "RATE_LIMITED",
+        message: "Apple asked to retry later.",
+        statusCode: 429,
+        retryable: true,
+        attempts: 0,
+        retryAt,
+      }],
+    });
+    mockRefreshAsoKeywordOrderLocal.mockRejectedValueOnce(new AppleRetryCooldownError(429, retryAt));
+    mockEnrichAsoKeywordsLocal.mockImplementation(async (_country, [{ keyword }]) => {
+      if (keyword === "enrich") throw new AppleRetryCooldownError(503, retryAt);
+      throw Object.assign(new Error("Forbidden"), { statusCode: 403 });
+    });
+
+    const result = await keywordPipelineService.refreshStartup("US",
+      ["order", "enrich", "popularity", "forbidden"].map((keyword) => ({ keyword, popularity: 50 }))
+    );
+    expect(result.items).toEqual([]);
+    expect(result.failedKeywords).toEqual(expect.arrayContaining([
+      expect.objectContaining({ keyword: "order", stage: "order", statusCode: 429, retryAt }),
+      expect.objectContaining({ keyword: "enrich", statusCode: 503, retryAt }),
+      expect.objectContaining({ keyword: "popularity", statusCode: 429, retryAt }),
+      expect.objectContaining({ keyword: "forbidden", statusCode: 403 }),
+    ]));
+    expect(result.failedKeywords).toHaveLength(4);
+    expect(mockRefreshAsoKeywordOrderLocal).toHaveBeenCalledWith("US", "order", { throwIfUnavailable: true });
+    expect(listKeywordFailures("US")).toEqual([
+      expect.objectContaining({ keyword: "forbidden", statusCode: 403 }),
+    ]);
+  });
+
+  it("retries a saved rank failure without replacing cached difficulty or result count", async () => {
+    upsertKeywords("US", [{
+      keyword: "ranked",
+      popularity: 50,
+      difficultyScore: 24,
+      minDifficultyScore: 10,
+      appCount: 150,
+      keywordMatch: "titleExactPhrase",
+      orderedAppIds: ["app-2", "app-1"],
+      orderExpiresAt: "2000-01-01T00:00:00.000Z",
+      popularityExpiresAt: "2099-01-01T00:00:00.000Z",
+    }]);
+    createAppKeyword("app-1", "ranked", "US");
+    mockLookupAsoCacheLocal.mockResolvedValue({ hits: [], misses: ["ranked"] });
+    mockRefreshAsoKeywordOrderLocal
+      .mockRejectedValueOnce(Object.assign(new Error("Unavailable"), { statusCode: 503 }))
+      .mockResolvedValueOnce({
+        keyword: "ranked",
+        normalizedKeyword: "ranked",
+        appCount: null,
+        orderedAppIds: ["app-1", "app-2"],
+      });
+
+    const startup = await keywordPipelineService.refreshStartup("US", [{ keyword: "ranked", popularity: 50 }]);
+    expect(startup.failedKeywords).toEqual([
+      expect.objectContaining({ keyword: "ranked", stage: "order", statusCode: 503 }),
+    ]);
+    expect(listKeywordFailuresForApp("app-1", "US")).toEqual([
+      expect.objectContaining({ keyword: "ranked", stage: "order" }),
+    ]);
+    expect(getKeyword("US", "ranked")?.difficultyScore).toBe(24);
+
+    await expect(keywordPipelineService.retryFailed("app-1", "US")).resolves.toEqual({
+      retriedCount: 1, succeededCount: 1, failedCount: 0,
+    });
+    expect(getKeyword("US", "ranked")).toMatchObject({
+      difficultyScore: 24, appCount: 150, orderedAppIds: ["app-1", "app-2"],
+    });
+    expect(listByApp("app-1", "US")[0]?.previousPosition).toBe(2);
+    expect(mockFetchKeywordPopularitiesWithFailures).not.toHaveBeenCalled();
+    expect(mockEnrichAsoKeywordsLocal).not.toHaveBeenCalled();
   });
 
   it("updates previous positions from old order before order-only refresh upsert", async () => {

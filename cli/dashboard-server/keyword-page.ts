@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { normalizeFailedKeywordStage } from "../shared/aso-keyword-types";
 
 const DEFAULT_KEYWORDS_PAGE = 1;
 const DEFAULT_KEYWORDS_PAGE_SIZE = 100;
@@ -422,6 +423,9 @@ export function readKeywordPage(
   }
 
   const items = rows.map((row) => {
+    const failureStage = row.failure_stage == null
+      ? undefined
+      : normalizeFailedKeywordStage(row.failure_stage);
     const fields = {
       keyword: row.keyword,
       normalizedKeyword: row.normalized_keyword,
@@ -437,7 +441,7 @@ export function readKeywordPage(
       addedAt: row.added_at,
       updatedAt: row.updated_at,
       keywordStatus:
-        row.failure_stage != null
+        failureStage
           ? "failed"
           : row.difficulty_score == null
             ? "pending"
@@ -446,6 +450,7 @@ export function readKeywordPage(
     if (tableView) {
       return {
         ...fields,
+        ...(failureStage && { failureStage }),
         positions: [
           {
             appId,
@@ -467,10 +472,9 @@ export function readKeywordPage(
       })(),
     }));
     const failure =
-      row.failure_stage != null
+      failureStage
         ? {
-            stage:
-              row.failure_stage === "popularity" ? "popularity" : "enrichment",
+            stage: failureStage,
             reasonCode: row.failure_reason_code ?? "UNKNOWN",
             message: row.failure_message ?? "Keyword processing failed.",
             statusCode: row.failure_status_code,

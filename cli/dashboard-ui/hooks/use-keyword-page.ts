@@ -11,6 +11,7 @@ import {
   type Row as RankRow,
 } from "../app-helpers";
 import { normalizeKeyword } from "../../domain/keywords/policy";
+import type { FailedKeywordStage } from "../../shared/aso-keyword-types";
 import { useLatestRead } from "./use-latest-read";
 
 type KeywordRow = RankRow & {
@@ -20,6 +21,7 @@ type KeywordRow = RankRow & {
   isFavorite: boolean;
   notes: string;
   keywordStatus: "ok" | "pending" | "failed";
+  failureStage?: FailedKeywordStage;
 };
 
 type KeywordPagePayload = {
@@ -123,6 +125,7 @@ export function useKeywordPage(query: KeywordQuery, enabled: boolean) {
             keywordStatus:
               item.keywordStatus ??
               (item.difficultyScore == null ? "pending" : "ok"),
+            failureStage: item.failureStage,
           };
         });
         const actualPage = Math.max(1, data.page ?? page);

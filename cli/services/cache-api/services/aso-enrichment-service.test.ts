@@ -1006,7 +1006,7 @@ describe("aso-enrichment-service", () => {
     );
   });
 
-  it("keeps useful primary data unresolved when MZSearch cannot supply the missing count", async () => {
+  it("keeps usable primary ranks during background refresh when MZSearch cannot supply the count", async () => {
     mockedAsoAppleGet
       .mockResolvedValueOnce({
         data: buildSearchHtmlForIds(["html-1", "html-2"], [], {
@@ -1018,6 +1018,7 @@ describe("aso-enrichment-service", () => {
     const result = await refreshKeywordOrder({
       keyword: "dust remover",
       country: "US",
+      throwIfUnavailable: true,
     });
 
     expect(result.appCount).toBeNull();
@@ -1027,6 +1028,17 @@ describe("aso-enrichment-service", () => {
       expect.objectContaining({ appId: "html-2" }),
     ]);
     expect(mockedReportAppleContractChange).not.toHaveBeenCalled();
+  });
+
+  it("preserves Apple's cooldown when background refresh has no usable rank or count", async () => {
+    const cooldown = new AppleRetryCooldownError(429, Date.now() + 60_000);
+    mockedAsoAppleGet.mockRejectedValueOnce(cooldown).mockRejectedValueOnce(new Error("MZSearch unavailable"));
+
+    await expect(refreshKeywordOrder({
+      keyword: "rate limited",
+      country: "US",
+      throwIfUnavailable: true,
+    })).rejects.toBe(cooldown);
   });
 
   it("uses exact lookup rating count for first apps when lookup is used", async () => {

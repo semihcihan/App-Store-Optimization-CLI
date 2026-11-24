@@ -35,8 +35,11 @@ import {
 } from "../../shared/aso-keyword-limits";
 import { normalizeAppleUpstreamError } from "../../shared/apple-upstream-error";
 import { getAsoResilienceConfig } from "../../shared/aso-resilience";
-import { withBugsnagMetadata } from "../telemetry/bugsnag-metadata";
 import { writeKeywordData } from "../../db/write-dispatch";
+import { getKeywordCooldownDeadline } from "../../shared/aso-keyword-types";
+import { AllKeywordsFailedError, summarizeFailedKeywords } from "./keyword-failure-summary";
+
+export { AllKeywordsFailedError } from "./keyword-failure-summary";
 
 export type PendingKeywordPopularityItem = {
   keyword: string;
@@ -72,6 +75,10 @@ type RefreshOrderOptions = {
   preserveUpdatedAt?: boolean;
 };
 
+type KeywordPersistenceOptions = {
+  deferCooldowns?: boolean;
+};
+
 type EnrichmentOutcome = {
   item: AsoKeywordItem | null;
   failedKeyword: FailedKeyword | null;
@@ -94,48 +101,6 @@ function chunkKeywords(keywords: string[]): string[][] {
 function stripTimestamps(item: AsoKeywordItem): AsoKeywordItem {
   const { createdAt, updatedAt, ...rest } = item;
   return rest;
-}
-
-function summarizeFailedKeywords(failures: FailedKeyword[]): string {
-  if (failures.length === 0) return "none";
-  const preview = failures
-    .slice(0, 5)
-    .map((failure) => {
-      const statusSuffix =
-        failure.statusCode != null ? `(${failure.statusCode})` : "";
-      return `${failure.keyword}:${failure.reasonCode}${statusSuffix}`;
-    })
-    .join(", ");
-  return failures.length > 5
-    ? `${preview} (+${failures.length - 5} more)`
-    : preview;
-}
-
-export class AllKeywordsFailedError extends Error {
-  readonly keywordFailureStatusCodes: Array<number | null>;
-  readonly keywordFailureRetryable: boolean[];
-
-  constructor(failures: FailedKeyword[]) {
-    const retryAt = Math.max(0, ...failures.map((failure) => failure.retryAt ?? 0));
-    const retryMessage = retryAt ? ` Retry after ${new Date(retryAt).toISOString()}.` : "";
-    super(
-      `All keywords failed (${failures.length}): ${summarizeFailedKeywords(
-        failures
-      )}${retryMessage}`
-    );
-    this.name = "AllKeywordsFailedError";
-    this.keywordFailureStatusCodes = failures.map(
-      (failure) => failure.statusCode ?? null
-    );
-    this.keywordFailureRetryable = failures.map(
-      (failure) => failure.retryable
-    );
-    const keywordFailureStageCounts = { popularity: 0, enrichment: 0 };
-    for (const { stage } of failures) {
-      keywordFailureStageCounts[stage] += 1;
-    }
-    withBugsnagMetadata(this, { keywordFailureStageCounts });
-  }
 }
 
 function isBelowMinPopularity(
@@ -177,18 +142,19 @@ function dedupeFilteredOut(items: FilteredKeyword[]): FilteredKeyword[] {
   return deduped;
 }
 
-function toEnrichmentFailureFromError(
+function toKeywordFailureFromError(
   keyword: string,
-  error: unknown
+  error: unknown,
+  stage: "enrichment" | "order" = "enrichment"
 ): FailedKeyword {
   const normalized = normalizeAppleUpstreamError({
     error,
-    operation: "keyword-enrichment",
-    defaultReasonCode: "ENRICHMENT_FAILED",
+    operation: `keyword-${stage}`,
+    defaultReasonCode: stage === "order" ? "ORDER_REFRESH_FAILED" : "ENRICHMENT_FAILED",
   });
   return {
     keyword,
-    stage: "enrichment",
+    stage,
     reasonCode: normalized.reasonCode,
     message: normalized.message,
     statusCode: normalized.statusCode,
@@ -197,6 +163,15 @@ function toEnrichmentFailureFromError(
     requestId: normalized.requestId,
     ...(normalized.retryAt != null && { retryAt: normalized.retryAt }),
   };
+}
+
+function failuresToPersist(
+  failures: FailedKeyword[],
+  options?: KeywordPersistenceOptions
+): FailedKeyword[] {
+  return options?.deferCooldowns
+    ? failures.filter((failure) => getKeywordCooldownDeadline(failure) === null)
+    : failures;
 }
 
 type MissClassification = {
@@ -332,7 +307,7 @@ export class KeywordPipelineService {
   private createMissingEnrichmentOutcome(keyword: string): EnrichmentOutcome {
     return {
       item: null,
-      failedKeyword: toEnrichmentFailureFromError(
+      failedKeyword: toKeywordFailureFromError(
         keyword,
         new Error(
           `Keyword enrichment returned no item/failure for keyword "${keyword}".`
@@ -343,14 +318,19 @@ export class KeywordPipelineService {
 
   private async persistEnrichmentOutcome(
     country: string,
-    outcome: EnrichmentOutcome
+    outcome: EnrichmentOutcome,
+    options?: KeywordPersistenceOptions
   ): Promise<void> {
     if (outcome.item) {
       await writeKeywordData("clearFailures", country, [outcome.item.keyword]);
       return;
     }
     if (outcome.failedKeyword) {
-      await writeKeywordData("persistFailures", country, [outcome.failedKeyword]);
+      await writeKeywordData(
+        "persistFailures",
+        country,
+        failuresToPersist([outcome.failedKeyword], options)
+      );
     }
   }
 
@@ -386,7 +366,7 @@ export class KeywordPipelineService {
     } catch (error) {
       return {
         item: null,
-        failedKeyword: toEnrichmentFailureFromError(pendingItem.keyword, error),
+        failedKeyword: toKeywordFailureFromError(pendingItem.keyword, error),
       };
     }
   }
@@ -394,7 +374,8 @@ export class KeywordPipelineService {
   private async populateEnrichmentOutcomes(
     country: string,
     items: PendingKeywordPopularityItem[],
-    outcomes: EnrichmentOutcome[]
+    outcomes: EnrichmentOutcome[],
+    options?: KeywordPersistenceOptions
   ): Promise<void> {
     const workerCount = this.getEnrichmentWorkerCount(items.length);
     let cursor = 0;
@@ -407,7 +388,7 @@ export class KeywordPipelineService {
           country,
           items[currentIndex]
         );
-        await this.persistEnrichmentOutcome(country, outcome);
+        await this.persistEnrichmentOutcome(country, outcome, options);
         outcomes[currentIndex] = outcome;
       }
     };
@@ -435,7 +416,7 @@ export class KeywordPipelineService {
   async runPopularityStage(
     country: string,
     keywords: string[],
-    options?: KeywordPopularityStageOptions
+    options?: KeywordPopularityStageOptions & KeywordPersistenceOptions
   ): Promise<KeywordPopularityStageResult> {
     validateKeywordCount(keywords);
     const filters = options?.filters;
@@ -573,7 +554,7 @@ export class KeywordPipelineService {
       }
     );
 
-    await writeKeywordData("persistFailures", country, failedKeywords);
+    await writeKeywordData("persistFailures", country, failuresToPersist(failedKeywords, options));
 
     return {
       hits,
@@ -586,14 +567,15 @@ export class KeywordPipelineService {
 
   async enrichAndPersist(
     country: string,
-    items: PendingKeywordPopularityItem[]
+    items: PendingKeywordPopularityItem[],
+    options?: KeywordPersistenceOptions
   ): Promise<{ items: AsoKeywordItem[]; failedKeywords: FailedKeyword[] }> {
     if (items.length === 0) {
       return this.createEmptyEnrichmentResult();
     }
     logger.debug("Sending popularity data to backend for enrichment...");
     const outcomes: EnrichmentOutcome[] = new Array(items.length);
-    await this.populateEnrichmentOutcomes(country, items, outcomes);
+    await this.populateEnrichmentOutcomes(country, items, outcomes, options);
     return this.buildEnrichmentResult(outcomes);
   }
 
@@ -635,7 +617,16 @@ export class KeywordPipelineService {
     keywords: string[],
     options: RefreshOrderOptions = {}
   ): Promise<AsoKeywordItem[]> {
-    if (keywords.length === 0) return [];
+    const { items } = await this.collectOrderRefresh(country, keywords, options);
+    return items;
+  }
+
+  private async collectOrderRefresh(
+    country: string,
+    keywords: string[],
+    options: RefreshOrderOptions & { reportFailures?: boolean }
+  ): Promise<Pick<KeywordFetchResult, "items" | "failedKeywords">> {
+    if (keywords.length === 0) return { items: [], failedKeywords: [] };
     const normalized = this.normalizeKeywords(keywords);
     const existingByNormalized = new Map(
       getKeywords(country, normalized).map((keyword) => [
@@ -644,6 +635,7 @@ export class KeywordPipelineService {
       ])
     );
     const refreshed: AsoKeywordItem[] = [];
+    const failedKeywords: FailedKeyword[] = [];
     const positionCapturedAtByKeyword = new Map<string, string>();
 
     for (const keyword of normalized) {
@@ -657,8 +649,13 @@ export class KeywordPipelineService {
         orderedAppIds: string[] | null;
       } | null = null;
       try {
-        updatedOrder = await refreshAsoKeywordOrderLocal(country, keyword);
+        updatedOrder = options.reportFailures
+          ? await refreshAsoKeywordOrderLocal(country, keyword, { throwIfUnavailable: true })
+          : await refreshAsoKeywordOrderLocal(country, keyword);
       } catch (error) {
+        if (options.reportFailures) {
+          failedKeywords.push(toKeywordFailureFromError(keyword, error, "order"));
+        }
         logger.debug(
           `[keyword-pipeline] order refresh skipped keyword=${keyword} reason=${String(error)}`
         );
@@ -714,32 +711,25 @@ export class KeywordPipelineService {
             item.normalizedKeyword ?? normalizeKeyword(item.keyword)
           ),
           popularityExpiresAt: item.popularityExpiresAt,
-        }))
+        })),
+        { clearOrderFailures: true }
       );
     }
 
-    return refreshed;
+    return { items: refreshed, failedKeywords };
   }
 
   async refreshStartup(
     country: string,
     items: PendingKeywordPopularityItem[]
-  ): Promise<AsoKeywordItem[]> {
-    if (items.length === 0) return [];
-    const seen = new Set<string>();
-    const keywords: string[] = [];
+  ): Promise<Pick<KeywordFetchResult, "items" | "failedKeywords">> {
+    const keywords = this.normalizeKeywords(items.map(({ keyword }) => keyword));
+    if (keywords.length === 0) return this.createEmptyEnrichmentResult();
 
-    for (const item of items) {
-      const normalizedKeyword = normalizeKeyword(item.keyword);
-      if (!normalizedKeyword || seen.has(normalizedKeyword)) continue;
-      seen.add(normalizedKeyword);
-      keywords.push(normalizedKeyword);
-    }
-
-    const result = await this.run(country, keywords, {
+    return this.collectKeywordResults(country, keywords, {
       allowInteractiveAuthRecovery: false,
+      deferCooldowns: true,
     });
-    return result.items;
   }
 
   async forceRefresh(
@@ -825,6 +815,22 @@ export class KeywordPipelineService {
     keywords: string[],
     options?: KeywordFetchOptions
   ): Promise<KeywordFetchResult> {
+    const result = await this.collectKeywordResults(country, keywords, options);
+    if (
+      result.items.length === 0 &&
+      result.failedKeywords.length > 0 &&
+      result.filteredOut.length === 0
+    ) {
+      throw new AllKeywordsFailedError(result.failedKeywords);
+    }
+    return result;
+  }
+
+  private async collectKeywordResults(
+    country: string,
+    keywords: string[],
+    options?: KeywordFetchOptions & KeywordPersistenceOptions
+  ): Promise<KeywordFetchResult> {
     const {
       hits,
       pendingItems,
@@ -832,12 +838,14 @@ export class KeywordPipelineService {
       failedKeywords: popularityFailures,
       filteredOut: stageFilteredOut,
     } = await this.runPopularityStage(country, keywords, options);
-    const [enrichedResult, orderRefreshedItems] = await Promise.all([
-      this.enrichAndPersist(country, pendingItems),
-      this.refreshOrder(country, orderRefreshKeywords),
+    const [enrichedResult, orderResult] = await Promise.all([
+      this.enrichAndPersist(country, pendingItems, options),
+      this.collectOrderRefresh(country, orderRefreshKeywords, {
+        reportFailures: options?.deferCooldowns,
+      }),
     ]);
     const highDifficultyFilteredOut: FilteredKeyword[] = [];
-    const items = [...hits, ...orderRefreshedItems, ...enrichedResult.items]
+    const items = [...hits, ...orderResult.items, ...enrichedResult.items]
       .map(stripTimestamps)
       .filter((item) => {
         if (!isAboveMaxDifficulty(item.difficultyScore, options?.filters)) {
@@ -860,8 +868,9 @@ export class KeywordPipelineService {
     const failedKeywords = [
       ...popularityFailures,
       ...enrichedResult.failedKeywords,
+      ...orderResult.failedKeywords,
     ];
-    await writeKeywordData("persistFailures", country, failedKeywords);
+    await writeKeywordData("persistFailures", country, failuresToPersist(failedKeywords, options));
     await writeKeywordData(
       "clearFailures",
       country,
@@ -873,13 +882,6 @@ export class KeywordPipelineService {
           failedKeywords
         )}`
       );
-    }
-    if (
-      items.length === 0 &&
-      failedKeywords.length > 0 &&
-      filteredOut.length === 0
-    ) {
-      throw new AllKeywordsFailedError(failedKeywords);
     }
     return {
       items,
@@ -901,10 +903,13 @@ export class KeywordPipelineService {
       );
       const popularityRetries: string[] = [];
       const enrichmentRetries: PendingKeywordPopularityItem[] = [];
+      const orderRetries: string[] = [];
       for (const { normalizedKeyword: keyword, stage } of getKeywordFailures(country, keywordBatch)) {
         retriedKeywords.add(keyword);
         const stored = storedByKeyword.get(keyword);
-        if (stage === "enrichment" && stored && isStoredKeywordPopularityFresh(stored, nowMs)) {
+        if (stage === "order" && isCompleteStoredAsoKeyword(stored) && isStoredKeywordPopularityFresh(stored, nowMs)) {
+          orderRetries.push(keyword);
+        } else if (stage === "enrichment" && stored && isStoredKeywordPopularityFresh(stored, nowMs)) {
           enrichmentRetries.push({ keyword, popularity: stored.popularity });
         } else {
           popularityRetries.push(keyword);
@@ -916,6 +921,10 @@ export class KeywordPipelineService {
       });
       searchAdsUnavailable ||= hasSearchAdsUnavailableFailure(refreshed.failedKeywords);
       await this.enrichAndPersist(country, enrichmentRetries);
+      if (orderRetries.length > 0) {
+        const order = await this.collectOrderRefresh(country, orderRetries, { reportFailures: true });
+        await writeKeywordData("persistFailures", country, order.failedKeywords);
+      }
     }
     return { retriedKeywords, ...(searchAdsUnavailable && { searchAdsUnavailable }) };
   }

@@ -3,6 +3,21 @@ import {
   type StartupRefreshCandidates,
 } from "./startup-refresh-manager";
 import type { KeywordRefreshItem } from "../db/keyword-refresh-candidates";
+import type { FailedKeyword } from "../shared/aso-keyword-types";
+import { classifyTelemetryError } from "../shared/telemetry/bugsnag-classifier";
+
+function enrichmentFailure(keyword: string, statusCode: number, retryAt?: number): FailedKeyword {
+  return {
+    keyword,
+    stage: "enrichment",
+    reasonCode: "ENRICHMENT_FAILED",
+    message: `Apple returned HTTP ${statusCode}.`,
+    statusCode,
+    retryable: statusCode === 429 || statusCode >= 500,
+    attempts: 1,
+    retryAt,
+  };
+}
 
 function fixtureCandidates(...keywords: string[]): StartupRefreshCandidates {
   return {
@@ -48,6 +63,7 @@ describe("startup-refresh-manager", () => {
             code: "ECONNRESET",
           });
         }
+        return { items, failedKeywords: [] };
       },
       isForegroundBusy: () => false,
       reportError: (error) => {
@@ -103,7 +119,7 @@ describe("startup-refresh-manager", () => {
       notifyPaused();
       await editing;
     };
-    const enrichKeywords = jest.fn(async () => []);
+    const enrichKeywords = jest.fn(async (_country: string, items: KeywordRefreshItem[]) => ({ items, failedKeywords: [] }));
     const manager = createStartupRefreshManager({
       country: "US",
       loadCandidates: async () => candidates,
@@ -130,7 +146,7 @@ describe("startup-refresh-manager", () => {
     const discovery = new Promise<StartupRefreshCandidates>((resolve) => {
       finishDiscovery = resolve;
     });
-    const enrichKeywords = jest.fn(async () => []);
+    const enrichKeywords = jest.fn(async () => ({ items: [], failedKeywords: [] }));
     const manager = createStartupRefreshManager({
       country: "US",
       loadCandidates: () => discovery,
@@ -174,6 +190,7 @@ describe("startup-refresh-manager", () => {
         enrichCalls.push(items);
         notifyStarted();
         await batchGate;
+        return { items, failedKeywords: [] };
       },
       isForegroundBusy: () => false,
       nowMs: () => Date.parse("2026-03-07T00:00:00.000Z"),
@@ -204,7 +221,7 @@ describe("startup-refresh-manager", () => {
     const batchStarted = new Promise<void>((resolve) => {
       notifyStarted = resolve;
     });
-    const batchGate = new Promise<void>((_resolve, reject) => {
+    const batchGate = new Promise<never>((_resolve, reject) => {
       rejectBatch = reject;
     });
 
@@ -213,7 +230,7 @@ describe("startup-refresh-manager", () => {
       loadCandidates: async () => fixtureCandidates("k1"),
       enrichKeywords: async () => {
         notifyStarted();
-        await batchGate;
+        return batchGate;
       },
       isForegroundBusy: () => false,
       isAuthReauthRequiredError: (error) => error === authError,
@@ -308,6 +325,7 @@ describe("startup-refresh-manager", () => {
             "Apple Search Ads session expired. Reauthentication is required."
           );
         }
+        return { items: [item], failedKeywords: [] };
       },
       isForegroundBusy: () => false,
       isAuthReauthRequiredError: (error) =>
@@ -375,15 +393,15 @@ describe("startup-refresh-manager", () => {
     expect(attempt).toBe(1);
   });
 
-  it("does not retry exhausted all-keywords-failed batches", async () => {
+  it("continues after terminal keyword failures without a retry deadline", async () => {
     let enrichCalls = 0;
 
     const manager = createStartupRefreshManager({
       country: "US",
       loadCandidates: async () => fixtureCandidates("k1", "k2", "k3"),
-      enrichKeywords: async () => {
+      enrichKeywords: async (_country, [item]) => {
         enrichCalls += 1;
-        throw new Error("All keywords failed (1): k1:INSUFFICIENT_DOCS(503)");
+        return { items: [], failedKeywords: [enrichmentFailure(item.keyword, 503)] };
       },
       isForegroundBusy: () => false,
       nowMs: () => Date.parse("2026-03-07T00:00:00.000Z"),
@@ -400,5 +418,119 @@ describe("startup-refresh-manager", () => {
     expect(state.counters.refreshedKeywordCount).toBe(0);
     expect(state.counters.failedKeywordCount).toBe(3);
     expect(enrichCalls).toBe(3);
+  });
+
+  it("waits for Apple and retries only deferred keywords before advancing a batch", async () => {
+    let now = Date.parse("2026-03-07T00:00:00.000Z");
+    const retryAt = now + 60_000;
+    let wake!: () => void;
+    let notifyWaiting!: () => void;
+    const waiting = new Promise<void>((resolve) => { notifyWaiting = resolve; });
+    const sleep = jest.fn((ms: number) => new Promise<void>((resolve) => {
+      wake = () => { now += ms; resolve(); };
+      notifyWaiting();
+    }));
+    const enrichKeywords = jest.fn(async (_country: string, items: KeywordRefreshItem[]) => ({
+      items,
+      failedKeywords: [] as FailedKeyword[],
+    })).mockResolvedValueOnce({
+      items: [{ keyword: "refreshed", popularity: 10 }],
+      failedKeywords: [
+        enrichmentFailure("deferred", 429, retryAt),
+        enrichmentFailure("forbidden", 403),
+      ],
+    });
+    const manager = createStartupRefreshManager({
+      country: "US",
+      loadCandidates: async () => fixtureCandidates("refreshed", "deferred", "forbidden", "next"),
+      enrichKeywords,
+      isForegroundBusy: () => false,
+      nowMs: () => now,
+      sleep,
+      keywordBatchSize: 3,
+    });
+
+    manager.start();
+    await waiting;
+    expect(manager.getState()).toMatchObject({
+      status: "running",
+      retryAt,
+      counters: { eligibleKeywordCount: 4, refreshedKeywordCount: 1, failedKeywordCount: 1 },
+    });
+    expect(enrichKeywords).toHaveBeenCalledTimes(1);
+    expect(sleep).toHaveBeenCalledWith(60_000, expect.any(AbortSignal));
+
+    wake();
+    await waitForManagerToFinish(manager);
+    expect(enrichKeywords.mock.calls.map(([, items]) => items.map(({ keyword }) => keyword))).toEqual([
+      ["refreshed", "deferred", "forbidden"],
+      ["deferred"],
+      ["next"],
+    ]);
+    expect(manager.getState()).toMatchObject({
+      status: "failed",
+      retryAt: null,
+      counters: { eligibleKeywordCount: 4, refreshedKeywordCount: 3, failedKeywordCount: 1 },
+    });
+  });
+
+  it("reports all terminal outcomes in a mixed batch even when the first failure is HTTP 403", async () => {
+    const failures = [
+      ...Array.from({ length: 5 }, (_, index) => enrichmentFailure(`forbidden-${index}`, 403)),
+      { ...enrichmentFailure("unavailable", 503), stage: "order" as const },
+    ];
+    const reportError = jest.fn();
+    const manager = createStartupRefreshManager({
+      country: "US",
+      loadCandidates: async () => fixtureCandidates("ok", ...failures.map(({ keyword }) => keyword)),
+      enrichKeywords: async () => ({ items: [{ keyword: "ok" }], failedKeywords: failures }),
+      isForegroundBusy: () => false,
+      reportError,
+    });
+    manager.start();
+    await waitForManagerToFinish(manager);
+
+    expect(reportError).toHaveBeenCalledTimes(1);
+    const [error, metadata] = reportError.mock.calls[0];
+    expect(error).toMatchObject({
+      keywordFailureStatusCodes: [403, 403, 403, 403, 403, 503],
+      keywordFailureRetryable: [false, false, false, false, false, true],
+    });
+    expect(classifyTelemetryError(error, metadata).report).toBe(true);
+    expect(manager.getState().counters).toEqual({
+      eligibleKeywordCount: 7, refreshedKeywordCount: 1, failedKeywordCount: 6,
+    });
+  });
+
+  it("cancels an Apple cooldown promptly without counting deferred keywords as failures", async () => {
+    const now = Date.parse("2026-03-07T00:00:00.000Z");
+    const retryAt = now + 60 * 60_000;
+    const candidates = fixtureCandidates("deferred", "next");
+    const close = jest.spyOn(candidates, "close");
+    const enrichKeywords = jest.fn(async () => ({
+      items: [],
+      failedKeywords: [enrichmentFailure("deferred", 429, retryAt)],
+    }));
+    const manager = createStartupRefreshManager({
+      country: "US",
+      loadCandidates: async () => candidates,
+      enrichKeywords,
+      isForegroundBusy: () => false,
+      nowMs: () => now,
+      keywordBatchSize: 1,
+    });
+
+    manager.start();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(manager.getState().retryAt).toBe(retryAt);
+    expect(manager.stop(manager.getState().runId!)).toBe(true);
+    await waitForManagerToFinish(manager);
+    expect(manager.getState()).toMatchObject({
+      status: "stopped",
+      retryAt: null,
+      counters: { eligibleKeywordCount: 2, refreshedKeywordCount: 0, failedKeywordCount: 0 },
+    });
+    expect(enrichKeywords).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledTimes(1);
   });
 });

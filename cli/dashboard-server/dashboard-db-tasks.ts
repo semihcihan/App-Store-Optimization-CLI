@@ -198,7 +198,7 @@ export function executeDashboardDbTask<K extends DashboardDbTaskName>(
       if (scopedKeywordWrites.has(name)) {
         const validKeywords = new Set(current.map(({ keyword }) => keyword));
         const items = (args[1] as KeywordWriteItem[]).filter((item) => validKeywords.has(keywordForWrite(item)));
-        return task(...[args[0], items] as DashboardDbArgs<K>);
+        return task(...[args[0], items, ...args.slice(2)] as DashboardDbArgs<K>);
       }
       if (current.length !== keywords.targets.length) {
         throw Object.assign(new Error("This keyword was removed or re-added. Reload its page and try again."), {

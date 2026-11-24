@@ -945,6 +945,7 @@ async function resolveSearchData(params: {
 export async function refreshKeywordOrder(params: {
   keyword: string;
   country: string;
+  throwIfUnavailable?: boolean;
 }): Promise<{
   keyword: string;
   normalizedKeyword: string;
@@ -959,6 +960,10 @@ export async function refreshKeywordOrder(params: {
     country,
   });
   const { orderedAppIds, appDocs, appCount, sourceMode } = resolved;
+
+  if (params.throwIfUnavailable && orderedAppIds == null && appCount == null) {
+    throw resolved.unresolvedSourceError ?? new Error("Unable to refresh App Store ranks.");
+  }
 
   logger.debug("[aso-enrichment] order source", {
     keyword: params.keyword,

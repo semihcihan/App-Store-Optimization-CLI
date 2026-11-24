@@ -449,7 +449,12 @@ describe("dashboard app interactions", () => {
     }
   });
 
-  it("retries failed keywords and shows result", async () => {
+  it.each([
+    { failureStage: "enrichment", displayedDifficulty: "-" },
+    { failureStage: "order", displayedDifficulty: "24" },
+  ])("retries a failed $failureStage lookup and shows its difficulty as $displayedDifficulty", async ({
+    failureStage, displayedDifficulty,
+  }) => {
     let retryBody: any = null;
     const fetchMock = buildFetchMock({
       initialApps: [
@@ -461,9 +466,10 @@ describe("dashboard app interactions", () => {
           {
             keyword: "failed-term",
             popularity: 55,
-            difficultyScore: null,
+            difficultyScore: 24,
             appCount: 90,
             keywordStatus: "failed",
+            failureStage,
             positions: [{ appId: "111", previousPosition: 9, currentPosition: 7 }],
             updatedAt: "2026-03-10T10:00:00.000Z",
           },
@@ -482,7 +488,7 @@ describe("dashboard app interactions", () => {
     const failedRow = failedKeywordCell.closest("tr");
     expect(failedRow).not.toBeNull();
     const cells = within(failedRow as HTMLElement).getAllByRole("cell");
-    expect(cells[2]).toHaveTextContent("-");
+    expect(cells[2].textContent).toBe(displayedDifficulty);
     fireEvent.click(
       screen.getByRole("button", { name: "Refresh failed keywords (1)" })
     );

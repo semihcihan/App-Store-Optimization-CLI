@@ -267,6 +267,17 @@ it("preserves table filtering, ordering, and numbered pages while returning comp
         { appId: "research", previousPosition: null, currentPosition: null },
       ],
     });
+
+    db.exec(`INSERT INTO aso_keyword_failures (
+      country, normalized_keyword, keyword, status, stage, reason_code, message,
+      retryable, attempts, updated_at
+    ) VALUES ('US', 'alpha', 'Echo', 'failed', 'order', 'ORDER_REFRESH_FAILED', 'Rank lookup failed', 1, 1, '2026-01-08')`);
+    expect(tablePage({ favorite: "favorite" })).toMatchObject({
+      failedCount: 2,
+      items: [{ difficultyScore: 20, keywordStatus: "failed", failureStage: "order" }],
+    });
+    expect(readKeywordPage(db, "US", "owned", { favorite: "favorite" }).data.items[0])
+      .toMatchObject({ difficultyScore: 20, failure: { stage: "order" } });
   } finally {
     closeDbForTests();
     if (previousPath === undefined) delete process.env.ASO_DB_PATH;

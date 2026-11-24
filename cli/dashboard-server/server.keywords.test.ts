@@ -42,7 +42,7 @@ jest.mock("../services/keywords/keyword-pipeline-service", () => ({
     refreshOrder: jest.fn(),
     retryKeywordMetrics: jest.fn(),
     forceRefresh: jest.fn(),
-    refreshStartup: jest.fn(async () => []),
+    refreshStartup: jest.fn(async () => ({ items: [], failedKeywords: [] })),
   },
 }));
 

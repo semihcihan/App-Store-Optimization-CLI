@@ -1,4 +1,5 @@
 import type { KeywordMatchType } from "../shared/aso-keyword-match";
+import type { FailedKeywordStage } from "../shared/aso-keyword-types";
 
 export interface StoredApp {
   id: string;
@@ -43,7 +44,7 @@ export interface StoredAsoKeywordFailure {
   normalizedKeyword: string;
   keyword: string;
   status: "failed";
-  stage: "popularity" | "enrichment";
+  stage: FailedKeywordStage;
   reasonCode: string;
   message: string;
   statusCode: number | null;

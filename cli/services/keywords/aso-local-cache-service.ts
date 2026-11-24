@@ -49,7 +49,8 @@ export async function getAsoAppDocsLocal(
 
 export async function refreshAsoKeywordOrderLocal(
   country: string,
-  keyword: string
+  keyword: string,
+  options?: { throwIfUnavailable?: boolean }
 ): Promise<{
   keyword: string;
   normalizedKeyword: string;
@@ -57,5 +58,5 @@ export async function refreshAsoKeywordOrderLocal(
   orderedAppIds: string[] | null;
   appDocs?: AsoAppDocItem[];
 }> {
-  return refreshKeywordOrder({ country, keyword });
+  return refreshKeywordOrder({ country, keyword, ...options });
 }
