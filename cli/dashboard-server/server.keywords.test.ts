@@ -160,7 +160,9 @@ describe("dashboard server keyword add flow", () => {
     });
     mockPersistBackgroundEnrichmentCrashFailures.mockResolvedValue(undefined);
     mockRefreshOrder.mockResolvedValue([]);
-    mockRetryFailed.mockResolvedValue({});
+    mockRetryFailed.mockImplementation(async (_country, keywords) => ({
+      retriedKeywords: new Set(keywords),
+    }));
     mockForceRefresh.mockResolvedValue({
       items: [],
       failedKeywords: [],
@@ -279,8 +281,8 @@ describe("dashboard server keyword add flow", () => {
       keyword, stage: "popularity" as const, reasonCode: "FIXTURE", message: "Fixture failure",
       retryable: true, attempts: 1,
     });
-    createAppKeywords("app-1", ["retained", "replaced"]);
-    upsertKeywordFailures("US", [failure("retained"), failure("replaced")]);
+    createAppKeywords("app-1", ["retained", "replaced", "already recovered"]);
+    upsertKeywordFailures("US", [failure("retained"), failure("replaced"), failure("already recovered")]);
     jest.mocked(isAsoAuthReauthRequiredError).mockReturnValueOnce(true);
     mockRetryFailed.mockRejectedValueOnce(new Error("fixture auth required"));
     const body = { appId: "app-1", country: "US" };
@@ -290,16 +292,17 @@ describe("dashboard server keyword add flow", () => {
     expect(retryResumeId).toEqual(expect.any(String));
 
     await requestJson({ method: "DELETE", path: "/api/aso/keywords", body: { ...body, keywords: ["replaced"] } });
+    deleteKeywordFailures("US", ["already recovered"]);
     createAppKeywords("app-1", ["replaced", "new failure"]);
     upsertKeywordFailures("US", [failure("new failure")]);
     mockRetryFailed.mockImplementationOnce(async (_country, keywords) => {
       deleteKeywordFailures("US", keywords);
-      return {};
+      return { retriedKeywords: new Set(keywords) };
     });
     const resume = () => requestJson({
       method: "POST", path: "/api/aso/keywords/retry-failed", body: { ...body, retryResumeId },
     });
-    expect((await resume()).body.data).toEqual({ retriedCount: 1, succeededCount: 1, failedCount: 0, skippedCount: 1 });
+    expect((await resume()).body.data).toEqual({ retriedCount: 1, succeededCount: 1, failedCount: 0, skippedCount: 2 });
     expect(mockRetryFailed).toHaveBeenLastCalledWith("US", ["retained"]);
     expect((await resume()).body.errorCode).toBe("RETRY_CHANGED");
     expect(mockRetryFailed).toHaveBeenCalledTimes(2);
@@ -313,8 +316,8 @@ describe("dashboard server keyword add flow", () => {
     let release!: () => void;
     let signalStarted!: () => void;
     const started = new Promise<void>((resolve) => { signalStarted = resolve; });
-    mockRetryFailed.mockImplementationOnce(() => new Promise((resolve) => {
-      release = () => resolve({});
+    mockRetryFailed.mockImplementationOnce((_country, keywords) => new Promise((resolve) => {
+      release = () => resolve({ retriedKeywords: new Set(keywords) });
       signalStarted();
     }));
     const body = { appId: "app-1", country: "US" };
@@ -467,9 +470,9 @@ describe("dashboard server keyword add flow", () => {
     upsertKeywordFailures("US", [{
       keyword: "failed term", stage: "popularity", reasonCode: "FIXTURE", message: "Fixture failure", retryable: true, attempts: 1,
     }]);
-    mockRetryFailed.mockImplementationOnce(async () => {
+    mockRetryFailed.mockImplementationOnce(async (_country, keywords) => {
       deleteKeywordFailures("US", ["failed term"]);
-      return {};
+      return { retriedKeywords: new Set(keywords) };
     });
 
     const response = await requestJson({

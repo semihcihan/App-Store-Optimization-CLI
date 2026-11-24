@@ -21,7 +21,7 @@ import {
   normalizeKeyword,
 } from "../../shared/aso-keyword-utils";
 import { getKeywords } from "../../db/aso-keywords";
-import { listKeywordFailuresForApp } from "../../db/aso-keyword-failures";
+import { getKeywordFailures, listKeywordFailuresForApp } from "../../db/aso-keyword-failures";
 import {
   isCompleteStoredAsoKeyword,
   isStoredKeywordOrderFresh,
@@ -884,31 +884,36 @@ export class KeywordPipelineService {
     };
   }
 
-  async retryKeywordMetrics(country: string, keywords: string[]): Promise<{ searchAdsUnavailable?: boolean }> {
+  async retryKeywordMetrics(country: string, keywords: string[]): Promise<{
+    retriedKeywords: Set<string>;
+    searchAdsUnavailable?: boolean;
+  }> {
     let searchAdsUnavailable = false;
+    const retriedKeywords = new Set<string>();
     for (const keywordBatch of chunkKeywords(this.normalizeKeywords(keywords))) {
-      const stageResult = await this.runPopularityStage(country, keywordBatch, {
+      const nowMs = Date.now();
+      const storedByKeyword = new Map(
+        getKeywords(country, keywordBatch).map((item) => [item.normalizedKeyword, item])
+      );
+      const popularityRetries: string[] = [];
+      const enrichmentRetries: PendingKeywordPopularityItem[] = [];
+      for (const { normalizedKeyword: keyword, stage } of getKeywordFailures(country, keywordBatch)) {
+        retriedKeywords.add(keyword);
+        const stored = storedByKeyword.get(keyword);
+        if (stage === "enrichment" && stored && isStoredKeywordPopularityFresh(stored, nowMs)) {
+          enrichmentRetries.push({ keyword, popularity: stored.popularity });
+        } else {
+          popularityRetries.push(keyword);
+        }
+      }
+
+      const refreshed = await this.forceRefresh(country, popularityRetries, {
         allowInteractiveAuthRecovery: false,
       });
-      searchAdsUnavailable ||= hasSearchAdsUnavailableFailure(stageResult.failedKeywords);
-      const [enrichment, orderRefresh] = await Promise.allSettled([
-        this.enrichAndPersist(country, stageResult.pendingItems),
-        this.refreshOrder(country, stageResult.orderRefreshKeywords),
-      ]);
-      if (enrichment.status === "rejected") throw enrichment.reason;
-      if (orderRefresh.status === "rejected") throw orderRefresh.reason;
-      const succeededKeywords = Array.from(
-        new Set([
-          ...stageResult.hits.map((item) => item.keyword),
-          ...orderRefresh.value.map((item) => item.keyword),
-          ...enrichment.value.items.map((item) => item.keyword),
-        ])
-      );
-      if (succeededKeywords.length > 0) {
-        await writeKeywordData("clearFailures", country, succeededKeywords);
-      }
+      searchAdsUnavailable ||= hasSearchAdsUnavailableFailure(refreshed.failedKeywords);
+      await this.enrichAndPersist(country, enrichmentRetries);
     }
-    return searchAdsUnavailable ? { searchAdsUnavailable } : {};
+    return { retriedKeywords, ...(searchAdsUnavailable && { searchAdsUnavailable }) };
   }
 
   async retryFailed(appId: string, country: string): Promise<{
@@ -918,12 +923,11 @@ export class KeywordPipelineService {
     searchAdsUnavailable?: boolean;
   }> {
     const keywordsToRetry = this.normalizeKeywords(
-      listKeywordFailuresForApp(appId, country).map((failure) => failure.keyword)
+      listKeywordFailuresForApp(appId, country).map(({ keyword }) => keyword)
     );
     if (keywordsToRetry.length === 0) return { retriedCount: 0, succeededCount: 0, failedCount: 0 };
 
-    const upstream = await this.retryKeywordMetrics(country, keywordsToRetry);
-    const retriedKeywords = new Set(keywordsToRetry);
+    const { retriedKeywords, ...upstream } = await this.retryKeywordMetrics(country, keywordsToRetry);
     const failedCount = new Set(
       listKeywordFailuresForApp(appId, country)
         .map((failure) => normalizeKeyword(failure.keyword))
@@ -931,8 +935,8 @@ export class KeywordPipelineService {
     ).size;
 
     return {
-      retriedCount: keywordsToRetry.length,
-      succeededCount: keywordsToRetry.length - failedCount,
+      retriedCount: retriedKeywords.size,
+      succeededCount: retriedKeywords.size - failedCount,
       failedCount,
       ...upstream,
     };

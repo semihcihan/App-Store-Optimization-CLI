@@ -493,7 +493,11 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
         app,
         active
       );
-      const result = await runDashboardDbTask("keywordRetryResult", [appId, scope], { app });
+      const retried = {
+        country,
+        targets: active.targets.filter(({ keyword }) => retryResult.retriedKeywords.has(keyword)),
+      };
+      const result = await runDashboardDbTask("keywordRetryResult", [appId, retried], { app });
       const skippedCount = scope.targets.length - result.retriedCount;
       deps.sendJson(res, 200, {
         success: true,

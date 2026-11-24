@@ -51,7 +51,7 @@ import {
   DASHBOARD_RANK_OPEN_ENDED_LABEL,
 } from "./filter-constants";
 
-const SEARCH_ADS_UNAVAILABLE_MESSAGE = "Apple Search Ads is temporarily unavailable.";
+const SEARCH_ADS_503_MESSAGE = "Apple Search Ads returned HTTP 503.";
 
 type AppKind = "owned" | "research";
 
@@ -1241,7 +1241,7 @@ export function App() {
           const failureSummary = `Force refreshed ${result.succeededCount} of ${result.requestedCount} keywords. ${result.failedCount} failed.${keywordSkipMessage(result.skippedCount)}`;
           setErrorText(
             result.searchAdsUnavailable
-              ? `${failureSummary} ${SEARCH_ADS_UNAVAILABLE_MESSAGE} Try again later.`
+              ? `${failureSummary} ${SEARCH_ADS_503_MESSAGE} Try again later.`
               : failureSummary
           );
         }
@@ -1499,7 +1499,7 @@ export function App() {
         });
         setSuccessText(keywordSkipMessage(result?.skippedCount).trim());
         if (result?.searchAdsUnavailable) {
-          setErrorText(`${SEARCH_ADS_UNAVAILABLE_MESSAGE} Try again later with Refresh failed keywords.`);
+          setErrorText(`${SEARCH_ADS_503_MESSAGE} Try again later with Refresh failed keywords.`);
         }
         setPendingAddContext(null);
         await refreshAffectedKeywords(context);
@@ -1594,12 +1594,16 @@ export function App() {
         });
         await refreshAffectedKeywords(context);
         const retriedLabel = `Retried ${result.retriedCount} failed keyword${result.retriedCount === 1 ? "" : "s"}`;
-        const skipped = keywordSkipMessage(result.skippedCount);
-        if (result.failedCount === 0) {
+        const skipped = result.skippedCount
+          ? ` Skipped ${result.skippedCount} keyword${result.skippedCount === 1 ? "" : "s"} that changed or already recovered.`
+          : "";
+        if (result.retriedCount === 0) {
+          setErrorText(`No failed keywords were retried. The keyword list has been refreshed.${skipped}`);
+        } else if (result.failedCount === 0) {
           setSuccessText(`${retriedLabel}: ${result.succeededCount} succeeded.${skipped}`);
         } else if (result.searchAdsUnavailable) {
           setErrorText(
-            `${retriedLabel}: ${result.succeededCount} succeeded, ${result.failedCount} still failed.${skipped} ${SEARCH_ADS_UNAVAILABLE_MESSAGE} Try again later.`
+            `${retriedLabel}: ${result.succeededCount} succeeded, ${result.failedCount} still failed.${skipped} ${SEARCH_ADS_503_MESSAGE} Try again later.`
           );
         } else if (result.succeededCount === 0) {
           setErrorText(`${retriedLabel}: none succeeded, ${result.failedCount} still failed.${skipped}`);

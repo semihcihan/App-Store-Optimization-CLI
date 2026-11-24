@@ -138,7 +138,9 @@ jest.mock("../services/keywords/keyword-pipeline-service", () => ({
     })),
     persistBackgroundEnrichmentCrashFailures: jest.fn(),
     refreshOrder: jest.fn(async () => []),
-    retryKeywordMetrics: jest.fn(async () => ({})),
+    retryKeywordMetrics: jest.fn(async (_country: string, keywords: string[]) => ({
+      retriedKeywords: new Set(keywords),
+    })),
     forceRefresh: jest.fn(async () => ({
       items: [],
       failedKeywords: [],
@@ -371,7 +373,9 @@ describe("dashboard server routes", () => {
       filteredOut: [],
     });
     mockRefreshOrder.mockResolvedValue([]);
-    mockRetryFailed.mockResolvedValue({});
+    mockRetryFailed.mockImplementation(async (_country, keywords) => ({
+      retriedKeywords: new Set(keywords),
+    }));
     mockForceRefresh.mockResolvedValue({
       items: [],
       failedKeywords: [],

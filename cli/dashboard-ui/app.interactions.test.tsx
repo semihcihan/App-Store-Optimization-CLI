@@ -431,7 +431,20 @@ describe("dashboard app interactions", () => {
     );
   });
 
-  it("shows an error when every retried keyword still fails", async () => {
+  it.each([
+    {
+      retriedCount: 2,
+      failedCount: 2,
+      message: "Retried 2 failed keywords: none succeeded, 2 still failed.",
+    },
+    {
+      retriedCount: 0,
+      failedCount: 0,
+      message: "No failed keywords were retried. The keyword list has been refreshed.",
+    },
+  ])("shows no success when $retriedCount keywords were retried and none succeeded", async ({
+    retriedCount, failedCount, message,
+  }) => {
     const failedKeywords = ["failed-one", "failed-two"].map((keyword) => ({
       keyword,
       popularity: 55,
@@ -448,9 +461,9 @@ describe("dashboard app interactions", () => {
       ],
       keywordsByAppId: { "111": failedKeywords },
       retryFailedResult: {
-        retriedCount: 2,
+        retriedCount,
         succeededCount: 0,
-        failedCount: 2,
+        failedCount,
       },
     }) as typeof fetch;
     localStorage.setItem("aso-dashboard:selected-app-id", "111");
@@ -461,10 +474,7 @@ describe("dashboard app interactions", () => {
       await screen.findByRole("button", { name: "Refresh failed keywords (2)" })
     );
 
-    const message = await screen.findByText(
-      "Retried 2 failed keywords: none succeeded, 2 still failed."
-    );
-    expect(message).toHaveClass("error", "visible");
+    expect(await screen.findByText(message)).toHaveClass("error", "visible");
     expect(screen.getByRole("button", { name: "Refresh failed keywords (2)" })).toBeVisible();
   });
 
