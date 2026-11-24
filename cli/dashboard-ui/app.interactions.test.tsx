@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 
 import "@testing-library/jest-dom";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { App } from "./App";
 import { DEFAULT_RESEARCH_APP_ID } from "../shared/aso-research";
 
@@ -14,6 +14,12 @@ function jsonResponse(status: number, body: unknown): Response {
     status,
     json: async () => body,
   } as Response;
+}
+
+function deferredResponse() {
+  let finish!: (response: Response) => void;
+  const response = new Promise<Response>((resolve) => { finish = resolve; });
+  return { response, finish };
 }
 
 function setupMatchMediaMock(): void {
@@ -98,6 +104,12 @@ function buildFetchMock(params: {
     failedCount: number;
   };
   onForceRefresh?: (payload: any) => void;
+  forceRefreshResult?: {
+    succeededCount: number;
+    failedCount: number;
+    skippedCount?: number;
+    searchAdsUnavailable?: boolean;
+  };
 }) {
   let appsCallCount = 0;
   let dashboardSettings =
@@ -303,6 +315,7 @@ function buildFetchMock(params: {
           requestedCount: body.keywords.length,
           succeededCount: body.keywords.length,
           failedCount: 0,
+          ...params.forceRefreshResult,
         },
       });
     }
@@ -741,8 +754,20 @@ describe("dashboard app interactions", () => {
     expect(screen.queryByText("Owned App")).toBeNull();
   });
 
-  it("force refreshes popularity and difficulty for selected keywords", async () => {
-    let forceRefreshBody: any = null;
+  it.each([
+    { outcome: "success", counts: { succeededCount: 3, failedCount: 0 }, message: "Force refreshed 3 keywords." },
+    {
+      outcome: "partial success",
+      counts: { succeededCount: 1, failedCount: 1, skippedCount: 1 },
+      message: "Force refreshed 1 of 3 keywords. 1 failed. Skipped 1 keyword whose association changed.",
+    },
+    {
+      outcome: "Search Ads unavailability",
+      counts: { succeededCount: 1, failedCount: 2, searchAdsUnavailable: true },
+      message: "Force refreshed 1 of 3 keywords. 2 failed. Apple Search Ads returned HTTP 503. Try again later.",
+    },
+  ])("force refreshes the selected keywords and reports $outcome", async ({ counts, message }) => {
+    const onForceRefresh = jest.fn();
     const fetchMock = buildFetchMock({
       initialApps: [
         { id: DEFAULT_RESEARCH_APP_ID, name: "Research" },
@@ -763,11 +788,11 @@ describe("dashboard app interactions", () => {
             difficultyScore: 35,
             appCount: 90,
           },
+          { keyword: "third term", popularity: 44, difficultyScore: 32, appCount: 80 },
         ],
       },
-      onForceRefresh: (payload) => {
-        forceRefreshBody = payload;
-      },
+      onForceRefresh,
+      forceRefreshResult: counts,
     });
     global.fetch = fetchMock as typeof fetch;
     localStorage.setItem("aso-dashboard:selected-app-id", "111");
@@ -778,45 +803,48 @@ describe("dashboard app interactions", () => {
       "tr"
     ) as HTMLElement;
     const secondRow = screen.getByText("second term").closest("tr") as HTMLElement;
+    const thirdRow = screen.getByText("third term").closest("tr") as HTMLElement;
     fireEvent.click(firstRow);
     fireEvent.click(secondRow, { metaKey: true });
-    fireEvent.contextMenu(secondRow, { clientX: 60, clientY: 60 });
+    fireEvent.click(thirdRow, { metaKey: true });
+    fireEvent.contextMenu(thirdRow, { clientX: 60, clientY: 60 });
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "Force Refresh" })
     );
 
-    await waitFor(() =>
-      expect(forceRefreshBody).toEqual({
-        appId: "111",
-        country: "US",
-        keywords: ["first term", "second term"],
-      })
-    );
-    expect(await screen.findByText("Force refreshed 2 keywords.")).toBeInTheDocument();
+    expect(await screen.findByText(message)).toHaveClass("visible");
+    expect(onForceRefresh).toHaveBeenCalledWith({
+      appId: "111",
+      country: "US",
+      keywords: ["first term", "second term", "third term"],
+    });
   });
 
-  it("disables repeat force refresh during the request and sign-in, then resumes the original selection", async () => {
+  it("guards Force Refresh through sign-in and resume after switching apps", async () => {
     const baseFetch = buildFetchMock({
-      initialApps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research", instanceId: "research-instance" }],
+      initialApps: [
+        { id: DEFAULT_RESEARCH_APP_ID, name: "Research", instanceId: "research-instance" },
+        { id: "research:other", name: "Other App", instanceId: "other-instance" },
+      ],
       keywordsByAppId: {
         [DEFAULT_RESEARCH_APP_ID]: [
           { keyword: "first", associationId: "first-row", popularity: 50, difficultyScore: 40 },
           { keyword: "second", associationId: "second-row", popularity: 52, difficultyScore: 41 },
         ],
+        "research:other": [{ keyword: "other keyword", associationId: "other-row", difficultyScore: 35 }],
       },
     });
     const refreshBodies: unknown[] = [];
-    let completeFirst!: (response: Response) => void;
-    let completeAuth!: (response: Response) => void;
-    const first = new Promise<Response>((resolve) => { completeFirst = resolve; });
-    const auth = new Promise<Response>((resolve) => { completeAuth = resolve; });
+    const first = deferredResponse();
+    const auth = deferredResponse();
+    const resume = deferredResponse();
     const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/api/aso/keywords/force-refresh") {
         refreshBodies.push(JSON.parse(String(init?.body)));
-        if (refreshBodies.length === 1) return first;
+        return refreshBodies.length === 1 ? first.response : resume.response;
       }
-      if (url === "/api/aso/auth/start") return auth;
+      if (url === "/api/aso/auth/start") return auth.response;
       return baseFetch(input, init);
     });
     global.fetch = fetchMock as typeof fetch;
@@ -831,23 +859,23 @@ describe("dashboard app interactions", () => {
     fireEvent.click(await openFor("first"));
     const duringRequest = await openFor("second");
     expect(duringRequest).toBeDisabled();
-    expect(screen.getByRole("menuitem", { name: "Delete" })).toBeEnabled();
     fireEvent.click(duringRequest);
     expect(refreshBodies).toHaveLength(1);
     expect(screen.getByText("Force refreshing popularity and difficulty for 1 keyword...")).toBeInTheDocument();
 
-    completeFirst(jsonResponse(401, { success: false, errorCode: "AUTH_REQUIRED" }));
-    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url === "/api/aso/auth/start")).toHaveLength(1));
-    const duringAuth = screen.getByRole("menuitem", { name: "Force Refresh" });
+    await act(async () => first.finish(jsonResponse(401, { success: false, errorCode: "AUTH_REQUIRED" })));
+    expect(screen.getByText("Checking Apple session for 1 keyword...")).toHaveClass("visible");
+    const otherApp = screen.getByRole("tab", { name: /Other App/ });
+    fireEvent.click(otherApp);
+    const duringAuth = await openFor("other keyword");
     expect(duringAuth).toBeDisabled();
     fireEvent.click(duringAuth);
     expect(refreshBodies).toHaveLength(1);
 
-    completeAuth(jsonResponse(202, {
+    await act(async () => auth.finish(jsonResponse(202, {
       success: true,
       data: { status: "succeeded", canPrompt: true, pendingPrompt: null },
-    }));
-    expect(await screen.findByText("Force refreshed 1 keyword.")).toBeInTheDocument();
+    })));
     const request = {
       appId: DEFAULT_RESEARCH_APP_ID,
       instanceId: "research-instance",
@@ -856,7 +884,70 @@ describe("dashboard app interactions", () => {
       associationIds: { first: "first-row" },
     };
     expect(refreshBodies).toEqual([request, request]);
-    expect(await openFor("second")).toBeEnabled();
+    const duringResume = screen.getByRole("menuitem", { name: "Force Refresh" });
+    expect(duringResume).toBeDisabled();
+    fireEvent.click(duringResume);
+    expect(refreshBodies).toHaveLength(2);
+    expect(screen.getByText("Force refreshing popularity and difficulty for 1 keyword...")).toHaveClass("visible");
+
+    await act(async () => resume.finish(jsonResponse(200, {
+      success: true, data: { requestedCount: 1, succeededCount: 1, failedCount: 0 },
+    })));
+    expect(screen.getByText("Force refreshed 1 keyword.")).toHaveClass("visible");
+    expect(otherApp).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("other keyword")).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Force Refresh" })).toBeEnabled();
+    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/aso/auth/start")).toHaveLength(1);
+  });
+
+  it("allows Copy and Delete without clearing a pending Force Refresh banner", async () => {
+    const writeText = jest.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const rows = [
+      { keyword: "refresh term", associationId: "refresh-row", difficultyScore: 40 },
+      { keyword: "other term", associationId: "other-row", difficultyScore: 41 },
+    ];
+    const onDeleteKeywords = jest.fn(() => { rows.splice(1, 1); });
+    const baseFetch = buildFetchMock({
+      initialApps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research", instanceId: "research-instance" }],
+      keywordsByAppId: { [DEFAULT_RESEARCH_APP_ID]: rows },
+      onDeleteKeywords,
+    });
+    const refresh = deferredResponse();
+    global.fetch = (input, init) => String(input) === "/api/aso/keywords/force-refresh"
+      ? refresh.response
+      : baseFetch(input, init);
+
+    render(<App />);
+    fireEvent.contextMenu(await screen.findByText("refresh term"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Force Refresh" }));
+    const progress = "Force refreshing popularity and difficulty for 1 keyword...";
+    expect(screen.getByText(progress)).toHaveClass("visible");
+
+    const otherTerm = screen.getByText("other term");
+    fireEvent.contextMenu(otherTerm);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy" }));
+    expect(writeText).toHaveBeenCalledWith("other term");
+    expect(screen.getByText(progress)).toHaveClass("visible");
+
+    fireEvent.contextMenu(otherTerm);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    const confirm = screen.getByRole("dialog", { name: "Delete keywords?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(otherTerm).not.toBeInTheDocument());
+    expect(onDeleteKeywords).toHaveBeenCalledWith({
+      appId: DEFAULT_RESEARCH_APP_ID,
+      instanceId: "research-instance",
+      country: "US",
+      keywords: ["other term"],
+      associationIds: { "other term": "other-row" },
+    });
+    expect(screen.queryByText(progress)).toHaveClass("visible");
+
+    await act(async () => refresh.finish(jsonResponse(200, {
+      success: true, data: { requestedCount: 1, succeededCount: 1, failedCount: 0 },
+    })));
+    expect(screen.getByText("Force refreshed 1 keyword.")).toHaveClass("visible");
   });
 
   it("opens settings and auto-saves refresh settings", async () => {

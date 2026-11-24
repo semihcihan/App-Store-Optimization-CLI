@@ -5,6 +5,7 @@ import {
   apiWrite,
   keywordSkipMessage,
   toActionableErrorMessage,
+  type KeywordMutationSelection,
 } from "../app-helpers";
 import type { KeywordScope } from "./use-keyword-page";
 
@@ -21,7 +22,17 @@ type RetryTarget = KeywordScope & {
 
 type KeywordAction =
   | { kind: "add"; target: AddTarget }
-  | { kind: "retry"; target: RetryTarget };
+  | { kind: "retry"; target: RetryTarget }
+  | { kind: "force-refresh"; target: KeywordScope & KeywordMutationSelection };
+
+const ACTION_MESSAGES = {
+  add: { progress: "Adding", error: "Failed to add keywords" },
+  retry: { progress: "Retrying", error: "Failed to retry failed keywords" },
+  "force-refresh": {
+    progress: "Force refreshing popularity and difficulty for",
+    error: "Failed to force refresh keywords",
+  },
+};
 
 type ActiveAction = KeywordAction & {
   id: number;
@@ -40,7 +51,7 @@ type KeywordActionOptions = {
 };
 
 function actionKeywordLabel(action: KeywordAction): string {
-  const count = action.kind === "add" ? action.target.keywords.length : action.target.failedCount;
+  const count = action.kind === "retry" ? action.target.failedCount : action.target.keywords.length;
   const failed = action.kind === "retry" ? "failed " : "";
   return `${count} ${failed}keyword${count === 1 ? "" : "s"}`;
 }
@@ -53,7 +64,10 @@ function withResumeDetails(action: KeywordAction, error: unknown): KeywordAction
       target: { ...action.target, removalIds: error.removalIds ?? action.target.removalIds },
     };
   }
-  return { ...action, target: { ...action.target, retryResumeId: error.retryResumeId } };
+  if (action.kind === "retry") {
+    return { ...action, target: { ...action.target, retryResumeId: error.retryResumeId } };
+  }
+  return action;
 }
 
 export function useKeywordActions(options: KeywordActionOptions) {
@@ -84,6 +98,26 @@ export function useKeywordActions(options: KeywordActionOptions) {
       };
     }
 
+    if (action.kind === "force-refresh") {
+      const result = await apiWrite<{
+        requestedCount: number;
+        succeededCount: number;
+        failedCount: number;
+        skippedCount?: number;
+        searchAdsUnavailable?: boolean;
+      }>("POST", "/api/aso/keywords/force-refresh", action.target);
+      await options.refreshKeywords(action.target);
+      const { requestedCount, succeededCount, failedCount, skippedCount } = result;
+      const skipped = keywordSkipMessage(skippedCount);
+      if (failedCount === 0) {
+        return { success: `Force refreshed ${succeededCount} keyword${succeededCount === 1 ? "" : "s"}.${skipped}` };
+      }
+      const summary = `Force refreshed ${succeededCount} of ${requestedCount} keywords. ${failedCount} failed.${skipped}`;
+      return {
+        error: result.searchAdsUnavailable ? `${summary} ${SEARCH_ADS_503_MESSAGE} Try again later.` : summary,
+      };
+    }
+
     const { failedCount, ...request } = action.target;
     const result = await apiWrite<{
       retriedCount: number;
@@ -108,7 +142,9 @@ export function useKeywordActions(options: KeywordActionOptions) {
   }
 
   async function submit(action: KeywordAction) {
-    if (active.current.some(({ kind, phase }) => kind === action.kind || phase === "sign-in")) return;
+    const duplicate = active.current.some(({ kind }) => kind === action.kind);
+    const blockedBySignIn = action.kind !== "force-refresh" && active.current.some(({ phase }) => phase === "sign-in");
+    if (duplicate || blockedBySignIn) return;
     const id = ++nextActionId.current;
     publish([...active.current, { ...action, id, phase: "request" }]);
     options.showFeedback({});
@@ -133,9 +169,7 @@ export function useKeywordActions(options: KeywordActionOptions) {
       if (feedback.error || feedback.success) options.showFeedback(feedback);
     } catch (error) {
       if (!options.openSetupForAccessError(error)) {
-        options.showFeedback({ error: toActionableErrorMessage(
-          error, action.kind === "add" ? "Failed to add keywords" : "Failed to retry failed keywords"
-        ) });
+        options.showFeedback({ error: toActionableErrorMessage(error, ACTION_MESSAGES[action.kind].error) });
       }
     } finally {
       publish(active.current.filter((current) => current.id !== id));
@@ -151,9 +185,10 @@ export function useKeywordActions(options: KeywordActionOptions) {
     addBusy: actions.some(({ kind }) => kind === "add"),
     retryBusy: Boolean(retry),
     retryRunning: Boolean(retry && retry.phase !== "sign-in"),
+    forceRefreshBusy: actions.some(({ kind }) => kind === "force-refresh"),
     signingIn: Boolean(signIn),
     requestProgress: request
-      ? `${request.kind === "add" ? "Adding" : "Retrying"} ${actionKeywordLabel(request)}...`
+      ? `${ACTION_MESSAGES[request.kind].progress} ${actionKeywordLabel(request)}...`
       : "",
     signInProgress: signIn ? `Checking Apple session for ${actionKeywordLabel(signIn)}...` : "",
   };

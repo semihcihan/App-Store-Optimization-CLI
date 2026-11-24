@@ -48,6 +48,8 @@ export type TopAppRow = AppDoc & {
 export const DEFAULT_ASO_COUNTRY = DOMAIN_DEFAULT_ASO_COUNTRY;
 export const SEARCH_ADS_503_MESSAGE = "Apple Search Ads returned HTTP 503.";
 
+export type KeywordMutationSelection = { keywords: string[]; associationIds?: Record<string, string> };
+
 export function keywordSkipMessage(count?: number): string {
   return count ? ` Skipped ${count} keyword${count === 1 ? "" : "s"} whose association changed.` : "";
 }

@@ -147,14 +147,14 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 
 ## Flow B4: Dashboard Force Refresh Selected Keywords
 
-1. The keyword row context menu sends the selected keyword set to `POST /api/aso/keywords/force-refresh`.
+1. The keyword row context menu captures the current app instance, country, selected keywords, and association IDs for `POST /api/aso/keywords/force-refresh`.
 2. The pipeline bypasses keyword freshness/cache-hit classification and always requests popularity from Apple Search Ads.
 3. Every keyword with fresh popularity runs full enrichment, which fetches current result order and recomputes difficulty. Successful enrichment saves the refreshed row with a fresh popularity expiry. On failure, the last complete row remains available.
 4. The response waits for the pipeline so the dashboard can reload affected rows and report success, failure, and skipped counts. Each keyword write checks that the selected association still exists and matches the original ID.
 5. Auth-required responses use the shared dashboard reauthentication flow and resume the same selected-keyword request once after auth succeeds.
 6. If keyword popularity remains unavailable with HTTP `503`, the response includes `searchAdsUnavailable=true` so the dashboard can explain the failure alongside its counts.
 
-The dashboard server runs one selected force-refresh request at a time. An overlapping request returns `409 FORCE_REFRESH_BUSY`, including when it targets different keywords or apps. The browser disables Force Refresh until the current selection finishes, including while it waits for sign-in and resumes. Copy and Delete remain available from the same menu. The per-keyword guard still handles conflicts with adds and retries.
+The dashboard server runs one selected force-refresh request at a time. An overlapping request returns `409 FORCE_REFRESH_BUSY`, including when it targets different keywords or apps. Force Refresh uses the same browser action lifecycle as Add Keywords and Refresh failed keywords. It occupies the browser's Force Refresh slot during the request, sign-in, and resume, and keeps its original target if the active app changes. Copy and Delete remain available from the same menu while refresh progress stays visible. The per-keyword guard still handles conflicts with adds and retries.
 
 ## Flow C0: Dashboard Primary App Setup
 1. Plain `aso` starts the dashboard immediately; it does not block startup on a terminal-only Primary App ID prompt.
@@ -164,9 +164,9 @@ The dashboard server runs one selected force-refresh request at a time. An overl
 5. On success, the value is persisted through the same `resolveAsoAdamId` / `saveAsoAdamId` path used by CLI, becomes active for the current dashboard process immediately, and startup refresh begins.
 
 ## Flow C: Dashboard Reauthentication
-1. Add-keyword and retry-failed flows return `AUTH_REQUIRED` or `AUTH_IN_PROGRESS` when auth state blocks stage 1.
+1. Add Keywords, Refresh failed keywords, and Force Refresh enter this flow when their request returns `AUTH_REQUIRED` or `AUTH_IN_PROGRESS`.
 2. Startup-refresh auth-required failures also enter this same flow automatically once, instead of waiting for a separate explicit auth action.
-3. Client calls `POST /api/aso/auth/start`.
+3. The client joins an active sign-in or calls `POST /api/aso/auth/start` to start one.
 4. Server runs single-flight `asoAuthService.reAuthenticate()` with a dashboard prompt handler instead of a terminal-only prompt path.
    - SIRP and Hashcash computations run in workers with a 60-second deadline per computation. Password derivation, Keychain and optional Ruby subprocesses, and session-file I/O are asynchronous, so status and unrelated routes can respond while sign-in is working.
    - Keychain and Ruby commands time out after 30 seconds. Refreshed cookies are published atomically before the server reports sign-in success. Within the dashboard process, a renewal of an older saved session yields to cookies published by a successful sign-in.
@@ -175,8 +175,8 @@ The dashboard server runs one selected force-refresh request at a time. An overl
    - The dashboard preselects **Save credentials in macOS Keychain** when Keychain is available. Clear the checkbox to sign in without saving the credentials.
 7. Success for the current sign-in resumes the pending actions once. Add, retry-failed, and selected refresh keep their original app, country, and keyword targets. Startup refresh sends `resumeRunId` to restart the failed run that requested sign-in, then discovers eligible keywords again.
 8. If that resumed mutation still returns an auth error, the client stops the automatic resume loop and leaves the user with the normal manual retry path.
-9. On failure, the same dashboard auth modal remains the single recovery surface for add-keyword, retry-failed, and startup-refresh flows.
-10. While add-keyword or retry-failed reauth is auto-starting or silently in progress, the dashboard keeps the related keyword action in a visible loading state until a prompt, failure, or success resolves the auth handoff.
+9. On failure, the dashboard auth modal offers recovery for keyword actions and startup refresh.
+10. The shared banner shows a silent sign-in check when no keyword request is running. Interactive sign-in and sign-in failures appear in the auth modal.
 
 ## Dashboard database access
 

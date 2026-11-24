@@ -3,7 +3,6 @@ import { Badge, Button, Card, Input } from "./ui-react";
 import { DEFAULT_RESEARCH_APP_ID } from "../shared/aso-research";
 import {
   DEFAULT_ASO_COUNTRY,
-  SEARCH_ADS_503_MESSAGE,
   apiGet,
   apiWrite,
   buildAppStoreUrl,
@@ -22,6 +21,7 @@ import {
   keywordSkipMessage,
   roundTo,
   toActionableErrorMessage,
+  type KeywordMutationSelection,
 } from "./app-helpers";
 import {
   ASO_MAX_KEYWORDS,
@@ -29,7 +29,7 @@ import {
 } from "../shared/aso-keyword-limits";
 import { useFiltersSort, type SortDir, type SortKey } from "./hooks/use-filters-sort";
 import { useSelection } from "./hooks/use-selection";
-import { keywordRecordKey, useKeywordPage } from "./hooks/use-keyword-page";
+import { keywordRecordKey, useKeywordPage, type KeywordScope } from "./hooks/use-keyword-page";
 import { useLatestRead } from "./hooks/use-latest-read";
 import { useStatusPoll } from "./hooks/use-status-poll";
 import { sanitizeKeywords } from "../domain/keywords/policy";
@@ -123,9 +123,6 @@ type PositionHistoryHoverPoint = {
 };
 
 type FilterMenuKey = "popularity" | "difficulty" | "brand" | "favorite" | "rank";
-type AssociationIds = Record<string, string>;
-type KeywordMutationSelection = { keywords: string[]; associationIds?: AssociationIds };
-
 function getKeywordMutationSelection(
   rows: Array<{ keyword: string; normalizedKeyword: string; associationId?: string }>,
   selected: string[]
@@ -145,6 +142,8 @@ type KeywordActionMenuState = {
   x: number;
   y: number;
   keywords: string[];
+  scope: KeywordScope;
+  appName: string;
   mutationSelection: KeywordMutationSelection;
 };
 type AppActionMenuState = {
@@ -173,14 +172,6 @@ type DeleteConfirmMenuState =
       instanceId?: string;
       appName: string;
     };
-
-type ForceRefreshRequestContext = {
-  appId: string;
-  instanceId?: string;
-  country: string;
-  keywords: string[];
-  associationIds?: AssociationIds;
-};
 
 type TopAppRow = AppDoc & {
   rank: number;
@@ -425,8 +416,6 @@ export function App() {
     return window.matchMedia(MOBILE_BREAKPOINT).matches;
   });
   const [isInitialLoad, setIsInitialLoad] = useState(true);
-  const [forceRefreshPhase, setForceRefreshPhase] = useState<"request" | "sign-in" | null>(null);
-  const forceRefreshOwner = useRef<ForceRefreshRequestContext | null>(null);
   const [isRestartingStartupRefresh, setIsRestartingStartupRefresh] =
     useState(false);
   const [isStoppingStartupRefresh, setIsStoppingStartupRefresh] =
@@ -652,6 +641,25 @@ export function App() {
     setApps(list);
     return list;
   }, []);
+
+  const keywordActions = useKeywordActions({
+    requestReauthentication: requestKeywordReauthentication,
+    openSetupForAccessError: openSetupModalForPrimaryAppAccessError,
+    refreshKeywords: refreshAffectedKeywords,
+    reloadApps: loadApps,
+    clearSubmittedInput: (submittedKeywords) => setAddInput((current) => {
+      const currentKeywords = sanitizeKeywords(current.split(","));
+      return areKeywordListsEqual(currentKeywords, submittedKeywords) ? "" : current;
+    }),
+    showFeedback: ({ error = "", success = "" }) => {
+      setErrorText(error);
+      setSuccessText(success);
+    },
+  });
+  const keywordActionsBlocked =
+    isInitialLoad ||
+    isKeywordMutationBlockedByStartupReauth ||
+    keywordActions.signingIn;
 
   const beginRefreshAction = useStatusPoll(
     "/api/aso/refresh-status",
@@ -1148,88 +1156,6 @@ export function App() {
     }
   }, []);
 
-  const forceRefreshKeywords = useCallback(
-    async (
-      context: ForceRefreshRequestContext,
-      options: { allowAuthResume: boolean } = { allowAuthResume: true }
-    ): Promise<boolean> => {
-      if (context.keywords.length === 0) return false;
-      const owner = forceRefreshOwner.current;
-      if (options.allowAuthResume ? owner !== null : owner !== context) return false;
-      if (options.allowAuthResume && isKeywordMutationBlockedByStartupReauth) {
-        setErrorText("Finish Apple reauthentication before refreshing keywords.");
-        return false;
-      }
-      forceRefreshOwner.current = context;
-      let awaitingAuth = false;
-      try {
-        setForceRefreshPhase("request");
-        setErrorText("");
-        setSuccessText("");
-        setLoadingText(
-          `Force refreshing popularity and difficulty for ${context.keywords.length} keyword${context.keywords.length === 1 ? "" : "s"}...`
-        );
-        const result = await apiWrite<{
-          requestedCount: number;
-          succeededCount: number;
-          failedCount: number;
-          skippedCount?: number;
-          searchAdsUnavailable?: boolean;
-        }>("POST", "/api/aso/keywords/force-refresh", {
-          appId: context.appId,
-          instanceId: context.instanceId,
-          keywords: context.keywords,
-          associationIds: context.associationIds,
-          country: context.country,
-        });
-        await refreshAffectedKeywords(context);
-        if (result.failedCount === 0) {
-          setSuccessText(
-            `Force refreshed ${result.succeededCount} keyword${result.succeededCount === 1 ? "" : "s"}.${keywordSkipMessage(result.skippedCount)}`
-          );
-        } else {
-          const failureSummary = `Force refreshed ${result.succeededCount} of ${result.requestedCount} keywords. ${result.failedCount} failed.${keywordSkipMessage(result.skippedCount)}`;
-          setErrorText(
-            result.searchAdsUnavailable
-              ? `${failureSummary} ${SEARCH_ADS_503_MESSAGE} Try again later.`
-              : failureSummary
-          );
-        }
-        return true;
-      } catch (error) {
-        const signIn = options.allowAuthResume ? requestKeywordReauthentication(error) : undefined;
-        if (signIn) {
-          awaitingAuth = true;
-          void signIn.then((succeeded) => {
-            if (succeeded) {
-              void forceRefreshKeywords(context, { allowAuthResume: false });
-            } else {
-              forceRefreshOwner.current = null;
-              setForceRefreshPhase(null);
-              setErrorText(toActionableErrorMessage(error, "Failed to force refresh keywords"));
-            }
-          });
-          return false;
-        }
-        if (openSetupModalForPrimaryAppAccessError(error)) return false;
-        setErrorText(
-          toActionableErrorMessage(error, "Failed to force refresh keywords")
-        );
-        return false;
-      } finally {
-        if (!awaitingAuth) forceRefreshOwner.current = null;
-        setForceRefreshPhase(awaitingAuth ? "sign-in" : null);
-        setLoadingText("");
-      }
-    },
-    [
-      isKeywordMutationBlockedByStartupReauth,
-      refreshAffectedKeywords,
-      requestKeywordReauthentication,
-      openSetupModalForPrimaryAppAccessError,
-    ]
-  );
-
   useEffect(() => {
     if (notesEditor) return;
     const isEditableTarget = (target: EventTarget | null): boolean => {
@@ -1345,55 +1271,55 @@ export function App() {
         KEYWORD_ACTION_MENU_SIZE.width,
         KEYWORD_ACTION_MENU_SIZE.height
       );
-      setKeywordActionMenu({ x, y, keywords: selected, mutationSelection: getKeywordMutationSelection(keywords, selected) });
-    },
-    [getContextSelection, keywords]
-  );
-
-  const onContextAction = useCallback(
-    async (action: "force-refresh" | "copy" | "delete") => {
-      if (!keywordActionMenu) return;
-      const selected = keywordActionMenu.keywords;
-      setKeywordActionMenu(null);
-      if (action === "force-refresh") {
-        await forceRefreshKeywords({
-          appId: selectedAppId,
-          instanceId: selectedAppInstanceId,
-          country: DEFAULT_ASO_COUNTRY,
-          ...keywordActionMenu.mutationSelection,
-        });
-        return;
-      }
-      if (action === "copy") {
-        await onContextCopy(selected);
-        return;
-      }
-      const { x, y } = clampFloatingPosition(
-        keywordActionMenu.x,
-        keywordActionMenu.y,
-        DELETE_CONFIRM_MENU_SIZE.width,
-        DELETE_CONFIRM_MENU_SIZE.height
-      );
-      setDeleteConfirmMenu({
-        kind: "keywords",
+      setKeywordActionMenu({
         x,
         y,
-        appId: selectedAppId,
-        instanceId: selectedAppInstanceId,
-        appName: selectedAppName,
         keywords: selected,
-        mutationSelection: keywordActionMenu.mutationSelection,
+        scope: { appId: selectedAppId, instanceId: selectedAppInstanceId, country: DEFAULT_ASO_COUNTRY },
+        appName: selectedAppName,
+        mutationSelection: getKeywordMutationSelection(keywords, selected),
       });
     },
-    [
-      forceRefreshKeywords,
-      keywordActionMenu,
-      onContextCopy,
-      selectedAppId,
-      selectedAppInstanceId,
-      selectedAppName,
-    ]
+    [getContextSelection, keywords, selectedAppId, selectedAppInstanceId, selectedAppName]
   );
+
+  const onContextAction = (action: "force-refresh" | "copy" | "delete") => {
+    if (!keywordActionMenu) return;
+    const { scope, mutationSelection, appName, keywords: selected } = keywordActionMenu;
+    setKeywordActionMenu(null);
+    if (action === "force-refresh") {
+      if (mutationSelection.keywords.length === 0 || keywordActions.forceRefreshBusy) return;
+      if (isKeywordMutationBlockedByStartupReauth) {
+        setErrorText("Finish Apple reauthentication before refreshing keywords.");
+        return;
+      }
+      void keywordActions.submit({
+        kind: "force-refresh",
+        target: { ...scope, ...mutationSelection },
+      });
+      return;
+    }
+    if (action === "copy") {
+      void onContextCopy(selected);
+      return;
+    }
+    const { x, y } = clampFloatingPosition(
+      keywordActionMenu.x,
+      keywordActionMenu.y,
+      DELETE_CONFIRM_MENU_SIZE.width,
+      DELETE_CONFIRM_MENU_SIZE.height
+    );
+    setDeleteConfirmMenu({
+      kind: "keywords",
+      x,
+      y,
+      appId: scope.appId,
+      instanceId: scope.instanceId,
+      appName,
+      keywords: selected,
+      mutationSelection,
+    });
+  };
 
   const onAppContextDelete = useCallback(() => {
     if (!appActionMenu) return;
@@ -1424,26 +1350,6 @@ export function App() {
     }
     void deleteSidebarApp(pendingDelete.appId, pendingDelete.appName, pendingDelete.instanceId);
   }, [deleteConfirmMenu, deleteKeywordsFromApp, deleteSidebarApp]);
-
-  const keywordActions = useKeywordActions({
-    requestReauthentication: requestKeywordReauthentication,
-    openSetupForAccessError: openSetupModalForPrimaryAppAccessError,
-    refreshKeywords: refreshAffectedKeywords,
-    reloadApps: loadApps,
-    clearSubmittedInput: (submittedKeywords) => setAddInput((current) => {
-      const currentKeywords = sanitizeKeywords(current.split(","));
-      return areKeywordListsEqual(currentKeywords, submittedKeywords) ? "" : current;
-    }),
-    showFeedback: ({ error = "", success = "" }) => {
-      setErrorText(error);
-      setSuccessText(success);
-    },
-  });
-  const keywordActionsBlocked =
-    isInitialLoad ||
-    isKeywordMutationBlockedByStartupReauth ||
-    keywordActions.signingIn ||
-    forceRefreshPhase === "sign-in";
 
   const onAddKeywords = (event: React.FormEvent) => {
     event.preventDefault();
@@ -2008,14 +1914,7 @@ export function App() {
     );
   };
 
-  const forceRefreshSignInCount = forceRefreshPhase === "sign-in"
-    ? forceRefreshOwner.current?.keywords.length ?? 0
-    : 0;
-  const authCheckLoadingText = authModalOpen ? "" : keywordActions.signInProgress || (
-    forceRefreshSignInCount > 0
-      ? `Checking Apple session for ${forceRefreshSignInCount} keyword${forceRefreshSignInCount === 1 ? "" : "s"}...`
-      : ""
-  );
+  const authCheckLoadingText = authModalOpen ? "" : keywordActions.signInProgress;
   const effectiveLoadingText = keywordActions.requestProgress || loadingText || (
     isInitialLoad ? "Loading dashboard..." : authCheckLoadingText
   );
@@ -2879,16 +2778,10 @@ export function App() {
         <KeywordActionMenu
           x={keywordActionMenu.x}
           y={keywordActionMenu.y}
-          forceRefreshDisabled={forceRefreshPhase !== null}
-          onForceRefresh={() => {
-            void onContextAction("force-refresh");
-          }}
-          onCopy={() => {
-            void onContextAction("copy");
-          }}
-          onDelete={() => {
-            void onContextAction("delete");
-          }}
+          forceRefreshDisabled={keywordActions.forceRefreshBusy}
+          onForceRefresh={() => onContextAction("force-refresh")}
+          onCopy={() => onContextAction("copy")}
+          onDelete={() => onContextAction("delete")}
         />
       ) : null}
       {appActionMenu ? (

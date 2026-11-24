@@ -3,13 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { jest } from "@jest/globals";
-import { createAppKeywords, listByApp } from "../db/app-keywords";
+import { createAppKeywords, deleteAppKeywords, listByApp } from "../db/app-keywords";
 import { deleteKeywordFailures, upsertKeywordFailures } from "../db/aso-keyword-failures";
 import { deleteOwnedAppById, upsertOwnedApps } from "../db/owned-apps";
 import { closeDbForTests } from "../db/store";
 import { keywordPipelineService } from "../services/keywords/keyword-pipeline-service";
 import { isAsoAuthReauthRequiredError } from "../services/keywords/aso-popularity-service";
 import { createServerRequestHandler } from "./server";
+import { readKeywordTargets } from "./keyword-targets";
 import { logger } from "../utils/logger";
 
 jest.mock("./dashboard-db", () => ({
@@ -498,6 +499,9 @@ describe("dashboard server keyword add flow", () => {
 
   it.each(["success", "failure"] as const)("releases the force-refresh slot after %s", async (outcome) => {
     createAppKeywords("app-1", ["first"]);
+    upsertKeywordFailures("US", [{
+      keyword: "first", stage: "popularity", reasonCode: "FIXTURE", message: "Fixture failure", retryable: true, attempts: 1,
+    }]);
     upsertOwnedApps([{ id: "app-2", kind: "owned", name: "Other app" }]);
     createAppKeywords("app-2", ["second"], "CA");
     let finish!: () => void;
@@ -527,6 +531,15 @@ describe("dashboard server keyword add flow", () => {
       expect(second.statusCode).toBe(409);
       expect(second.body.errorCode).toBe("FORCE_REFRESH_BUSY");
       expect(mockForceRefresh).toHaveBeenCalledTimes(1);
+
+      const retry = await requestJson({
+        method: "POST",
+        path: "/api/aso/keywords/retry-failed",
+        body: { appId: "app-1", country: "US" },
+      });
+      expect(retry.statusCode).toBe(409);
+      expect(retry.body.errorCode).toBe("KEYWORD_BUSY");
+      expect(mockRetryFailed).not.toHaveBeenCalled();
     } finally {
       finish();
     }
@@ -539,8 +552,15 @@ describe("dashboard server keyword add flow", () => {
     expect((await refresh("app-2", "CA", ["second"])).statusCode).toBe(200);
   });
 
-  it("force refreshes selected keywords through the cache-bypassing pipeline", async () => {
-    createAppKeywords("app-1", ["fresh term"]);
+  it("force refreshes through the cache-bypassing pipeline and skips replaced associations", async () => {
+    const keywords = ["fresh term", "replaced term"];
+    createAppKeywords("app-1", keywords);
+    const associationIds = Object.fromEntries(readKeywordTargets("app-1", "US", keywords)
+      .map(({ keyword, associationId }) => [keyword, associationId]));
+    deleteAppKeywords("app-1", ["replaced term"]);
+    createAppKeywords("app-1", ["replaced term"]);
+    expect(readKeywordTargets("app-1", "US", ["replaced term"])[0].associationId)
+      .not.toBe(associationIds["replaced term"]);
     mockForceRefresh.mockResolvedValue({
       items: [
         {
@@ -568,7 +588,8 @@ describe("dashboard server keyword add flow", () => {
       body: {
         appId: "app-1",
         country: "US",
-        keywords: ["Fresh Term"],
+        keywords: ["Fresh Term", "Replaced Term"],
+        associationIds,
       },
     });
 
@@ -576,9 +597,10 @@ describe("dashboard server keyword add flow", () => {
     expect(response.body).toEqual({
       success: true,
       data: {
-        requestedCount: 1,
+        requestedCount: 2,
         succeededCount: 1,
         failedCount: 0,
+        skippedCount: 1,
       },
     });
     expect(mockForceRefresh).toHaveBeenCalledWith("US", ["fresh term"], {

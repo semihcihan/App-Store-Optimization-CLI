@@ -51,7 +51,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - Startup refresh manager retries each unit once for transient non-auth failures; it does not retry exhausted `All keywords failed (...)` batch failures, and auth-required failures are terminal for the current run and stop remaining batches.
 - Startup refresh auth failures are exposed as structured refresh-status state so the dashboard can prompt for reauthentication instead of silently stopping.
 - Dashboard add, force refresh, retry-failed, and startup refresh each get one automatic auth-start attempt. If Apple requires user input, the browser explains that the session needs to be renewed and presents the requested sign-in step. After authentication succeeds, the dashboard resumes the original keyword operation once.
-- Concurrent Add and Retry actions can share one sign-in operation. Each action resumes its captured request after the matching sign-in succeeds. If the resumed request also requires sign-in, the dashboard displays the error and releases the action for manual retry.
+- Concurrent Add, Retry, and Force Refresh actions can share one sign-in operation. Each action resumes its captured request after the matching sign-in succeeds. If the resumed request also requires sign-in, the dashboard displays the error and releases the action for manual retry.
 - `keywordPipelineService` isolates terminal failures per keyword and stores normalized failure metadata in `aso_keyword_failures` via `keywordWriteRepository` (single write owner).
 
 ## Recovery Behavior
