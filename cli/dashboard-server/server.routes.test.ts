@@ -1,4 +1,5 @@
 import { PassThrough } from "stream";
+import { join } from "node:path";
 import { jest } from "@jest/globals";
 import {
   createOwnedAppIfMissing,
@@ -32,8 +33,10 @@ import { getDb } from "../db/store";
 import { asoAuthService } from "../services/auth/aso-auth-service";
 import { keywordPipelineService } from "../services/keywords/keyword-pipeline-service";
 import { isAsoAuthReauthRequiredError } from "../services/keywords/aso-popularity-service";
+import { reportBugsnagError } from "../services/telemetry/error-reporter";
 import { fetchOwnedAppSnapshotsFromApi } from "./owned-app-details";
 import { createServerRequestHandler } from "./server";
+import * as staticFiles from "./static-files";
 import { getPackageUpdateStatus } from "../services/runtime/version-check-service";
 import { DEFAULT_RESEARCH_APP_ID } from "../shared/aso-research";
 import { logger } from "../utils/logger";
@@ -212,13 +215,15 @@ async function request(params: {
   method: string;
   path: string;
   body?: unknown;
+  rawBody?: string;
+  prepareDatabase?: () => Promise<void>;
 }): Promise<{
   statusCode: number;
   json: any | null;
   text: string;
 }> {
-  const handler = createServerRequestHandler();
-  const payload = params.body ? JSON.stringify(params.body) : "";
+  const handler = createServerRequestHandler(params.prepareDatabase);
+  const payload = params.rawBody ?? (params.body === undefined ? "" : JSON.stringify(params.body));
 
   return new Promise((resolve) => {
     const req = new PassThrough() as any;
@@ -389,6 +394,52 @@ describe("dashboard server routes", () => {
 
     expect(response.statusCode).toBe(200);
     expect(response.json).toEqual({ success: true });
+  });
+
+  it("dispatches health, status, and unknown routes while database preparation is pending", async () => {
+    let finishPreparation!: () => void;
+    const pendingPreparation = new Promise<void>((resolve) => { finishPreparation = resolve; });
+    const prepareDatabase = jest.fn(() => pendingPreparation);
+    const apps = request({ method: "GET", path: "/api/apps", prepareDatabase });
+    try {
+      const responses = await Promise.all([
+        request({ method: "GET", path: "/health", prepareDatabase }),
+        request({ method: "GET", path: "/api/aso/auth/status", prepareDatabase }),
+        request({ method: "GET", path: "/api/aso/refresh-status", prepareDatabase }),
+        request({ method: "GET", path: "/api/aso/unknown", prepareDatabase }),
+        request({ method: "PUT", path: "/api/apps", prepareDatabase }),
+      ]);
+      expect(responses.map(({ statusCode }) => statusCode)).toEqual([200, 200, 200, 404, 404]);
+      expect(prepareDatabase).toHaveBeenCalledTimes(1);
+      expect(mockListOwnedApps).not.toHaveBeenCalled();
+    } finally {
+      finishPreparation();
+      await apps;
+    }
+    expect((await apps).json).toEqual({ success: true, data: [] });
+  });
+
+  it("serves matching static assets and falls back to the dashboard document", async () => {
+    const prepareDatabase = jest.fn(async () => {});
+    const assetPath = join("assets", "dashboard.css");
+    const exists = jest.spyOn(staticFiles, "staticFileExists")
+      .mockImplementation((filePath) => filePath.endsWith(assetPath));
+    const send = jest.spyOn(staticFiles, "sendStaticFile").mockImplementation((res, filePath) => {
+      res.writeHead(200);
+      res.end(filePath);
+    });
+    try {
+      const asset = await request({ method: "GET", path: "/assets/dashboard.css?v=1", prepareDatabase });
+      const document = await request({ method: "GET", path: "/keywords/selected", prepareDatabase });
+      expect(asset.statusCode).toBe(200);
+      expect(asset.text.endsWith(assetPath)).toBe(true);
+      expect(document.statusCode).toBe(200);
+      expect(document.text).toMatch(/index\.html$/);
+      expect(prepareDatabase).not.toHaveBeenCalled();
+    } finally {
+      exists.mockRestore();
+      send.mockRestore();
+    }
   });
 
   it("exposes shared package update status through the dashboard API", async () => {
@@ -2035,6 +2086,30 @@ describe("dashboard server routes", () => {
     });
     expect(networkError.statusCode).toBe(500);
     expect(networkError.json?.errorCode).toBe("NETWORK_ERROR");
+  });
+
+  it.each(["{", "null", "false", "[]", '{"keywords":"term"}'])(
+    "rejects an invalid keyword request body %s",
+    async (rawBody) => {
+      const response = await request({ method: "POST", path: "/api/aso/keywords", rawBody });
+      expect(response.statusCode).toBe(400);
+      expect(response.json).toMatchObject({ success: false, errorCode: "INVALID_REQUEST" });
+      expect(mockFetchKeywordStage).not.toHaveBeenCalled();
+    }
+  );
+
+  it("reports an unexpected keyword workflow error once with its route", async () => {
+    const path = "/api/aso/keywords";
+    const error = new Error("fixture workflow failure");
+    jest.mocked(readKeywordTargets).mockReturnValueOnce([{ keyword: "term", associationId: null, removalId: null }]);
+    mockFetchKeywordStage.mockRejectedValueOnce(error);
+
+    const response = await request({ method: "POST", path, body: { appId: "app-1", keywords: ["term"] } });
+
+    expect(response.statusCode).toBe(500);
+    expect(response.json).toEqual({ success: false, errorCode: "INTERNAL_ERROR", error: "Failed to add keywords" });
+    expect(reportBugsnagError).toHaveBeenCalledTimes(1);
+    expect(reportBugsnagError).toHaveBeenCalledWith(error, expect.objectContaining({ method: "POST", path }));
   });
 
   it("maps inaccessible Primary App ID errors to the reconfigure error code", async () => {

@@ -10,6 +10,7 @@ import { closeDbForTests } from "../db/store";
 import { keywordPipelineService } from "../services/keywords/keyword-pipeline-service";
 import { isAsoAuthReauthRequiredError } from "../services/keywords/aso-popularity-service";
 import { createServerRequestHandler } from "./server";
+import { createKeywordWorkflows } from "./keyword-workflows";
 import { readKeywordTargets } from "./keyword-targets";
 import { logger } from "../utils/logger";
 
@@ -127,7 +128,7 @@ function requestJson(params: {
   });
 }
 
-describe("dashboard server keyword add flow", () => {
+describe("dashboard keyword workflows and routes", () => {
   let directory: string;
   const previousPath = process.env.ASO_DB_PATH;
   const mockLogger = jest.mocked(logger);
@@ -141,6 +142,10 @@ describe("dashboard server keyword add flow", () => {
   const mockRefreshOrder = jest.mocked(keywordPipelineService.refreshOrder);
   const mockRetryFailed = jest.mocked(keywordPipelineService.retryKeywordMetrics);
   const mockForceRefresh = jest.mocked(keywordPipelineService.forceRefresh);
+  const createWorkflows = () => createKeywordWorkflows({
+    activeDashboardAuthId: () => null,
+    reportBackgroundError: jest.fn(),
+  });
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -257,6 +262,7 @@ describe("dashboard server keyword add flow", () => {
     const response = await original;
     expect(response.body.data).toEqual({ cachedCount: 0, pendingCount: 1, failedCount: 0, skippedCount: 1 });
     expect(listByApp("app-1").map(({ keyword }) => keyword)).toEqual(["retained"]);
+    await new Promise((resolve) => setImmediate(resolve));
     expect(mockEnrichKeywords).toHaveBeenCalledWith("US", [{ keyword: "retained", popularity: 35 }]);
   });
 
@@ -278,6 +284,7 @@ describe("dashboard server keyword add flow", () => {
   });
 
   it("resumes only the original failed associations and consumes the retry ID once", async () => {
+    const workflows = createWorkflows();
     const failure = (keyword: string) => ({
       keyword, stage: "popularity" as const, reasonCode: "FIXTURE", message: "Fixture failure",
       retryable: true, attempts: 1,
@@ -286,13 +293,14 @@ describe("dashboard server keyword add flow", () => {
     upsertKeywordFailures("US", [failure("retained"), failure("replaced"), failure("already recovered")]);
     jest.mocked(isAsoAuthReauthRequiredError).mockReturnValueOnce(true);
     mockRetryFailed.mockRejectedValueOnce(new Error("fixture auth required"));
-    const body = { appId: "app-1", country: "US" };
-    const initial = await requestJson({ method: "POST", path: "/api/aso/keywords/retry-failed", body });
-    expect(initial.statusCode).toBe(401);
-    const retryResumeId = initial.body.retryResumeId;
+    const input = { appId: "app-1", country: "US" };
+    const initial = await workflows.retryFailed(input);
+    expect(initial).toMatchObject({ ok: false, code: "AUTH_REQUIRED" });
+    if (initial.ok || initial.code !== "AUTH_REQUIRED") throw new Error("Expected an auth retry");
+    const { retryResumeId } = initial;
     expect(retryResumeId).toEqual(expect.any(String));
 
-    await requestJson({ method: "DELETE", path: "/api/aso/keywords", body: { ...body, keywords: ["replaced"] } });
+    await workflows.remove({ ...input, keywords: ["replaced"] });
     deleteKeywordFailures("US", ["already recovered"]);
     createAppKeywords("app-1", ["replaced", "new failure"]);
     upsertKeywordFailures("US", [failure("new failure")]);
@@ -300,12 +308,13 @@ describe("dashboard server keyword add flow", () => {
       deleteKeywordFailures("US", keywords);
       return { retriedKeywords: new Set(keywords) };
     });
-    const resume = () => requestJson({
-      method: "POST", path: "/api/aso/keywords/retry-failed", body: { ...body, retryResumeId },
+    const resume = () => workflows.retryFailed({ ...input, retryResumeId });
+    expect(await resume()).toEqual({
+      ok: true,
+      data: { retriedCount: 1, succeededCount: 1, failedCount: 0, skippedCount: 2 },
     });
-    expect((await resume()).body.data).toEqual({ retriedCount: 1, succeededCount: 1, failedCount: 0, skippedCount: 2 });
     expect(mockRetryFailed).toHaveBeenLastCalledWith("US", ["retained"]);
-    expect((await resume()).body.errorCode).toBe("RETRY_CHANGED");
+    expect(await resume()).toMatchObject({ ok: false, code: "RETRY_CHANGED" });
     expect(mockRetryFailed).toHaveBeenCalledTimes(2);
   });
 
@@ -415,6 +424,8 @@ describe("dashboard server keyword add flow", () => {
       },
     });
     expect(listByApp("app-1").map(({ keyword }) => keyword)).toEqual(["order-stale"]);
+    expect(mockRefreshOrder).not.toHaveBeenCalled();
+    await new Promise((resolve) => setImmediate(resolve));
     expect(mockRefreshOrder).toHaveBeenCalledWith("US", ["order-stale"]);
     expect(mockEnrichKeywords).not.toHaveBeenCalled();
     expect(mockLogger.debug).toHaveBeenCalledWith(
@@ -464,6 +475,38 @@ describe("dashboard server keyword add flow", () => {
       [{ keyword: "stuck", popularity: 42 }],
       enrichmentError
     );
+  });
+
+  it("holds the accepted add's claim until its enrichment failure is persisted", async () => {
+    const workflows = createWorkflows();
+    const input = { appId: "app-1", country: "US", keywords: ["term"] };
+    const pendingItem = { keyword: "term", popularity: 42 };
+    const enrichmentError = new Error("enrichment failed");
+    mockFetchKeywordStage.mockResolvedValueOnce({
+      hits: [], pendingItems: [pendingItem], orderRefreshKeywords: [], failedKeywords: [], filteredOut: [],
+    });
+    mockEnrichKeywords.mockRejectedValueOnce(enrichmentError);
+    let finishPersistence!: () => void;
+    const pendingPersistence = new Promise<void>((resolve) => { finishPersistence = resolve; });
+    let startPersistence!: () => void;
+    const persistenceStarted = new Promise<void>((resolve) => { startPersistence = resolve; });
+    mockPersistBackgroundEnrichmentCrashFailures.mockImplementationOnce(() => {
+      startPersistence();
+      return pendingPersistence;
+    });
+
+    const accepted = await workflows.add(input);
+    try {
+      expect(accepted).toMatchObject({ ok: true, data: { cachedCount: 0, pendingCount: 1, failedCount: 0 } });
+      expect(listByApp("app-1", "US")).toHaveLength(1);
+      await persistenceStarted;
+      await expect(workflows.forceRefresh(input)).rejects.toMatchObject({ code: "KEYWORD_BUSY" });
+      expect(mockPersistBackgroundEnrichmentCrashFailures).toHaveBeenCalledWith("US", [pendingItem], enrichmentError);
+    } finally {
+      finishPersistence();
+      await accepted.backgroundDone;
+    }
+    await expect(workflows.forceRefresh(input)).resolves.toMatchObject({ ok: true });
   });
 
   it("retries failed keywords for selected app", async () => {
@@ -605,6 +648,28 @@ describe("dashboard server keyword add flow", () => {
     });
     expect(mockForceRefresh).toHaveBeenCalledWith("US", ["fresh term"], {
       allowInteractiveAuthRecovery: false,
+    });
+  });
+
+  it("counts only matching associations when force refresh finishes", async () => {
+    const workflows = createWorkflows();
+    const input = { appId: "app-1", country: "US", keywords: ["retained", "replaced"] };
+    createAppKeywords(input.appId, input.keywords);
+    mockForceRefresh.mockImplementationOnce(async (_country, keywords) => {
+      deleteAppKeywords(input.appId, ["replaced"]);
+      createAppKeywords(input.appId, ["replaced"]);
+      return {
+        items: [],
+        filteredOut: [],
+        failedKeywords: keywords.map((keyword) => ({
+          keyword, stage: "popularity", reasonCode: "FIXTURE", message: "Fixture failure", retryable: true, attempts: 1,
+        })),
+      };
+    });
+
+    expect(await workflows.forceRefresh(input)).toEqual({
+      ok: true,
+      data: { requestedCount: 2, succeededCount: 0, failedCount: 1, skippedCount: 1 },
     });
   });
 });

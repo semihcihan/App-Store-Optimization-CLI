@@ -10,6 +10,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - Dashboard error mapping is centralized in `cli/domain/errors/dashboard-errors.ts` and consumed by both server (`cli/dashboard-server/server.ts`) and UI (`cli/dashboard-ui/app-helpers.ts`).
 - Enrichment services (`cli/services/cache-api/services/aso-enrichment-service.ts`, `cli/services/cache-api/services/aso-apple-client.ts`) handle App Store fetch failures and fallback behavior.
 - Dashboard keyword/app-doc route handlers are split under `cli/dashboard-server/routes/*`, while auth state and HTTP utilities are isolated in `cli/dashboard-server/auth-state.ts` and `cli/dashboard-server/http-utils.ts`.
+- Keyword workflows return typed validation and sign-in outcomes with the details needed to resume the original action. HTTP handlers translate those results into the dashboard API response. The dispatcher maps exceptions from request handling to public errors and reports them once with the request's method and path.
 - Shared setup/auth prompts are emitted by services and transported through either CLI prompts or dashboard prompt sessions; browser UX does not fork the auth logic.
 
 ## Dashboard Error Codes

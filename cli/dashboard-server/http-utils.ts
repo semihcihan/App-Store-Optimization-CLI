@@ -76,14 +76,15 @@ export function sendApiError(
 export async function parseJsonBody<T>(
   req: http.IncomingMessage,
   res: http.ServerResponse,
-  options?: { maxRequestBodyBytes?: number }
+  options?: { maxRequestBodyBytes?: number; invalidShapeMessage?: string }
 ): Promise<T | null> {
   const maxRequestBodyBytes =
     options?.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES;
 
+  let body: unknown;
   try {
     const raw = await getRequestBody(req, maxRequestBodyBytes);
-    return JSON.parse(raw) as T;
+    body = JSON.parse(raw);
   } catch (error) {
     if (error instanceof RequestBodyTooLargeError) {
       sendApiError(
@@ -97,4 +98,10 @@ export async function parseJsonBody<T>(
     sendApiError(res, 400, "INVALID_REQUEST", "Invalid request payload.");
     return null;
   }
+
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    sendApiError(res, 400, "INVALID_REQUEST", options?.invalidShapeMessage ?? "Invalid request payload.");
+    return null;
+  }
+  return body as T;
 }

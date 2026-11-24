@@ -16,6 +16,7 @@ export type DashboardErrorCode =
   | "KEYWORD_CHANGED"
   | "KEYWORD_BUSY"
   | "FORCE_REFRESH_BUSY"
+  | "RETRY_CHANGED"
   | "INTERNAL_ERROR";
 
 export type DashboardUserSafeError = {
@@ -126,7 +127,7 @@ export function statusForDashboardErrorCode(errorCode: DashboardErrorCode): numb
   if (errorCode === "PRIMARY_APP_ID_RECONFIGURE_REQUIRED") return 403;
   if (errorCode === "AUTHORIZATION_FAILED") return 403;
   if (errorCode === "NOT_FOUND") return 404;
-  if (["AUTH_IN_PROGRESS", "APP_CHANGED", "KEYWORD_CHANGED", "KEYWORD_BUSY", "FORCE_REFRESH_BUSY"].includes(errorCode)) return 409;
+  if (["AUTH_IN_PROGRESS", "APP_CHANGED", "KEYWORD_CHANGED", "KEYWORD_BUSY", "FORCE_REFRESH_BUSY", "RETRY_CHANGED"].includes(errorCode)) return 409;
   if (errorCode === "RATE_LIMITED") return 429;
   if (errorCode === "DASHBOARD_DB_BUSY") return 503;
   return 500;

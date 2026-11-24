@@ -15,11 +15,6 @@ export type AsoApiAppDoc = {
   expiresAt?: string;
 };
 
-export type UserSafeError = {
-  errorCode: string;
-  message: string;
-};
-
 export type AsoRouteDeps = {
   parseJsonBody: <T>(
     req: http.IncomingMessage,
@@ -36,8 +31,6 @@ export type AsoRouteDeps = {
     error: unknown,
     metadata: Record<string, unknown>
   ) => void;
-  toUserSafeError: (error: unknown, fallback: string) => UserSafeError;
-  statusForDashboardErrorCode: (errorCode: string) => number;
   activeDashboardAuthId: () => string | null;
   isTruthyQueryParam: (value: string | undefined) => boolean;
 };

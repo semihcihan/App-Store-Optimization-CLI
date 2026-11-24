@@ -1,6 +1,6 @@
 # Dashboard simplification
 
-The first eight items give dashboard actions and views clear owners. The remaining work moves server workflows out of HTTP handlers, consolidates dispatch policy, and verifies the final result.
+Dashboard features own their actions and views. The server has callable keyword workflows and a single route table. The final review and optional auth and setup consolidation remain.
 
 The original regression involved **Add Keywords and Refresh failed keywords**. Holding an add open and completing a retry made the shared progress banner go blank while the add was still pending. [Keyword action lifecycle](cli/dashboard-ui/hooks/use-keyword-actions.ts) · [Overlap and ordering tests](cli/dashboard-ui/app.behaviors.test.tsx)
 
@@ -16,8 +16,8 @@ The original regression involved **Add Keywords and Refresh failed keywords**. H
 | 06 | Done | Consolidate sidebar data and app selection | — | One owner loads and merges app data, and delayed responses respect the user's selected app. |
 | 07 | Done | Move keyword detail dialogs and menu behavior to their features | 05 | Top Apps and Position History own their reads. Shared menu dismissal replaces the repeated listeners where behavior matches. |
 | 08 | Done | Reduce `App` to dashboard composition | 03–07 | The root wires features together through a small set of values and callbacks. Feature-specific state and markup live together. |
-| 09 | Open | Pull keyword workflows out of HTTP handlers | — | Retry, Force Refresh, and Add can be exercised with typed inputs and results, including auth and partial failures. |
-| 10 | Open | Put API routes and request policy in one place | 09 | Each route declares its handler, database preparation, and foreground treatment together. |
+| 09 | Done | Pull keyword workflows out of HTTP handlers | — | Retry, Force Refresh, and Add can be exercised with typed inputs and results, including auth and partial failures. |
+| 10 | Done | Put API routes and request policy in one place | 09 | Each route declares its handler, database preparation, and foreground treatment together. |
 | 11 | Optional | Consolidate duplicated auth and setup prompt mechanics | 04, 10 | Shared mechanics remove duplicate code and each flow retains its own lifecycle rules. |
 | 12 | Open | Review what disappeared and run the relevant verification | 08, 10 | The final diff shows fewer copies of state and request orchestration. Dashboard tests and checks for affected runtime paths pass. |
 
@@ -36,7 +36,7 @@ Use the deferred-response pattern in `app.behaviors.test.tsx`. Start Add with a 
 
 ### 03 · Move Force Refresh onto the same lifecycle
 
-Capture the action-menu selection, including association IDs, in the action record. Use that record to own the browser's single Force Refresh slot through the request, sign-in handoff, and resume. Replace the separate owner and phase bookkeeping once the lifecycle handles both. Keep the server's process-wide busy response and per-keyword conflict checks. Exercise repeat submissions, stale selections, partial success, Search Ads unavailability, and Copy or Delete while Force Refresh is pending. [Browser force-refresh tests](cli/dashboard-ui/app.interactions.test.tsx#L744) · [Server force-refresh handler](cli/dashboard-server/routes/keyword-handlers.ts#L533)
+Capture the action-menu selection, including association IDs, in the action record. Use that record to own the browser's single Force Refresh slot through the request, sign-in handoff, and resume. Replace the separate owner and phase bookkeeping once the lifecycle handles both. Keep the server's process-wide busy response and per-keyword conflict checks. Exercise repeat submissions, stale selections, partial success, Search Ads unavailability, and Copy or Delete while Force Refresh is pending. [Browser force-refresh tests](cli/dashboard-ui/app.interactions.test.tsx#L744) · [Server force-refresh workflow](cli/dashboard-server/keyword-workflows.ts#L162)
 
 ### 04 · Give background refresh one run owner
 
@@ -60,15 +60,15 @@ Once state has moved with its features, compose the sidebar, keyword workspace, 
 
 ### 09 · Pull keyword workflows out of HTTP handlers
 
-Start with Retry Failed, then move Force Refresh and the two-stage Add. Have handlers parse input and translate outcomes to the existing HTTP response. Put target capture, conflict claims, retry tokens, pipeline calls, and result counts in callable functions. Use the existing keyword pipeline and database task interfaces. Keep claim release tied to the actual work, including Add's background enrichment, and keep accepted enrichment failures recoverable when writes are delayed. Focus workflow tests on stale targets, claim release, one-use retry IDs, and committed counts. Retain route tests for status codes, auth details, and JSON response shapes. [Keyword handlers](cli/dashboard-server/routes/keyword-handlers.ts) · [Database task boundary](cli/dashboard-server/dashboard-db-tasks.ts#L183) · [Keyword route tests](cli/dashboard-server/server.keywords.test.ts)
+Start with Retry Failed, then move Force Refresh and the two-stage Add. Have handlers parse input and translate outcomes to the existing HTTP response. Put target capture, conflict claims, retry tokens, pipeline calls, and result counts in callable functions. Use the existing keyword pipeline and database task interfaces. Keep claim release tied to the actual work, including Add's background enrichment, and keep accepted enrichment failures recoverable when writes are delayed. Focus workflow tests on stale targets, claim release, one-use retry IDs, and committed counts. Retain route tests for status codes, auth details, and JSON response shapes. [Keyword workflows](cli/dashboard-server/keyword-workflows.ts) · [Keyword handlers](cli/dashboard-server/routes/keyword-handlers.ts) · [Keyword tests](cli/dashboard-server/server.keywords.test.ts)
 
 ### 10 · Put route policy next to the route
 
-Use an explicit method-and-path table or an equally small dispatcher. Move the URL-based database preparation check and the per-handler foreground wrappers into the route declarations. Apply common request dispatch, foreground cleanup, and unexpected-error handling in one place. Preserve structured responses for expected failures and report unexpected failures once. Check that health and status routes stay responsive while database work is pending, and cover unknown routes, invalid bodies, and static-file fallback. [Current request dispatch](cli/dashboard-server/server.ts#L510) · [Route tests](cli/dashboard-server/server.routes.test.ts)
+Use an explicit method-and-path table or an equally small dispatcher. Move the URL-based database preparation check and the per-handler foreground wrappers into the route declarations. Apply common request dispatch, foreground cleanup, and unexpected-error handling in one place. Preserve structured responses for expected failures and report unexpected failures once. Check that health and status routes stay responsive while database work is pending, and cover unknown routes, invalid bodies, and static-file fallback. [Route declarations](cli/dashboard-server/server.ts#L494) · [Route tests](cli/dashboard-server/server.routes.test.ts)
 
 ### 11 · Share auth and setup mechanics if the duplication remains
 
-Start with the two prompt-response handlers, which both check a prompt ID, validate the answer, and return current status. Use the existing prompt session and status poll. Evaluate the two state managers separately once the handler change lands. Share their single-flight mechanics only if it removes code while keeping setup's force-prompt and start-refresh rules easy to follow. Check delayed answers to a replacement prompt of the same kind, failures, and setup completion. [Prompt response handlers](cli/dashboard-server/server.ts#L449) · [Prompt session](cli/dashboard-server/prompt-session.ts) · [Setup tests](cli/dashboard-server/setup-state.test.ts)
+Start with the two prompt-response handlers, which both check a prompt ID, validate the answer, and return current status. Use the existing prompt session and status poll. Evaluate the two state managers separately once the handler change lands. Share their single-flight mechanics only if it removes code while keeping setup's force-prompt and start-refresh rules easy to follow. Check delayed answers to a replacement prompt of the same kind, failures, and setup completion. [Prompt response handlers](cli/dashboard-server/server.ts#L410) · [Prompt session](cli/dashboard-server/prompt-session.ts) · [Setup tests](cli/dashboard-server/setup-state.test.ts)
 
 ### 12 · Verify behavior and compare the result
 

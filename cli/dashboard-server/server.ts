@@ -106,36 +106,6 @@ function toUserSafeError(error: unknown, fallback: string): DashboardUserSafeErr
   });
 }
 
-function beginForegroundMutation(): () => void {
-  foregroundMutationCount += 1;
-  let completed = false;
-  return () => {
-    if (completed) return;
-    completed = true;
-    foregroundMutationCount = Math.max(0, foregroundMutationCount - 1);
-  };
-}
-
-async function runAsForegroundMutation<T>(
-  operation: () => Promise<T>
-): Promise<T> {
-  const end = beginForegroundMutation();
-  try {
-    return await operation();
-  } finally {
-    end();
-  }
-}
-
-function runAsForegroundMutationSync(operation: () => void): void {
-  const end = beginForegroundMutation();
-  try {
-    operation();
-  } finally {
-    end();
-  }
-}
-
 const startupRefreshManager = createStartupRefreshManager({
   country: DEFAULT_ASO_COUNTRY,
   loadCandidates: async (country, nowMs) => {
@@ -363,19 +333,10 @@ async function handleApiDashboardSettingsPatch(
   req: http.IncomingMessage,
   res: http.ServerResponse
 ): Promise<void> {
-  const body = await parseJsonBody(req, res);
-  if (!body) return;
-  if (typeof body !== "object" || Array.isArray(body)) {
-    sendApiError(
-      res,
-      400,
-      "INVALID_REQUEST",
-      "Settings payload must be an object."
-    );
-    return;
-  }
-
-  const payload = body as Partial<Record<keyof DashboardSettings, unknown>>;
+  const payload = await parseJsonBody<Partial<Record<keyof DashboardSettings, unknown>>>(req, res, {
+    invalidShapeMessage: "Settings payload must be an object.",
+  });
+  if (!payload) return;
   const patch: Partial<DashboardSettings> = {};
 
   if ("includeResearchAppsInKeywordRefresh" in payload) {
@@ -488,9 +449,6 @@ const asoRouteHandlers = createAsoRouteHandlers({
   sendJson,
   sendApiError,
   reportDashboardError,
-  toUserSafeError,
-  statusForDashboardErrorCode: (errorCode) =>
-    statusForDashboardErrorCode(errorCode as DashboardErrorCode),
   activeDashboardAuthId: () =>
     dashboardAuthStateManager.isInProgress() ? getDashboardAuthState().operationId : null,
   isTruthyQueryParam,
@@ -507,252 +465,172 @@ function prepareDashboardDatabase(): Promise<void> {
   return databaseReady;
 }
 
+async function handleApiAppsGet(_req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  if (!getOwnedAppById(DEFAULT_RESEARCH_APP_ID)) {
+    await runDashboardDbTask("ensureDefaultResearchAppExists", []);
+  }
+  const payload = await runDashboardDbTask("sidebarApps", [
+    DEFAULT_APP_DOCS_HYDRATION_COUNTRY,
+    DEFAULT_ASO_COUNTRY,
+  ]);
+  payload.sort((a, b) => {
+    const ad = a.lastKeywordAddedAt ?? "";
+    const bd = b.lastKeywordAddedAt ?? "";
+    if (ad && bd && ad !== bd) return bd.localeCompare(ad);
+    if (ad && !bd) return -1;
+    if (!ad && bd) return 1;
+    return a.name.localeCompare(b.name);
+  });
+  sendJson(res, 200, { success: true, data: payload });
+}
+
+type DashboardRoute = {
+  handle: (req: http.IncomingMessage, res: http.ServerResponse, query: Record<string, string>) => void | Promise<void>;
+  prepareDatabase?: boolean;
+  foreground?: boolean;
+  errorFallback?: string;
+};
+
+const routes: Partial<Record<string, DashboardRoute>> = {
+  "GET /": {
+    handle: (_req, res) => sendStaticFile(res, path.join(DASHBOARD_PUBLIC_DIR, "index.html")),
+  },
+  "GET /health": {
+    handle: (_req, res) => sendJson(res, 200, { success: true }),
+  },
+  "GET /api/dashboard/version": {
+    handle: async (_req, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      sendJson(res, 200, { success: true, data: await getPackageUpdateStatus() });
+    },
+  },
+  [`GET ${DASHBOARD_RUNTIME_CONFIG_PATH}`]: {
+    handle: (_req, res) => sendDashboardRuntimeConfig(res, process.env.NODE_ENV ?? "", process.env.BUGSNAG_API_KEY),
+  },
+
+  "GET /api/apps": { handle: handleApiAppsGet, prepareDatabase: true },
+  "GET /api/apps/metadata": {
+    prepareDatabase: true,
+    handle: async (_req, res) => {
+      const data = await ownedAppMetadata.refreshSidebar();
+      if (!res.destroyed) sendJson(res, 200, { success: true, data });
+    },
+  },
+  "POST /api/apps": { handle: appsHandlers.handleApiAppsPost, prepareDatabase: true, foreground: true },
+  "DELETE /api/apps": { handle: appsHandlers.handleApiAppsDelete, prepareDatabase: true, foreground: true },
+
+  "GET /api/aso/auth/status": { handle: (_req, res) => handleApiAsoAuthStatusGet(res) },
+  "POST /api/aso/auth/start": {
+    handle: (_req, res) => handleApiAsoAuthStartPost(res), prepareDatabase: true, foreground: true,
+  },
+  "POST /api/aso/auth/respond": { handle: handleApiAsoAuthRespondPost, prepareDatabase: true, foreground: true },
+  "GET /api/aso/setup/status": {
+    handle: (_req, res) => handleApiAsoSetupStatusGet(res), prepareDatabase: true,
+  },
+  "POST /api/aso/setup/start": {
+    handle: (_req, res, query) => handleApiAsoSetupStartPost(res, query), prepareDatabase: true, foreground: true,
+  },
+  "POST /api/aso/setup/respond": { handle: handleApiAsoSetupRespondPost, prepareDatabase: true, foreground: true },
+
+  "GET /api/aso/refresh-status": { handle: (_req, res) => handleApiAsoRefreshStatusGet(res) },
+  "POST /api/aso/refresh/start": {
+    handle: (_req, res, query) => handleApiAsoRefreshStartPost(res, query.resumeRunId), foreground: true,
+  },
+  "POST /api/aso/refresh/stop": { handle: handleApiAsoRefreshStopPost, foreground: true },
+  "GET /api/dashboard/settings": { handle: (_req, res) => handleApiDashboardSettingsGet(res) },
+  "PATCH /api/dashboard/settings": { handle: handleApiDashboardSettingsPatch, foreground: true },
+
+  "GET /api/aso/keywords": { handle: (_req, res, query) => asoRouteHandlers.handleApiAsoKeywordsGet(res, query) },
+  "POST /api/aso/keywords": {
+    handle: asoRouteHandlers.handleApiAsoKeywordsPost,
+    prepareDatabase: true,
+    foreground: true,
+    errorFallback: "Failed to add keywords",
+  },
+  "DELETE /api/aso/keywords": {
+    handle: asoRouteHandlers.handleApiAsoKeywordsDelete,
+    prepareDatabase: true,
+    foreground: true,
+    errorFallback: "Failed to delete keywords",
+  },
+  "PATCH /api/aso/keywords/notes": {
+    handle: asoRouteHandlers.handleApiAsoKeywordsNotesPatch, prepareDatabase: true, foreground: true,
+  },
+  "POST /api/aso/keywords/favorite": {
+    handle: asoRouteHandlers.handleApiAsoKeywordsFavoritePost,
+    prepareDatabase: true,
+    foreground: true,
+    errorFallback: "Failed to update keyword favorite status",
+  },
+  "POST /api/aso/keywords/retry-failed": {
+    handle: asoRouteHandlers.handleApiAsoKeywordsRetryFailedPost,
+    prepareDatabase: true,
+    foreground: true,
+    errorFallback: "Failed to retry failed keywords",
+  },
+  "POST /api/aso/keywords/force-refresh": {
+    handle: asoRouteHandlers.handleApiAsoKeywordsForceRefreshPost,
+    prepareDatabase: true,
+    foreground: true,
+    errorFallback: "Failed to force refresh keywords",
+  },
+  "GET /api/aso/keywords/history": {
+    handle: (_req, res, query) => asoRouteHandlers.handleApiAsoKeywordHistoryGet(res, query), prepareDatabase: true,
+  },
+  "GET /api/aso/top-apps": {
+    handle: (_req, res, query) => asoRouteHandlers.handleApiAsoTopAppsGet(res, query), prepareDatabase: true,
+  },
+  "GET /api/aso/apps/search": {
+    handle: (_req, res, query) => asoRouteHandlers.handleApiAsoAppsSearchGet(res, query), prepareDatabase: true,
+  },
+  "GET /api/aso/apps": {
+    handle: (_req, res, query) => asoRouteHandlers.handleApiAsoAppsGet(res, query), prepareDatabase: true,
+  },
+};
+
+const structuredDispatchErrors = new Set<DashboardErrorCode>([
+  "DASHBOARD_DB_BUSY", "APP_CHANGED", "KEYWORD_CHANGED", "KEYWORD_BUSY", "NOT_FOUND",
+]);
+
 export function createServerRequestHandler(
   prepareDatabase?: () => Promise<void>
 ): http.RequestListener {
   return async (req, res) => {
     const url = req.url ?? "/";
-    const [pathname] = url.split("?");
+    const [pathname] = url.split("?", 1);
+    const route = routes[`${req.method} ${pathname}`];
+    let errorFallback: string | undefined;
     try {
-      const query = parseQuery(url);
-
-      if (req.method === "GET" && pathname === "/") {
-        sendStaticFile(res, path.join(DASHBOARD_PUBLIC_DIR, "index.html"));
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/health") {
-        sendJson(res, 200, { success: true });
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/dashboard/version") {
-        res.setHeader("Cache-Control", "no-store");
-        sendJson(res, 200, { success: true, data: await getPackageUpdateStatus() });
-        return;
-      }
-
-      if (req.method === "GET" && pathname === DASHBOARD_RUNTIME_CONFIG_PATH) {
-        sendDashboardRuntimeConfig(
-          res,
-          process.env.NODE_ENV ?? "",
-          process.env.BUGSNAG_API_KEY
-        );
-        return;
-      }
-
-      if (prepareDatabase && (
-        pathname === "/api/apps" || pathname === "/api/apps/metadata" ||
-        (pathname.startsWith("/api/aso/") &&
-          pathname !== "/api/aso/auth/status" &&
-          !(req.method === "GET" && pathname === "/api/aso/keywords") &&
-          !pathname.startsWith("/api/aso/refresh/") &&
-          pathname !== "/api/aso/refresh-status")
-      )) {
-        await prepareDatabase();
-      }
-
-      if (req.method === "GET" && pathname === "/api/apps") {
-        if (!getOwnedAppById(DEFAULT_RESEARCH_APP_ID)) {
-          await runDashboardDbTask("ensureDefaultResearchAppExists", []);
+      if (route) {
+        if (route.prepareDatabase) await prepareDatabase?.();
+        errorFallback = route.errorFallback;
+        if (route.foreground) foregroundMutationCount += 1;
+        try {
+          const pending = route.handle(req, res, parseQuery(url));
+          if (pending) await pending;
+        } finally {
+          if (route.foreground) foregroundMutationCount -= 1;
         }
-        const payload = await runDashboardDbTask("sidebarApps", [
-          DEFAULT_APP_DOCS_HYDRATION_COUNTRY,
-          DEFAULT_ASO_COUNTRY,
-        ]);
-        payload.sort((a, b) => {
-          const ad = a.lastKeywordAddedAt ?? "";
-          const bd = b.lastKeywordAddedAt ?? "";
-          if (ad && bd && ad !== bd) return bd.localeCompare(ad);
-          if (ad && !bd) return -1;
-          if (!ad && bd) return 1;
-          return a.name.localeCompare(b.name);
-        });
-        sendJson(res, 200, { success: true, data: payload });
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/apps/metadata") {
-        const data = await ownedAppMetadata.refreshSidebar();
-        if (!res.destroyed) sendJson(res, 200, { success: true, data });
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/apps") {
-        await runAsForegroundMutation(() =>
-          appsHandlers.handleApiAppsPost(req, res)
-        );
-        return;
-      }
-
-      if (req.method === "DELETE" && pathname === "/api/apps") {
-        await runAsForegroundMutation(() =>
-          appsHandlers.handleApiAppsDelete(req, res)
-        );
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/aso/auth/status") {
-        handleApiAsoAuthStatusGet(res);
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/aso/setup/status") {
-        handleApiAsoSetupStatusGet(res);
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/aso/refresh-status") {
-        handleApiAsoRefreshStatusGet(res);
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/dashboard/settings") {
-        handleApiDashboardSettingsGet(res);
-        return;
-      }
-
-      if (req.method === "PATCH" && pathname === "/api/dashboard/settings") {
-        await runAsForegroundMutation(() =>
-          handleApiDashboardSettingsPatch(req, res)
-        );
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/aso/refresh/start") {
-        runAsForegroundMutationSync(() => {
-          handleApiAsoRefreshStartPost(res, query.resumeRunId);
-        });
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/aso/refresh/stop") {
-        await runAsForegroundMutation(() => handleApiAsoRefreshStopPost(req, res));
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/aso/auth/start") {
-        runAsForegroundMutationSync(() => {
-          handleApiAsoAuthStartPost(res);
-        });
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/aso/auth/respond") {
-        await runAsForegroundMutation(() =>
-          handleApiAsoAuthRespondPost(req, res)
-        );
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/aso/setup/start") {
-        runAsForegroundMutationSync(() => {
-          handleApiAsoSetupStartPost(res, query);
-        });
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/aso/setup/respond") {
-        await runAsForegroundMutation(() =>
-          handleApiAsoSetupRespondPost(req, res)
-        );
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/aso/keywords") {
-        await asoRouteHandlers.handleApiAsoKeywordsGet(res, query);
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/aso/keywords/history") {
-        asoRouteHandlers.handleApiAsoKeywordHistoryGet(res, query);
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/aso/top-apps") {
-        await asoRouteHandlers.handleApiAsoTopAppsGet(res, query);
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/aso/apps/search") {
-        await asoRouteHandlers.handleApiAsoAppsSearchGet(res, query);
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/aso/keywords") {
-        await runAsForegroundMutation(() =>
-          asoRouteHandlers.handleApiAsoKeywordsPost(req, res)
-        );
-        return;
-      }
-
-      if (req.method === "PATCH" && pathname === "/api/aso/keywords/notes") {
-        await runAsForegroundMutation(() =>
-          asoRouteHandlers.handleApiAsoKeywordsNotesPatch(req, res)
-        );
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/aso/keywords/favorite") {
-        await runAsForegroundMutation(() =>
-          asoRouteHandlers.handleApiAsoKeywordsFavoritePost(req, res)
-        );
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/aso/keywords/retry-failed") {
-        await runAsForegroundMutation(() =>
-          asoRouteHandlers.handleApiAsoKeywordsRetryFailedPost(req, res)
-        );
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/aso/keywords/force-refresh") {
-        await runAsForegroundMutation(() =>
-          asoRouteHandlers.handleApiAsoKeywordsForceRefreshPost(req, res)
-        );
-        return;
-      }
-
-      if (req.method === "DELETE" && pathname === "/api/aso/keywords") {
-        await runAsForegroundMutation(() =>
-          asoRouteHandlers.handleApiAsoKeywordsDelete(req, res)
-        );
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/aso/apps") {
-        await asoRouteHandlers.handleApiAsoAppsGet(res, query);
         return;
       }
 
       if (req.method === "GET" && pathname && !pathname.startsWith("/api/")) {
         const staticPath = resolveStaticPath(DASHBOARD_PUBLIC_DIR, pathname);
-        if (staticPath && staticFileExists(staticPath)) {
-          sendStaticFile(res, staticPath);
-          return;
-        }
-        sendStaticFile(res, path.join(DASHBOARD_PUBLIC_DIR, "index.html"));
+        sendStaticFile(res, staticPath && staticFileExists(staticPath)
+          ? staticPath
+          : path.join(DASHBOARD_PUBLIC_DIR, "index.html"));
         return;
       }
 
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end("Not found");
     } catch (error) {
-      reportDashboardError(error, {
-        method: req.method,
-        path: pathname,
-      });
-      if (res.writableEnded || res.destroyed) return;
+      reportDashboardError(error, { method: req.method, path: pathname });
+      if (res.headersSent || res.writableEnded || res.destroyed) return;
       if (pathname.startsWith("/api/")) {
-        const publicError = toUserSafeError(error, "Internal server error.");
-        if (["DASHBOARD_DB_BUSY", "APP_CHANGED", "KEYWORD_CHANGED", "KEYWORD_BUSY", "NOT_FOUND"].includes(publicError.errorCode)) {
-          sendApiError(
-            res,
-            statusForDashboardErrorCode(publicError.errorCode),
-            publicError.errorCode,
-            publicError.message
-          );
+        const publicError = toUserSafeError(error, errorFallback ?? "Internal server error.");
+        if (errorFallback || structuredDispatchErrors.has(publicError.errorCode)) {
+          sendApiError(res, statusForDashboardErrorCode(publicError.errorCode), publicError.errorCode, publicError.message);
         } else {
           sendApiError(res, 500, "INTERNAL_ERROR", "Internal server error.");
         }

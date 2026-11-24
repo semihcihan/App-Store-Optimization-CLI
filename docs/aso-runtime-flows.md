@@ -27,12 +27,13 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 
 ## Boundary Ownership
 - Domain policy (`cli/domain/keywords/*`, `cli/domain/errors/*`) is shared across CLI/server/UI for country guardrails, keyword normalization, limits, and dashboard-safe error/message mapping.
-- `keywordPipelineService` (`cli/services/keywords/keyword-pipeline-service.ts`) is the only keyword orchestration entrypoint.
+- `keywordPipelineService` (`cli/services/keywords/keyword-pipeline-service.ts`) runs the shared metric pipeline for CLI and dashboard requests.
+- Dashboard keyword workflows (`cli/dashboard-server/keyword-workflows.ts`) capture app and keyword targets, own conflicts and one-use retry IDs, call the metric pipeline, and return typed counts and recovery details. Keyword HTTP handlers validate the request and write the response.
 - `keywordWriteRepository` (`cli/services/keywords/keyword-write-repository.ts`) is the only write-side owner for keyword cache rows, failure rows, competitor app docs, and previous-position updates.
 - Interactive setup/auth prompts are emitted from shared services and fulfilled by either CLI prompts or dashboard prompt sessions; the prompt transport is not duplicated per surface.
 - Dashboard `App` composes the sidebar, keyword workspace, settings, and prompt dialogs. It passes the selected app and shared refresh and sign-in controls to those features. Table actions and menus live with the keyword workspace, app commands and menus live with the sidebar, and settings owns its form reads and writes.
-- Dashboard HTTP wiring is split by concern:
-  - bootstrap (`server.ts`)
+- Dashboard HTTP dispatch (`server.ts`) declares each method and path together with its handler, database preparation, and foreground treatment. Health, auth status, and refresh status respond independently of database preparation. Cached keyword pages use their database task directly. Setup status reads the configured Primary App ID and waits for preparation.
+- Dashboard HTTP support lives in these modules.
   - auth state (`auth-state.ts`)
   - setup state (`setup-state.ts`)
   - request/response helpers (`http-utils.ts`)
@@ -106,6 +107,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
      - enrichment is persisted per keyword as each worker finishes (progressive visibility on regular keyword polling).
    - order-only refresh for `orderRefreshKeywords`
    - if background enrichment throws, the failure write waits for a background queue slot. If SQLite times out waiting for another writer, the failure write returns to the queue after a short delay. It checks the original app and associations and records failures only for keywords that still need enrichment. Those keywords become available under **Refresh failed keywords**.
+   - the add holds its keyword claims until background enrichment, order refresh, and any failure persistence settle. A matching delete can cancel a claim for the removed association.
 
 ### Dashboard keyword views
 
