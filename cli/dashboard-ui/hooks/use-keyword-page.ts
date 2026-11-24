@@ -42,7 +42,7 @@ type KeywordPagePayload = {
   failedCount: number;
 };
 
-type KeywordScope = { appId: string; instanceId?: string; country: string };
+export type KeywordScope = { appId: string; instanceId?: string; country: string };
 type KeywordQuery = KeywordScope & { key: string };
 type KeywordPage = Omit<KeywordPagePayload, "items"> &
   KeywordQuery & { rows: KeywordRow[] };

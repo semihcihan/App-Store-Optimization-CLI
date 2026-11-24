@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import type {
   DashboardPrompt,
   AsoInteractivePromptResponse,
@@ -25,33 +25,26 @@ type DashboardAuthStatusPayload = {
   pendingPrompt: DashboardPrompt | null;
 };
 
-export type PendingAddContext = {
-  keywords: string[];
+type AuthFlowContext = "keyword" | "startup-refresh";
+type SignInRequest = {
+  operationId: string | null;
+  observedOperationIds: Set<string>;
+  result: Promise<boolean>;
+  complete: (succeeded: boolean) => void;
 };
 
-export type PendingRetryFailedContext = {
-  failedCount: number;
-};
+function createSignIn(): SignInRequest {
+  let complete!: (succeeded: boolean) => void;
+  const result = new Promise<boolean>((resolve) => { complete = resolve; });
+  return { operationId: null, observedOperationIds: new Set(), result, complete };
+}
 
-export type PendingForceRefreshContext = {
-  keywordCount: number;
-};
+function observeOperation(request: SignInRequest, operationId: string | null) {
+  request.operationId = operationId;
+  if (operationId) request.observedOperationIds.add(operationId);
+}
 
-type AuthFlowContext =
-  | { kind: "add-keywords" }
-  | { kind: "retry-failed" }
-  | { kind: "force-refresh" }
-  | { kind: "startup-refresh" }
-  | null;
-
-type UseAuthFlowParams = {
-  isAddingKeywords: boolean;
-  isRetryingFailedKeywords: boolean;
-  isForceRefreshingKeywords: boolean;
-};
-
-export function useAuthFlow(params: UseAuthFlowParams) {
-  const [authModalOpen, setAuthModalOpen] = useState(false);
+export function useAuthFlow() {
   const [authStatus, setAuthStatus] = useState<DashboardAuthStatus>("idle");
   const [authCanPrompt, setAuthCanPrompt] = useState(true);
   const [authStatusError, setAuthStatusError] = useState("");
@@ -59,21 +52,34 @@ export function useAuthFlow(params: UseAuthFlowParams) {
   const [isSubmittingAuthPromptRequest, setIsSubmittingAuthPromptRequest] = useState(false);
   const [isAwaitingAuthPromptAdvance, setIsAwaitingAuthPromptAdvance] = useState(false);
   const shownPromptId = useRef<string | null>(null);
-  const expectedOperationId = useRef<string | null>(null);
-  const [authFlowContext, setAuthFlowContext] = useState<AuthFlowContext>(null);
-  const [pendingAddContext, setPendingAddContextState] =
-    useState<PendingAddContext | null>(null);
-  const [pendingRetryFailedContext, setPendingRetryFailedContext] =
-    useState<PendingRetryFailedContext | null>(null);
-  const [pendingForceRefreshContext, setPendingForceRefreshContext] =
-    useState<PendingForceRefreshContext | null>(null);
+  const signIn = useRef<SignInRequest | null>(null);
+  const lastSucceededOperationId = useRef<string | null>(null);
+  const [authFlowContext, setAuthFlowContext] = useState<AuthFlowContext | null>(null);
   const [authPendingPrompt, setAuthPendingPrompt] =
     useState<DashboardPrompt | null>(null);
   const isSubmittingAuthPrompt =
     isSubmittingAuthPromptRequest || isAwaitingAuthPromptAdvance;
 
   const applyAuthState = useCallback((data: DashboardAuthStatusPayload) => {
-    expectedOperationId.current = data.status === "in_progress" ? data.operationId ?? null : null;
+    const request = signIn.current;
+    if (!request) return;
+    const superseded = data.status === "idle" || (
+      request.operationId !== null && data.operationId !== request.operationId
+    );
+    if (superseded) {
+      data = { ...data, status: "failed", pendingPrompt: null, lastError: "This sign-in was superseded. Try again." };
+    } else {
+      observeOperation(request, data.operationId ?? null);
+    }
+    if (data.status === "succeeded") {
+      lastSucceededOperationId.current = request.operationId;
+      signIn.current = null;
+      request.complete(true);
+      setAuthFlowContext(null);
+    } else if (superseded || (data.status === "failed" && !data.canPrompt)) {
+      signIn.current = null;
+      request.complete(false);
+    }
     setAuthStatus(data.status);
     setAuthCanPrompt(data.canPrompt);
     const prompt = data.pendingPrompt;
@@ -90,31 +96,20 @@ export function useAuthFlow(params: UseAuthFlowParams) {
     }
   }, []);
 
-  const applyPolledStatus = useCallback((data: DashboardAuthStatusPayload) => {
-    const expected = expectedOperationId.current;
-    if (expected && data.operationId !== expected) {
-      applyAuthState({
-        ...data,
-        status: "failed",
-        pendingPrompt: null,
-        lastError: "This sign-in was superseded. Try again.",
-      });
-      return;
-    }
-    applyAuthState(data);
-  }, [applyAuthState]);
-
   const beginStatusAction = useStatusPoll(
     "/api/aso/auth/status",
     authStatus === "in_progress",
     500,
-    applyPolledStatus
+    applyAuthState
   );
 
   const startReauthentication = useCallback(async () => {
     const finish = beginStatusAction();
     if (!finish) return;
-    expectedOperationId.current = null;
+    const request = signIn.current ?? createSignIn();
+    signIn.current = request;
+    request.operationId = null;
+    lastSucceededOperationId.current = null;
     shownPromptId.current = null;
     setAuthPendingPrompt(null);
     setIsAwaitingAuthPromptAdvance(false);
@@ -130,18 +125,15 @@ export function useAuthFlow(params: UseAuthFlowParams) {
       applyAuthState(data);
     } catch (error) {
       const errorCode = getDashboardApiErrorCode(error);
-      if (isAuthFlowErrorCode(errorCode)) {
-        setAuthStatusError(authFlowErrorMessage(errorCode));
-        if (errorCode === "AUTH_IN_PROGRESS") {
-          expectedOperationId.current = error instanceof DashboardApiError ? error.operationId ?? null : null;
-          setAuthStatus("in_progress");
-          return;
-        }
+      if (errorCode === "AUTH_IN_PROGRESS") {
+        observeOperation(request, error instanceof DashboardApiError ? error.operationId ?? null : null);
         return;
       }
       setAuthStatus("failed");
       setAuthStatusError(
-        toActionableErrorMessage(error, "Failed to start reauthentication.")
+        isAuthFlowErrorCode(errorCode)
+          ? authFlowErrorMessage(errorCode)
+          : toActionableErrorMessage(error, "Failed to start reauthentication.")
       );
     } finally {
       setIsStartingAuth(false);
@@ -163,7 +155,7 @@ export function useAuthFlow(params: UseAuthFlowParams) {
           "/api/aso/auth/respond",
           { ...response, promptId: prompt.id }
         );
-        applyPolledStatus(data);
+        applyAuthState(data);
       } catch (error) {
         if (getDashboardApiErrorCode(error) === "PROMPT_CHANGED") {
           setIsAwaitingAuthPromptAdvance(true);
@@ -174,194 +166,73 @@ export function useAuthFlow(params: UseAuthFlowParams) {
         finish();
       }
     },
-    [applyPolledStatus, authPendingPrompt, beginStatusAction, isAwaitingAuthPromptAdvance]
+    [applyAuthState, authPendingPrompt, beginStatusAction, isAwaitingAuthPromptAdvance]
   );
 
-  const setPendingAddContext = useCallback((next: PendingAddContext | null) => {
-    setPendingAddContextState(next);
-  }, []);
-
-  const openAuthModalForPendingAdd = useCallback(
-    (error: unknown, keywords: string[]): boolean => {
-      const errorCode = getDashboardApiErrorCode(error);
-      if (!isAuthFlowErrorCode(errorCode)) return false;
-      setAuthFlowContext({ kind: "add-keywords" });
-      setPendingRetryFailedContext(null);
-      setPendingForceRefreshContext(null);
-      setPendingAddContextState({ keywords });
-      if (errorCode === "AUTH_IN_PROGRESS") {
-        const id = error instanceof DashboardApiError ? error.operationId : undefined;
-        if (id && !expectedOperationId.current) expectedOperationId.current = id;
-        setAuthStatus("in_progress");
-      } else {
-        setAuthStatus((current) => current === "in_progress" ? current : "idle");
+  const requestSignIn = useCallback((
+    context: AuthFlowContext,
+    join = false,
+    operationId?: string
+  ): Promise<boolean> => {
+    const active = signIn.current;
+    if (active) {
+      if (!operationId || active.operationId === operationId || active.observedOperationIds.has(operationId)) {
+        return active.result;
       }
-      setAuthStatusError("");
-      return true;
-    },
-    []
-  );
+      if (active.operationId) return Promise.resolve(false);
+      // The start request can still be pending when a keyword response names its operation.
+      return active.result.then((succeeded) => succeeded && active.observedOperationIds.has(operationId));
+    }
+    if (operationId && operationId === lastSucceededOperationId.current) {
+      return Promise.resolve(true);
+    }
+    if (!join && !authCanPrompt) return Promise.resolve(false);
 
-  const openAuthModalForRetryFailed = useCallback(
-    (error: unknown, failedCount: number): boolean => {
-      const errorCode = getDashboardApiErrorCode(error);
-      if (!isAuthFlowErrorCode(errorCode)) return false;
-      const normalizedFailedCount = Math.max(0, Math.floor(failedCount));
-      setAuthFlowContext({ kind: "retry-failed" });
-      setPendingAddContextState(null);
-      setPendingForceRefreshContext(null);
-      setPendingRetryFailedContext({ failedCount: normalizedFailedCount });
-      if (errorCode === "AUTH_IN_PROGRESS") {
-        const id = error instanceof DashboardApiError ? error.operationId : undefined;
-        if (id && !expectedOperationId.current) expectedOperationId.current = id;
-        setAuthStatus("in_progress");
-      } else {
-        setAuthStatus((current) => current === "in_progress" ? current : "idle");
-      }
+    const request = createSignIn();
+    request.operationId = operationId ?? null;
+    signIn.current = request;
+    setAuthFlowContext(context);
+    if (join) {
+      lastSucceededOperationId.current = null;
+      setAuthStatus("in_progress");
       setAuthStatusError("");
-      return true;
-    },
-    []
-  );
+    } else {
+      void startReauthentication();
+    }
+    return request.result;
+  }, [authCanPrompt, startReauthentication]);
 
-  const openAuthModalForForceRefresh = useCallback(
-    (error: unknown, keywordCount: number): boolean => {
-      const errorCode = getDashboardApiErrorCode(error);
-      if (!isAuthFlowErrorCode(errorCode)) return false;
-      setAuthFlowContext({ kind: "force-refresh" });
-      setPendingAddContextState(null);
-      setPendingRetryFailedContext(null);
-      setPendingForceRefreshContext({
-        keywordCount: Math.max(0, Math.floor(keywordCount)),
-      });
-      if (errorCode === "AUTH_IN_PROGRESS") {
-        const id = error instanceof DashboardApiError ? error.operationId : undefined;
-        if (id && !expectedOperationId.current) expectedOperationId.current = id;
-        setAuthStatus("in_progress");
-      } else {
-        setAuthStatus((current) => current === "in_progress" ? current : "idle");
-      }
-      setAuthStatusError("");
-      return true;
-    },
-    []
-  );
+  const requestKeywordReauthentication = useCallback((error: unknown) => {
+    const errorCode = getDashboardApiErrorCode(error);
+    if (!isAuthFlowErrorCode(errorCode)) return;
+    return requestSignIn(
+      "keyword",
+      errorCode === "AUTH_IN_PROGRESS",
+      error instanceof DashboardApiError ? error.operationId : undefined
+    );
+  }, [requestSignIn]);
 
   const requestStartupRefreshReauthentication = useCallback(() => {
-    setAuthFlowContext((current) => current ?? { kind: "startup-refresh" });
-    if (!authCanPrompt || isStartingAuth || isSubmittingAuthPrompt) return;
-    if (authStatus === "in_progress") return;
-    void startReauthentication();
-  }, [
-    authCanPrompt,
-    authStatus,
-    isStartingAuth,
-    isSubmittingAuthPrompt,
-    startReauthentication,
-  ]);
+    void requestSignIn("startup-refresh");
+  }, [requestSignIn]);
 
-  useEffect(() => {
-    if (
-      !pendingAddContext &&
-      !pendingRetryFailedContext &&
-      !pendingForceRefreshContext
-    ) {
-      return;
-    }
-    if (authStatus !== "idle") return;
-    if (!authCanPrompt) return;
-    if (isStartingAuth || isSubmittingAuthPrompt) return;
-    void startReauthentication();
-  }, [
-    authFlowContext,
-    pendingAddContext,
-    pendingRetryFailedContext,
-    pendingForceRefreshContext,
-    authStatus,
-    authCanPrompt,
-    isStartingAuth,
-    isSubmittingAuthPrompt,
-    startReauthentication,
-  ]);
-
-  useEffect(() => {
-    if (!authFlowContext) {
-      setAuthModalOpen(false);
-      return;
-    }
-    setAuthModalOpen(Boolean(authPendingPrompt) || authStatus === "failed");
-  }, [authFlowContext, authPendingPrompt, authStatus]);
-
-  useEffect(() => {
-    if (authStatus !== "succeeded") return;
-    setPendingAddContextState(null);
-    setPendingRetryFailedContext(null);
-    setPendingForceRefreshContext(null);
-    setAuthFlowContext(null);
-  }, [authStatus]);
-
-  const pendingAddKeywordCount = pendingAddContext?.keywords.length ?? 0;
-  const pendingRetryFailedCount = pendingRetryFailedContext?.failedCount ?? 0;
-  const pendingForceRefreshCount = pendingForceRefreshContext?.keywordCount ?? 0;
-  const isAuthHandoffLoading =
-    isStartingAuth ||
-    isSubmittingAuthPrompt ||
-    authStatus === "idle" ||
-    authStatus === "in_progress" ||
-    authStatus === "succeeded";
-  const isAddKeywordsAuthBusy = Boolean(
-    pendingAddContext && !authModalOpen && isAuthHandoffLoading
+  const authModalOpen = authFlowContext !== null && (
+    Boolean(authPendingPrompt) || authStatus === "failed"
   );
-  const isRetryFailedAuthBusy = Boolean(
-    pendingRetryFailedContext && !authModalOpen && isAuthHandoffLoading
-  );
-  const isForceRefreshAuthBusy = Boolean(
-    pendingForceRefreshContext && !authModalOpen && isAuthHandoffLoading
-  );
-  const showAddAuthLoadingText =
-    isAddKeywordsAuthBusy && !params.isAddingKeywords;
-  const showRetryFailedAuthLoadingText =
-    isRetryFailedAuthBusy && !params.isRetryingFailedKeywords;
-  const showForceRefreshAuthLoadingText =
-    isForceRefreshAuthBusy && !params.isForceRefreshingKeywords;
-  const authCheckLoadingText =
-    showAddAuthLoadingText
-      ? `Checking Apple session for ${pendingAddKeywordCount} keyword${pendingAddKeywordCount === 1 ? "" : "s"}...`
-      : showRetryFailedAuthLoadingText
-        ? `Checking Apple session for ${pendingRetryFailedCount} failed keyword${pendingRetryFailedCount === 1 ? "" : "s"}...`
-        : showForceRefreshAuthLoadingText
-          ? `Checking Apple session for ${pendingForceRefreshCount} keyword${pendingForceRefreshCount === 1 ? "" : "s"}...`
-          : "";
-
-  const authStatusLabel = useMemo(() => {
-    if (authStatus === "failed") {
-      return "Reauthentication failed. Try again.";
-    }
-    return "";
-  }, [authStatus]);
 
   return {
     authModalOpen,
     authStatus,
-    authCanPrompt,
     authStatusError,
     isStartingAuth,
     isSubmittingAuthPrompt,
     authPendingPrompt,
-    pendingAddContext,
-    setPendingAddContext,
-    openAuthModalForPendingAdd,
-    openAuthModalForRetryFailed,
-    openAuthModalForForceRefresh,
+    requestKeywordReauthentication,
     requestStartupRefreshReauthentication,
     startReauthentication,
     submitAuthPromptResponse,
-    authCheckLoadingText,
-    isAddKeywordsAuthBusy,
-    isRetryFailedAuthBusy,
-    isForceRefreshAuthBusy,
-    authStatusLabel,
-    activeAuthContext: authFlowContext?.kind ?? null,
+    authStatusLabel: authStatus === "failed" ? "Reauthentication failed. Try again." : "",
+    activeAuthContext: authFlowContext,
     canStartReauth:
       authCanPrompt &&
       !isStartingAuth &&

@@ -3,7 +3,7 @@ import { Badge, Button, Card, Input } from "./ui-react";
 import { DEFAULT_RESEARCH_APP_ID } from "../shared/aso-research";
 import {
   DEFAULT_ASO_COUNTRY,
-  DashboardApiError,
+  SEARCH_ADS_503_MESSAGE,
   apiGet,
   apiWrite,
   buildAppStoreUrl,
@@ -19,6 +19,7 @@ import {
   getChange,
   getIconUrl,
   getNumberDelta,
+  keywordSkipMessage,
   roundTo,
   toActionableErrorMessage,
 } from "./app-helpers";
@@ -33,6 +34,7 @@ import { useLatestRead } from "./hooks/use-latest-read";
 import { useStatusPoll } from "./hooks/use-status-poll";
 import { sanitizeKeywords } from "../domain/keywords/policy";
 import { useAuthFlow } from "./hooks/use-auth-flow";
+import { useKeywordActions } from "./hooks/use-keyword-actions";
 import { usePrimaryAppSetupFlow } from "./hooks/use-primary-app-setup-flow";
 import { useAddAppSearch } from "./hooks/use-add-app-search";
 import { StatusBanners } from "./components/status-banners";
@@ -50,8 +52,6 @@ import {
   DASHBOARD_FILTER_OPTIONS,
   DASHBOARD_RANK_OPEN_ENDED_LABEL,
 } from "./filter-constants";
-
-const SEARCH_ADS_503_MESSAGE = "Apple Search Ads returned HTTP 503.";
 
 type AppKind = "owned" | "research";
 
@@ -141,10 +141,6 @@ function getKeywordMutationSelection(
   };
 }
 
-function keywordSkipMessage(count?: number): string {
-  return count ? ` Skipped ${count} keyword${count === 1 ? "" : "s"} whose association changed.` : "";
-}
-
 type KeywordActionMenuState = {
   x: number;
   y: number;
@@ -178,21 +174,6 @@ type DeleteConfirmMenuState =
       appName: string;
     };
 
-type AddKeywordsRequestContext = {
-  appId: string;
-  instanceId?: string;
-  country: string;
-  keywords: string[];
-  inputKeywords: string[];
-  removalIds?: Record<string, string | null>;
-};
-type RetryFailedRequestContext = {
-  appId: string;
-  instanceId?: string;
-  country: string;
-  failedCount: number;
-  retryResumeId?: string;
-};
 type ForceRefreshRequestContext = {
   appId: string;
   instanceId?: string;
@@ -200,10 +181,6 @@ type ForceRefreshRequestContext = {
   keywords: string[];
   associationIds?: AssociationIds;
 };
-type PendingKeywordAuthResume =
-  | ({ kind: "add-keywords" } & AddKeywordsRequestContext)
-  | ({ kind: "retry-failed" } & RetryFailedRequestContext)
-  | { kind: "force-refresh"; context: ForceRefreshRequestContext };
 
 type TopAppRow = AppDoc & {
   rank: number;
@@ -448,10 +425,7 @@ export function App() {
     return window.matchMedia(MOBILE_BREAKPOINT).matches;
   });
   const [isInitialLoad, setIsInitialLoad] = useState(true);
-  const [isAddingKeywords, setIsAddingKeywords] = useState(false);
-  const [isRetryingFailedKeywords, setIsRetryingFailedKeywords] = useState(false);
   const [forceRefreshPhase, setForceRefreshPhase] = useState<"request" | "sign-in" | null>(null);
-  const isForceRefreshingKeywords = forceRefreshPhase === "request";
   const forceRefreshOwner = useRef<ForceRefreshRequestContext | null>(null);
   const [isRestartingStartupRefresh, setIsRestartingStartupRefresh] =
     useState(false);
@@ -501,7 +475,6 @@ export function App() {
   const resumeStartupRefreshAfterAuthRef = useRef<string | null>(null);
   const startupRefreshAuthAttemptKeyRef = useRef<string | null>(null);
   const manualRefreshRunRef = useRef<string | null>(null);
-  const pendingKeywordAuthResumes = useRef<PendingKeywordAuthResume[]>([]);
 
   const appById = useMemo(
     () => new Map(apps.map((app) => [app.id, app])),
@@ -593,26 +566,15 @@ export function App() {
     isStartingAuth,
     isSubmittingAuthPrompt,
     authPendingPrompt,
-    setPendingAddContext,
-    openAuthModalForPendingAdd,
-    openAuthModalForRetryFailed,
-    openAuthModalForForceRefresh,
+    requestKeywordReauthentication,
     requestStartupRefreshReauthentication,
     startReauthentication,
     submitAuthPromptResponse,
-    authCheckLoadingText,
-    isAddKeywordsAuthBusy,
-    isRetryFailedAuthBusy,
-    isForceRefreshAuthBusy,
     authStatusLabel,
     activeAuthContext,
     canStartReauth,
     showReauthButton,
-  } = useAuthFlow({
-    isAddingKeywords,
-    isRetryingFailedKeywords,
-    isForceRefreshingKeywords,
-  });
+  } = useAuthFlow();
   const {
     setupStatusError,
     setupPendingPrompt,
@@ -878,18 +840,6 @@ export function App() {
     }
     resolveManualRefreshFeedback(startupRefreshState);
   }, [resolveManualRefreshFeedback, startupRefreshState]);
-
-  useEffect(() => {
-    if (!errorText || loadingText !== "") return;
-    const timeout = window.setTimeout(() => setErrorText(""), STATUS_MESSAGE_TIMEOUT_MS);
-    return () => window.clearTimeout(timeout);
-  }, [errorText, loadingText]);
-
-  useEffect(() => {
-    if (!successText || loadingText !== "") return;
-    const timeout = window.setTimeout(() => setSuccessText(""), STATUS_MESSAGE_TIMEOUT_MS);
-    return () => window.clearTimeout(timeout);
-  }, [successText, loadingText]);
 
   useEffect(() => {
     if (!manualRefreshFeedback) return;
@@ -1247,12 +1197,18 @@ export function App() {
         }
         return true;
       } catch (error) {
-        if (
-          options.allowAuthResume &&
-          openAuthModalForForceRefresh(error, context.keywords.length)
-        ) {
+        const signIn = options.allowAuthResume ? requestKeywordReauthentication(error) : undefined;
+        if (signIn) {
           awaitingAuth = true;
-          pendingKeywordAuthResumes.current.push({ kind: "force-refresh", context });
+          void signIn.then((succeeded) => {
+            if (succeeded) {
+              void forceRefreshKeywords(context, { allowAuthResume: false });
+            } else {
+              forceRefreshOwner.current = null;
+              setForceRefreshPhase(null);
+              setErrorText(toActionableErrorMessage(error, "Failed to force refresh keywords"));
+            }
+          });
           return false;
         }
         if (openSetupModalForPrimaryAppAccessError(error)) return false;
@@ -1269,7 +1225,7 @@ export function App() {
     [
       isKeywordMutationBlockedByStartupReauth,
       refreshAffectedKeywords,
-      openAuthModalForForceRefresh,
+      requestKeywordReauthentication,
       openSetupModalForPrimaryAppAccessError,
     ]
   );
@@ -1469,70 +1425,33 @@ export function App() {
     void deleteSidebarApp(pendingDelete.appId, pendingDelete.appName, pendingDelete.instanceId);
   }, [deleteConfirmMenu, deleteKeywordsFromApp, deleteSidebarApp]);
 
-  const submitKeywords = useCallback(
-    async (
-      context: AddKeywordsRequestContext,
-      options: { allowAuthResume: boolean } = { allowAuthResume: true }
-    ): Promise<boolean> => {
-      if (options.allowAuthResume && isKeywordMutationBlockedByStartupReauth) {
-        setErrorText("Finish Apple reauthentication before adding or retrying keywords.");
-        return false;
-      }
-      try {
-        setIsAddingKeywords(true);
-        setErrorText("");
-        setSuccessText("");
-        setLoadingText(
-          `Adding ${context.keywords.length} keyword${context.keywords.length === 1 ? "" : "s"}...`
-        );
-        const result = await apiWrite<{ searchAdsUnavailable?: boolean; skippedCount?: number }>(
-          "POST",
-          "/api/aso/keywords",
-          {
-            appId: context.appId, instanceId: context.instanceId, keywords: context.keywords,
-            country: context.country, removalIds: context.removalIds,
-          }
-        );
-        setAddInput((current) => {
-          const currentKeywords = sanitizeKeywords(current.split(","));
-          return areKeywordListsEqual(currentKeywords, context.inputKeywords) ? "" : current;
-        });
-        setSuccessText(keywordSkipMessage(result?.skippedCount).trim());
-        if (result?.searchAdsUnavailable) {
-          setErrorText(`${SEARCH_ADS_503_MESSAGE} Try again later with Refresh failed keywords.`);
-        }
-        setPendingAddContext(null);
-        await refreshAffectedKeywords(context);
-        await loadApps();
-        return true;
-      } catch (error) {
-        if (options.allowAuthResume && openAuthModalForPendingAdd(error, context.keywords)) {
-          pendingKeywordAuthResumes.current.push({
-            kind: "add-keywords",
-            ...context,
-            removalIds: error instanceof DashboardApiError ? error.removalIds ?? context.removalIds : context.removalIds,
-          });
-          return false;
-        }
-        if (openSetupModalForPrimaryAppAccessError(error)) return false;
-        setErrorText(toActionableErrorMessage(error, "Failed to add keywords"));
-        return false;
-      } finally {
-        setIsAddingKeywords(false);
-        setLoadingText("");
-      }
+  const keywordActions = useKeywordActions({
+    requestReauthentication: requestKeywordReauthentication,
+    openSetupForAccessError: openSetupModalForPrimaryAppAccessError,
+    refreshKeywords: refreshAffectedKeywords,
+    reloadApps: loadApps,
+    clearSubmittedInput: (submittedKeywords) => setAddInput((current) => {
+      const currentKeywords = sanitizeKeywords(current.split(","));
+      return areKeywordListsEqual(currentKeywords, submittedKeywords) ? "" : current;
+    }),
+    showFeedback: ({ error = "", success = "" }) => {
+      setErrorText(error);
+      setSuccessText(success);
     },
-    [
-      loadApps,
-      refreshAffectedKeywords,
-      openAuthModalForPendingAdd,
-      openSetupModalForPrimaryAppAccessError,
-      isKeywordMutationBlockedByStartupReauth,
-    ]
-  );
+  });
+  const keywordActionsBlocked =
+    isInitialLoad ||
+    isKeywordMutationBlockedByStartupReauth ||
+    keywordActions.signingIn ||
+    forceRefreshPhase === "sign-in";
 
-  const onAddKeywords = async (event: React.FormEvent) => {
+  const onAddKeywords = (event: React.FormEvent) => {
     event.preventDefault();
+    if (isKeywordMutationBlockedByStartupReauth) {
+      setErrorText("Finish Apple reauthentication before adding or retrying keywords.");
+      return;
+    }
+    if (keywordActionsBlocked || keywordActions.addBusy) return;
     const normalizedKeywords = sanitizeKeywords(addInput.split(","));
 
     if (normalizedKeywords.length === 0) {
@@ -1554,114 +1473,30 @@ export function App() {
       return;
     }
 
-    await submitKeywords({
-      appId: selectedAppId,
-      instanceId: selectedAppInstanceId,
-      country: DEFAULT_ASO_COUNTRY,
-      keywords: kwsToAdd,
-      inputKeywords: normalizedKeywords,
+    void keywordActions.submit({
+      kind: "add",
+      target: {
+        appId: selectedAppId,
+        instanceId: selectedAppInstanceId,
+        country: DEFAULT_ASO_COUNTRY,
+        keywords: kwsToAdd,
+        inputKeywords: normalizedKeywords,
+      },
     });
   };
 
-  const retryFailedKeywords = useCallback(
-    async (
-      context: RetryFailedRequestContext,
-      options: { allowAuthResume: boolean } = { allowAuthResume: true }
-    ): Promise<boolean> => {
-      if (context.failedCount <= 0) return false;
-      if (options.allowAuthResume && isKeywordMutationBlockedByStartupReauth) {
-        setErrorText("Finish Apple reauthentication before adding or retrying keywords.");
-        return false;
-      }
-      try {
-        setIsRetryingFailedKeywords(true);
-        setErrorText("");
-        setSuccessText("");
-        setLoadingText(
-          `Retrying ${context.failedCount} failed keyword${context.failedCount === 1 ? "" : "s"}...`
-        );
-        const result = await apiWrite<{
-          retriedCount: number;
-          succeededCount: number;
-          failedCount: number;
-          skippedCount?: number;
-          searchAdsUnavailable?: boolean;
-        }>("POST", "/api/aso/keywords/retry-failed", {
-          appId: context.appId,
-          instanceId: context.instanceId,
-          country: context.country,
-          retryResumeId: context.retryResumeId,
-        });
-        await refreshAffectedKeywords(context);
-        const retriedLabel = `Retried ${result.retriedCount} failed keyword${result.retriedCount === 1 ? "" : "s"}`;
-        const skipped = result.skippedCount
-          ? ` Skipped ${result.skippedCount} keyword${result.skippedCount === 1 ? "" : "s"} that changed or already recovered.`
-          : "";
-        if (result.retriedCount === 0) {
-          setSuccessText("The keyword list has been refreshed.");
-        } else if (result.failedCount === 0) {
-          setSuccessText(`${retriedLabel}: ${result.succeededCount} succeeded.${skipped}`);
-        } else if (result.searchAdsUnavailable) {
-          setErrorText(
-            `${retriedLabel}: ${result.succeededCount} succeeded, ${result.failedCount} still failed.${skipped} ${SEARCH_ADS_503_MESSAGE} Try again later.`
-          );
-        } else if (result.succeededCount === 0) {
-          setErrorText(`${retriedLabel}: none succeeded, ${result.failedCount} still failed.${skipped}`);
-        } else {
-          setSuccessText(
-            `${retriedLabel}: ${result.succeededCount} succeeded, ${result.failedCount} still failed.${skipped}`
-          );
-        }
-        return true;
-      } catch (error) {
-        if (options.allowAuthResume && openAuthModalForRetryFailed(error, context.failedCount)) {
-          pendingKeywordAuthResumes.current.push({
-            kind: "retry-failed",
-            ...context,
-            retryResumeId: error instanceof DashboardApiError ? error.retryResumeId : undefined,
-          });
-          return false;
-        }
-        if (openSetupModalForPrimaryAppAccessError(error)) return false;
-        setErrorText(toActionableErrorMessage(error, "Failed to retry failed keywords"));
-        return false;
-      } finally {
-        setIsRetryingFailedKeywords(false);
-        setLoadingText("");
-      }
-    },
-    [
-      refreshAffectedKeywords,
-      openAuthModalForRetryFailed,
-      openSetupModalForPrimaryAppAccessError,
-      isKeywordMutationBlockedByStartupReauth,
-    ]
-  );
-
-  const onRetryFailedKeywords = useCallback(async () => {
-    await retryFailedKeywords({
-      appId: selectedAppId,
-      instanceId: selectedAppInstanceId,
-      country: DEFAULT_ASO_COUNTRY,
-      failedCount: failedKeywordCount,
+  const onRetryFailedKeywords = () => {
+    if (keywordActionsBlocked || keywordActions.retryBusy || failedKeywordCount <= 0) return;
+    void keywordActions.submit({
+      kind: "retry",
+      target: {
+        appId: selectedAppId,
+        instanceId: selectedAppInstanceId,
+        country: DEFAULT_ASO_COUNTRY,
+        failedCount: failedKeywordCount,
+      },
     });
-  }, [failedKeywordCount, retryFailedKeywords, selectedAppId, selectedAppInstanceId]);
-
-  useEffect(() => {
-    if (authStatus !== "succeeded" || pendingKeywordAuthResumes.current.length === 0) return;
-    const pending = pendingKeywordAuthResumes.current.splice(0);
-    void (async () => {
-      for (const resume of pending) {
-        if (resume.kind === "add-keywords") {
-          await submitKeywords(resume, { allowAuthResume: false });
-        } else if (resume.kind === "retry-failed") {
-          await retryFailedKeywords(resume, { allowAuthResume: false });
-        } else {
-          await forceRefreshKeywords(resume.context, { allowAuthResume: false });
-        }
-      }
-    })();
-  }, [authStatus, forceRefreshKeywords, retryFailedKeywords, submitKeywords]);
+  };
 
   useEffect(() => {
     if (authStatus !== "succeeded") return;
@@ -2173,20 +2008,38 @@ export function App() {
     );
   };
 
-  const effectiveLoadingText = loadingText || (isInitialLoad ? "Loading dashboard..." : authCheckLoadingText);
+  const forceRefreshSignInCount = forceRefreshPhase === "sign-in"
+    ? forceRefreshOwner.current?.keywords.length ?? 0
+    : 0;
+  const authCheckLoadingText = authModalOpen ? "" : keywordActions.signInProgress || (
+    forceRefreshSignInCount > 0
+      ? `Checking Apple session for ${forceRefreshSignInCount} keyword${forceRefreshSignInCount === 1 ? "" : "s"}...`
+      : ""
+  );
+  const effectiveLoadingText = keywordActions.requestProgress || loadingText || (
+    isInitialLoad ? "Loading dashboard..." : authCheckLoadingText
+  );
   const showLoading = effectiveLoadingText !== "";
   const isColdStart = isInitialLoad;
   const isAnyAppMutationInFlight = isAddingApp;
-  const isAddKeywordsBusy = isAddingKeywords || isAddKeywordsAuthBusy;
-  const isRetryFailedBusy = isRetryingFailedKeywords || isRetryFailedAuthBusy;
-  const isKeywordAuthBusy =
-    isAddKeywordsAuthBusy || isRetryFailedAuthBusy || isForceRefreshAuthBusy;
   const showAddKeywordsOnboardingHighlight = !hasAnyAddedKeyword;
   const showAddAppOnboardingHighlight = !hasAnyAddedNonDefaultApp;
   const showError = !showLoading && errorText !== "";
   const showSuccess = !showLoading && !showError && successText !== "";
+  useEffect(() => {
+    if (!errorText || showLoading) return;
+    const timeout = window.setTimeout(() => setErrorText(""), STATUS_MESSAGE_TIMEOUT_MS);
+    return () => window.clearTimeout(timeout);
+  }, [errorText, showLoading]);
+
+  useEffect(() => {
+    if (!successText || showLoading) return;
+    const timeout = window.setTimeout(() => setSuccessText(""), STATUS_MESSAGE_TIMEOUT_MS);
+    return () => window.clearTimeout(timeout);
+  }, [successText, showLoading]);
+
   const addButtonLabel = isCompactLayout ? "Add" : "Add Keywords";
-  const retryFailedButtonLabel = isRetryingFailedKeywords
+  const retryFailedButtonLabel = keywordActions.retryRunning
     ? "Refreshing failed keywords"
     : `Refresh failed keywords (${failedKeywordCount})`;
   const isRefreshRunning = startupRefreshState?.status === "running";
@@ -2581,15 +2434,11 @@ export function App() {
             <Button
               id="add-submit"
               type="submit"
-              disabled={
-                isAddKeywordsBusy ||
-                (isKeywordAuthBusy && !isAddKeywordsAuthBusy) ||
-                isColdStart ||
-                isKeywordMutationBlockedByStartupReauth
-              }
+              aria-label={addButtonLabel}
+              disabled={keywordActionsBlocked || keywordActions.addBusy}
             >
-              <span className={`add-submit-label ${isAddKeywordsBusy ? "is-loading" : ""}`}>{addButtonLabel}</span>
-              <span className={`button-loading-spinner ${isAddKeywordsBusy ? "visible" : ""}`} aria-hidden="true" />
+              <span className={`add-submit-label ${keywordActions.addBusy ? "is-loading" : ""}`}>{addButtonLabel}</span>
+              <span className={`button-loading-spinner ${keywordActions.addBusy ? "visible" : ""}`} aria-hidden="true" />
             </Button>
             {failedKeywordCount > 0 ? (
               <Button
@@ -2597,15 +2446,8 @@ export function App() {
                 className="retry-failed-button"
                 type="button"
                 variant="ghost"
-                disabled={
-                  isRetryFailedBusy ||
-                  (isKeywordAuthBusy && !isRetryFailedAuthBusy) ||
-                  isColdStart ||
-                  isKeywordMutationBlockedByStartupReauth
-                }
-                onClick={() => {
-                  void onRetryFailedKeywords();
-                }}
+                disabled={keywordActionsBlocked || keywordActions.retryBusy}
+                onClick={onRetryFailedKeywords}
               >
                 {retryFailedButtonLabel}
               </Button>

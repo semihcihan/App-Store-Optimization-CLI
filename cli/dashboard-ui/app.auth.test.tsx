@@ -257,15 +257,23 @@ describe("dashboard auth modal UI flow", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("auto-retries the keyword add once after auth succeeds", async () => {
-    let keywordPostCount = 0;
+  it.each([
+    { draft: " TERM ", afterResume: "" },
+    { draft: "different term", afterResume: "different term" },
+  ])("auto-retries the original add after sign-in with draft '$draft'", async ({ draft, afterResume }) => {
+    const addBodies: unknown[] = [];
     let authStartCount = 0;
+    let completeAuth!: (response: Response) => void;
+    const pendingAuth = new Promise<Response>((resolve) => { completeAuth = resolve; });
     const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = (init?.method ?? "GET").toUpperCase();
 
       if (method === "GET" && url === "/api/apps") {
-        return jsonResponse({ status: 200, body: { success: true, data: [] } });
+        return jsonResponse({ status: 200, body: { success: true, data: [
+          { id: "research", name: "Research", kind: "research", instanceId: "original-app" },
+          { id: "research:other", name: "Other App", kind: "research", instanceId: "other-app" },
+        ] } });
       }
       if (method === "GET" && url.startsWith("/api/aso/keywords?")) {
         return jsonResponse({
@@ -295,14 +303,15 @@ describe("dashboard auth modal UI flow", () => {
         });
       }
       if (method === "POST" && url === "/api/aso/keywords") {
-        keywordPostCount += 1;
-        if (keywordPostCount === 1) {
+        addBodies.push(JSON.parse(String(init?.body)));
+        if (addBodies.length === 1) {
           return jsonResponse({
             status: 401,
             body: {
               success: false,
               errorCode: "AUTH_REQUIRED",
               error: "Auth required",
+              removalIds: { term: "original-deletion" },
             },
           });
         }
@@ -325,6 +334,7 @@ describe("dashboard auth modal UI flow", () => {
             success: true,
             data: {
               status: "in_progress",
+              operationId: "add-sign-in",
               updatedAt: "2026-03-07T00:00:00.000Z",
               lastError: null,
               requiresTerminalAction: false,
@@ -334,19 +344,7 @@ describe("dashboard auth modal UI flow", () => {
         });
       }
       if (method === "GET" && url === "/api/aso/auth/status") {
-        return jsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: {
-              status: "succeeded",
-              updatedAt: "2026-03-07T00:00:02.000Z",
-              lastError: null,
-              requiresTerminalAction: false,
-              canPrompt: true,
-            },
-          },
-        });
+        return pendingAuth;
       }
 
       throw new Error(`Unhandled fetch: ${method} ${url}`);
@@ -359,12 +357,24 @@ describe("dashboard auth modal UI flow", () => {
     fireEvent.change(input, { target: { value: "term" } });
     fireEvent.click(screen.getByRole("button", { name: "Add Keywords" }));
 
-    await waitFor(() => expect(keywordPostCount).toBe(2));
-    expect(authStartCount).toBe(1);
-    expect(input).toHaveValue("");
+    expect(await screen.findByText("Checking Apple session for 1 keyword...")).toBeVisible();
+    const otherApp = await screen.findByRole("tab", { name: /Other App/ });
+    fireEvent.click(otherApp);
+    fireEvent.change(input, { target: { value: draft } });
+    fireEvent.submit(input.closest("form")!);
+    expect(addBodies).toHaveLength(1);
+
+    completeAuth(jsonResponse({ status: 200, body: { success: true, data: {
+      status: "succeeded", operationId: "add-sign-in", canPrompt: true, pendingPrompt: null,
+    } } }));
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Add Keywords" })).not.toBeDisabled()
+      expect(screen.getByRole("button", { name: "Add Keywords" })).toBeEnabled()
     );
+    const submitted = { appId: "research", instanceId: "original-app", country: "US", keywords: ["term"] };
+    expect(addBodies).toEqual([submitted, { ...submitted, removalIds: { term: "original-deletion" } }]);
+    expect(authStartCount).toBe(1);
+    expect(otherApp).toHaveAttribute("aria-selected", "true");
+    expect(input).toHaveValue(afterResume);
   });
 
   it("leaves manual retry fallback when the resumed keyword add still needs auth", async () => {

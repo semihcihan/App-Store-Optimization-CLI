@@ -1248,6 +1248,88 @@ describe("dashboard app behaviors", () => {
     expect(submit).toBeEnabled();
   });
 
+  it.each(["Retry", "Add"])(
+    "keeps the pending keyword action's progress when %s finishes first",
+    async (firstToFinish) => {
+      const failedKeyword = "failed keyword";
+      const newKeyword = "new keyword";
+      const keywords: Array<{ keyword: string; keywordStatus: "failed" | "ok"; difficultyScore: number | null }> = [
+        { keyword: failedKeyword, keywordStatus: "failed", difficultyScore: null },
+      ];
+      const baseFetch = buildFetchMock({
+        apps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
+        keywordsByAppId: { [DEFAULT_RESEARCH_APP_ID]: keywords },
+      });
+      const add = deferredResponse();
+      const retry = deferredResponse();
+      const addRequest = jest.fn(() => add.response);
+      const retryRequest = jest.fn(() => retry.response);
+      global.fetch = (input, init) => {
+        if (init?.method === "POST") {
+          if (String(input) === "/api/aso/keywords") return addRequest();
+          if (String(input) === "/api/aso/keywords/retry-failed") return retryRequest();
+        }
+        return baseFetch(input, init);
+      };
+
+      render(<App />);
+      const retryButtonName = /^Refresh(?:ing)? failed keywords/;
+      const retryButton = await screen.findByRole("button", { name: retryButtonName });
+      const input = screen.getByPlaceholderText("Add keywords (comma-separated)");
+      const addButton = screen.getByRole("button", { name: "Add Keywords" });
+      const addProgress = "Adding 1 keyword...";
+      const retryProgress = "Retrying 1 failed keyword...";
+      fireEvent.change(input, { target: { value: newKeyword } });
+      fireEvent.click(addButton);
+      expect(screen.getByText(addProgress)).toBeVisible();
+      fireEvent.click(retryButton);
+      expect(addRequest).toHaveBeenCalledTimes(1);
+      expect(retryRequest).toHaveBeenCalledTimes(1);
+
+      const finishAdd = () => act(async () => {
+        keywords.push({ keyword: newKeyword, keywordStatus: "ok", difficultyScore: 20 });
+        add.finish(jsonResponse(201, {
+          success: true,
+          data: { cachedCount: 1, pendingCount: 0, failedCount: 0 },
+        }));
+      });
+      const finishRetry = () => act(async () => {
+        keywords[0] = { keyword: failedKeyword, keywordStatus: "ok", difficultyScore: 30 };
+        retry.finish(jsonResponse(200, {
+          success: true,
+          data: { retriedCount: 1, succeededCount: 1, failedCount: 0 },
+        }));
+      });
+
+      if (firstToFinish === "Retry") {
+        await finishRetry();
+        expect(screen.queryByRole("button", { name: retryButtonName })).not.toBeInTheDocument();
+        expect(addButton).toBeDisabled();
+        fireEvent.click(addButton);
+        expect(addRequest).toHaveBeenCalledTimes(1);
+        expect(screen.queryByText(addProgress)).toBeVisible();
+        await finishAdd();
+      } else {
+        await finishAdd();
+        expect(addButton).toBeEnabled();
+        const pendingRetryButton = screen.getByRole("button", { name: retryButtonName });
+        expect(pendingRetryButton).toBeDisabled();
+        fireEvent.click(pendingRetryButton);
+        expect(retryRequest).toHaveBeenCalledTimes(1);
+        expect(screen.queryByText(retryProgress)).toBeVisible();
+        await finishRetry();
+      }
+
+      expect(screen.queryByText(addProgress)).not.toBeInTheDocument();
+      expect(screen.queryByText(retryProgress)).not.toBeInTheDocument();
+      expect(input).toHaveValue("");
+      expect(addButton).toBeEnabled();
+      expect(screen.queryByRole("button", { name: retryButtonName })).not.toBeInTheDocument();
+      expect(screen.getByText(newKeyword)).toBeVisible();
+      expect(screen.getByText("Retried 1 failed keyword: 1 succeeded.")).toBeVisible();
+    }
+  );
+
   it("shows page activity and discards a superseded page error", async () => {
     const baseFetch = buildFetchMock({
       apps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],

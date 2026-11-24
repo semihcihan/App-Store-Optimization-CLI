@@ -46,6 +46,11 @@ export type TopAppRow = AppDoc & {
 };
 
 export const DEFAULT_ASO_COUNTRY = DOMAIN_DEFAULT_ASO_COUNTRY;
+export const SEARCH_ADS_503_MESSAGE = "Apple Search Ads returned HTTP 503.";
+
+export function keywordSkipMessage(count?: number): string {
+  return count ? ` Skipped ${count} keyword${count === 1 ? "" : "s"} whose association changed.` : "";
+}
 
 export const APP_STORE_ICON_IMAGE_URL =
   "https://support.apple.com/content/dam/edam/applecare/images/en_US/psp_content/content-block-sm-appstore-icon_2x.png";
