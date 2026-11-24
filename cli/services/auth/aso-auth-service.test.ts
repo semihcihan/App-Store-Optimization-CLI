@@ -652,6 +652,7 @@ describe("aso-auth-service session reuse and keychain flow", () => {
   const originalStdoutTTY = process.stdout.isTTY;
 
   beforeEach(() => {
+    jest.spyOn(asoCookieStoreService, "loadSession").mockResolvedValue(null);
     Object.defineProperty(process.stdin, "isTTY", {
       configurable: true,
       value: true,
@@ -688,18 +689,21 @@ describe("aso-auth-service session reuse and keychain flow", () => {
         appleId: "user@example.com",
         password: "pw",
       });
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([
-      {
-        name: "appads",
-        value: "1",
-        domain: "app.searchads.apple.com",
-        path: "/",
-        expires: -1,
-        httpOnly: true,
-        secure: true,
-      },
-    ]);
-    jest.spyOn(asoCookieStoreService, "saveCookies").mockResolvedValue(undefined);
+    jest.spyOn(asoCookieStoreService, "loadSession").mockResolvedValue({
+      version: "fixture",
+      cookies: [
+        {
+          name: "appads",
+          value: "1",
+          domain: "app.searchads.apple.com",
+          path: "/",
+          expires: -1,
+          httpOnly: true,
+          secure: true,
+        },
+      ],
+    });
+    jest.spyOn(asoCookieStoreService, "saveCookiesIfCurrent").mockResolvedValue(true);
 
     const cookieHeader = await service.reAuthenticate();
     expect(cookieHeader).toContain("appads=1");

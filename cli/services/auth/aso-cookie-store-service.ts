@@ -1,5 +1,7 @@
 import fs from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import Database from "better-sqlite3";
 import os from "os";
 import path from "path";
 
@@ -17,6 +19,11 @@ export interface StoredCookie {
 interface CookieStorePayload {
   cookies: StoredCookie[];
   updatedAt: string;
+  version: string;
+}
+
+function cookieFileVersion(content: string): string {
+  return createHash("sha256").update(content).digest("hex");
 }
 
 function isExpiredCookie(cookie: StoredCookie, nowSeconds: number): boolean {
@@ -36,45 +43,91 @@ export class AsoCookieStoreService {
   );
 
   async loadCookies(): Promise<StoredCookie[]> {
+    return (await this.loadSession())?.cookies ?? [];
+  }
+
+  async loadSession(): Promise<{
+    cookies: StoredCookie[];
+    version: string;
+  } | null> {
     try {
-      const payload = JSON.parse(
-        await fs.readFile(this.cookiePath, "utf8")
-      ) as CookieStorePayload;
-      if (!Array.isArray(payload.cookies)) {
-        return [];
-      }
-      return pruneExpiredCookies(payload.cookies);
+      const content = await fs.readFile(this.cookiePath, "utf8");
+      const payload = JSON.parse(content) as CookieStorePayload | null;
+      if (!Array.isArray(payload?.cookies)) return null;
+      return {
+        cookies: pruneExpiredCookies(payload.cookies),
+        version: cookieFileVersion(content),
+      };
     } catch {
-      return [];
+      return null;
     }
   }
 
   async saveCookies(cookies: StoredCookie[]): Promise<void> {
+    await this.publishCookies(cookies);
+  }
+
+  saveCookiesIfCurrent(cookies: StoredCookie[], version: string): Promise<boolean> {
+    return this.publishCookies(cookies, version);
+  }
+
+  private async withWriteLock<T>(write: () => Promise<T>): Promise<T> {
+    // All processes sharing the cookie file use the same crash-released SQLite lock.
+    const lock = new Database(`${this.cookiePath}.lock`, { timeout: 0 });
+    const deadline = performance.now() + 5_000;
+    try {
+      while (true) {
+        try {
+          lock.exec("BEGIN IMMEDIATE");
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException)?.code;
+          if (!code?.startsWith("SQLITE_BUSY") || performance.now() >= deadline) {
+            throw error;
+          }
+          await delay(25);
+        }
+      }
+      return await write();
+    } finally {
+      lock.close();
+    }
+  }
+
+  private async publishCookies(
+    cookies: StoredCookie[],
+    expectedVersion?: string
+  ): Promise<boolean> {
     const dir = path.dirname(this.cookiePath);
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-    const sanitizedCookies = pruneExpiredCookies(cookies);
     const payload: CookieStorePayload = {
-      cookies: sanitizedCookies,
+      cookies: pruneExpiredCookies(cookies),
       updatedAt: new Date().toISOString(),
+      version: randomUUID(),
     };
-    // Independent writers each publish a complete session with an atomic rename.
-    const tempPath = `${this.cookiePath}.${randomUUID()}.tmp`;
+    const tempPath = `${this.cookiePath}.${payload.version}.tmp`;
     try {
       await fs.writeFile(tempPath, JSON.stringify(payload, null, 2), {
         encoding: "utf8",
         flag: "wx",
         mode: 0o600,
       });
-      await fs.rename(tempPath, this.cookiePath);
-    } catch (error) {
+      return await this.withWriteLock(async () => {
+        if (expectedVersion !== undefined) {
+          const current = await this.loadSession();
+          if (current?.version !== expectedVersion) return false;
+        }
+        await fs.rename(tempPath, this.cookiePath);
+        return true;
+      });
+    } finally {
       await fs.rm(tempPath, { force: true }).catch(() => {});
-      throw error;
     }
   }
 
   async clearCookies(): Promise<void> {
     try {
-      await fs.unlink(this.cookiePath);
+      await this.withWriteLock(() => fs.unlink(this.cookiePath));
     } catch {
       return;
     }

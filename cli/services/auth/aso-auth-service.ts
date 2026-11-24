@@ -1900,35 +1900,16 @@ export class AsoAuthEngine {
 
 export class AsoAuthService {
   private savedSessionRefresh: Promise<CookieJar | null> | null = null;
-  private sessionVersion = 0;
-  private sessionWrite = Promise.resolve();
 
-  private publishSession(
-    cookies: StoredCookie[],
-    expectedVersion?: number
-  ): Promise<boolean> {
-    const write = this.sessionWrite.then(async () => {
-      // The queue keeps the version check and cookie save together.
-      if (
-        expectedVersion !== undefined && expectedVersion !== this.sessionVersion
-      ) {
-        return false;
-      }
-      await asoCookieStoreService.saveCookies(cookies);
-      this.sessionVersion += 1;
-      return true;
-    });
-    this.sessionWrite = write.then(() => undefined, () => undefined);
-    return write;
-  }
+  constructor(private readonly cookieStore = asoCookieStoreService) {}
 
   async getCookieHeader(targetUrl = APPLE_SEARCH_ADS_URL): Promise<string> {
-    const jar = new CookieJar(await asoCookieStoreService.loadCookies());
+    const jar = new CookieJar(await this.cookieStore.loadCookies());
     return jar.toCookieHeaderFor(targetUrl);
   }
 
   async isAppAdsSignInRequired(): Promise<boolean> {
-    const jar = new CookieJar(await asoCookieStoreService.loadCookies());
+    const jar = new CookieJar(await this.cookieStore.loadCookies());
     try {
       const response = await new AsoAuthHttpClient(jar).request({
         method: "get",
@@ -1959,19 +1940,20 @@ export class AsoAuthService {
   }
 
   private async reuseSavedAppAdsSession(spinner?: Ora, signal?: AbortSignal): Promise<CookieJar | null> {
-    const sessionVersion = this.sessionVersion;
-    const existingCookies = await asoCookieStoreService.loadCookies();
-    if (existingCookies.length === 0) return null;
+    const session = await this.cookieStore.loadSession();
+    if (!session?.cookies.length) return null;
 
-    const jar = new CookieJar(existingCookies);
+    const jar = new CookieJar(session.cookies);
     const engine = new AsoAuthEngine(new AsoAuthHttpClient(jar), ASO_ENV.authMode, spinner);
     if (spinner) spinner.text = "Checking existing Apple session...";
     try {
       await engine.establishAppAdsSession(undefined, signal ? { maxAttempts: 1, signal } : undefined);
       if (spinner) spinner.text = "Saving refreshed Apple session...";
       const storedCookies = jar.toStoredCookies();
-      if (!(await this.publishSession(storedCookies, sessionVersion))) {
-        return new CookieJar(await asoCookieStoreService.loadCookies());
+      if (
+        !(await this.cookieStore.saveCookiesIfCurrent(storedCookies, session.version))
+      ) {
+        return new CookieJar(await this.cookieStore.loadCookies());
       }
       logger.debug(`[aso-auth] Reused existing session with ${storedCookies.length} cookies`);
       return jar;
@@ -2008,7 +1990,7 @@ export class AsoAuthService {
       const authenticateWith = async (
         credentials: AppleLoginCredentials
       ): Promise<string> => {
-        const jar = new CookieJar(await asoCookieStoreService.loadCookies());
+        const jar = new CookieJar(await this.cookieStore.loadCookies());
         const client = new AsoAuthHttpClient(jar);
         const mode: AsoAuthMode = authMode;
         const engine = new AsoAuthEngine(
@@ -2022,7 +2004,7 @@ export class AsoAuthService {
 
         spinner.text = "Saving refreshed Apple session...";
         const storedCookies = jar.toStoredCookies();
-        await this.publishSession(storedCookies);
+        await this.cookieStore.saveCookies(storedCookies);
         logger.debug(
           `[aso-auth] Saved ${storedCookies.length} cookies using mode=${mode}`
         );

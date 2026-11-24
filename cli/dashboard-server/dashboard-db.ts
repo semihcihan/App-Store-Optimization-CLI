@@ -44,7 +44,12 @@ class DashboardDbLane {
       return;
     }
     const hasCapacity = this.hasCapacity(task);
-    if (!hasCapacity && task.request.name !== "persistPendingEnrichmentFailures") {
+    const { name } = task.request;
+    if (
+      !hasCapacity &&
+      name !== "persistPendingEnrichmentFailures" &&
+      name !== "persistAppleRetryCooldown"
+    ) {
       task.reject(
         Object.assign(new Error("Dashboard database queue is full."), {
           code: "DASHBOARD_DB_BUSY",
@@ -83,7 +88,6 @@ class DashboardDbLane {
   }
 
   private admitWaitingTasks(): void {
-    // These writes belong to adds that the dashboard has already accepted.
     while (this.waitingForCapacity.length > 0 && this.hasCapacity(this.waitingForCapacity[0])) {
       this.insert(this.waitingForCapacity.shift()!);
     }
@@ -149,8 +153,13 @@ class DashboardDbLane {
     const task = this.active;
     this.active = undefined;
     if (task) {
+      const { request } = task;
+      const retryBusyWrite =
+        request.name === "persistPendingEnrichmentFailures" ||
+        (request.name === "persistAppleRetryCooldown" &&
+          request.args[1].retryAt > Date.now());
       if (response.ok) task.resolve(response.result);
-      else if (task.request.name === "persistPendingEnrichmentFailures" && isDashboardDbBusyError(response)) {
+      else if (retryBusyWrite && isDashboardDbBusyError(response)) {
         // Requeue after the lock wait so other writes get a turn.
         setTimeout(() => this.enqueue(task), RECOVERY_RETRY_DELAY_MS);
       } else {

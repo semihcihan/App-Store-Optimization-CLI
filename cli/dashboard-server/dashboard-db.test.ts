@@ -6,10 +6,12 @@ import { createAppKeywords, listByApp } from "../db/app-keywords";
 import { insertAppKeywordPositionHistoryPoints, listAppKeywordPositionHistory } from "../db/app-keyword-position-history";
 import { listKeywordFailuresForApp } from "../db/aso-keyword-failures";
 import { getKeyword } from "../db/aso-keywords";
+import { getMetadataValue } from "../db/metadata";
 import { getOwnedAppById, upsertOwnedApps, updateOwnedAppSnapshots } from "../db/owned-apps";
 import { closeDbForTests, getDb } from "../db/store";
 import { keywordPipelineService } from "../services/keywords/keyword-pipeline-service";
 import { keywordWriteRepository } from "../services/keywords/keyword-write-repository";
+import { getAppleRetryCooldown, recordAppleRetryAfter } from "../services/runtime/apple-retry-cooldown";
 import { runDashboardDbTask, withDashboardDbWrites } from "./dashboard-db";
 import { executeDashboardDbTask, type DashboardDbRequest } from "./dashboard-db-tasks";
 import { readKeywordPage } from "./keyword-page";
@@ -245,6 +247,53 @@ it("preserves foreground priority and recovers accepted keywords when the writer
     closeDbForTests();
     if (previousPath === undefined) delete process.env.ASO_DB_PATH;
     else process.env.ASO_DB_PATH = previousPath;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it("enforces Apple Retry-After before a full writer queue can persist it", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "aso-retry-queue-"));
+  jest.replaceProperty(process, "env", { ...process.env, ASO_DB_PATH: join(directory, "test.sqlite") });
+  jest.useFakeTimers();
+
+  try {
+    const queued = Array.from({ length: 33 }, () => runDashboardDbTask("setMetadataValue", ["fixture", "queued"]));
+    await expect(runDashboardDbTask("setMetadataValue", ["fixture", "overflow"]))
+      .rejects.toMatchObject({ code: "DASHBOARD_DB_BUSY" });
+    const scope = "auth:app-ads.apple.com";
+    const metadataKey = `apple-retry-until:${scope}`;
+    const cooldown = { statusCode: 429, retryAt: Date.now() + 120_000 };
+
+    const result = withDashboardDbWrites(false, () => recordAppleRetryAfter(scope, 429, { "retry-after": "120" }));
+    expect(getAppleRetryCooldown(scope)).toEqual(cooldown);
+    await expect(result).resolves.toEqual(cooldown);
+    expect(getMetadataValue(metadataKey)).toBeNull();
+
+    for (const _ of queued) {
+      const { worker, request } = postedWrites.shift()!;
+      expect(request.name).toBe("setMetadataValue");
+      worker.emit("message", { ok: true, result: undefined });
+    }
+    await Promise.all(queued);
+
+    const pending = postedWrites.shift()!;
+    expect(pending.request).toMatchObject({ name: "persistAppleRetryCooldown", args: [scope, cooldown] });
+    pending.worker.emit("message", { ok: false, message: "database is locked", code: "SQLITE_BUSY" });
+    expect(getAppleRetryCooldown(scope)).toEqual(cooldown);
+    expect(getMetadataValue(metadataKey)).toBeNull();
+
+    await jest.advanceTimersByTimeAsync(100);
+    const retry = postedWrites.shift()!;
+    expect(retry.request).toEqual(pending.request);
+    const persisted = executeDashboardDbTask(retry.request.name, retry.request.args);
+    retry.worker.emit("message", { ok: true, result: persisted });
+    expect(getMetadataValue(metadataKey)).toBe(JSON.stringify(cooldown));
+    jest.setSystemTime(cooldown.retryAt);
+    expect(getAppleRetryCooldown(scope)).toBeNull();
+  } finally {
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+    closeDbForTests();
     rmSync(directory, { recursive: true, force: true });
   }
 });

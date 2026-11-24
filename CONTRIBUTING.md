@@ -62,6 +62,7 @@ The dashboard has no built-in network authentication. Use a non-loopback bind on
 Runtime files are local under `~/.aso`:
 - `aso-db.sqlite`
 - `aso-cookies.json`
+- `aso-cookies.json.lock` coordinates cookie-file writes across processes.
 - `version-cache.json`
 
 ## Telemetry and privacy

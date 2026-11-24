@@ -1,10 +1,10 @@
 import type { AxiosRequestConfig } from "axios";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closeDbForTests } from "../../db/store";
 import { getAppleRetryCooldown } from "../runtime/apple-retry-cooldown";
-import { asoCookieStoreService, type StoredCookie } from "./aso-cookie-store-service";
+import { AsoCookieStoreService, asoCookieStoreService } from "./aso-cookie-store-service";
 import { asoKeychainService } from "./aso-keychain-service";
 import { AsoAuthEngine, AsoAuthService } from "./aso-auth-service";
 
@@ -39,6 +39,7 @@ describe("Apple auth Retry-After", () => {
     });
     request.mockReset();
     jest.useFakeTimers({ now: Date.UTC(2026, 10, 16) });
+    jest.spyOn(asoCookieStoreService, "loadSession").mockResolvedValue(null);
   });
 
   afterEach(() => {
@@ -82,18 +83,23 @@ describe("Apple auth Retry-After", () => {
   });
 
   it("renews the saved App Ads cookie once for concurrent popularity checks", async () => {
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([
-      {
-        name: "session",
-        value: "original",
-        domain: "app-ads.apple.com",
-        path: "/",
-        expires: -1,
-        httpOnly: true,
-        secure: true,
-      },
-    ]);
-    const save = jest.spyOn(asoCookieStoreService, "saveCookies").mockResolvedValue(undefined);
+    jest.spyOn(asoCookieStoreService, "loadSession").mockResolvedValue({
+      version: "original",
+      cookies: [
+        {
+          name: "session",
+          value: "original",
+          domain: "app-ads.apple.com",
+          path: "/",
+          expires: -1,
+          httpOnly: true,
+          secure: true,
+        },
+      ],
+    });
+    const save = jest
+      .spyOn(asoCookieStoreService, "saveCookiesIfCurrent")
+      .mockResolvedValue(true);
     request
       .mockResolvedValueOnce({ status: 200, headers: {} })
       .mockResolvedValueOnce({
@@ -110,13 +116,17 @@ describe("Apple auth Retry-After", () => {
 
     expect(request).toHaveBeenCalledTimes(2);
     expect(save).toHaveBeenCalledTimes(1);
-    expect(save).toHaveBeenCalledWith([
-      expect.objectContaining({ name: "session", value: "renewed" }),
-    ]);
+    expect(save).toHaveBeenCalledWith(
+      [expect.objectContaining({ name: "session", value: "renewed" })],
+      "original"
+    );
   });
 
-  it("keeps a successful sign-in when an older session renewal finishes later", async () => {
-    let cookies: StoredCookie[] = [
+  it("keeps a sign-in from another writer when an older session renewal finishes later", async () => {
+    jest.spyOn(os, "homedir").mockReturnValue(dbDir);
+    const dashboardStore = new AsoCookieStoreService();
+    const cliStore = new AsoCookieStoreService();
+    await dashboardStore.saveCookies([
       {
         name: "session",
         value: "original",
@@ -126,11 +136,7 @@ describe("Apple auth Retry-After", () => {
         httpOnly: true,
         secure: true,
       },
-    ];
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockImplementation(async () => cookies);
-    const save = jest.spyOn(asoCookieStoreService, "saveCookies").mockImplementation(async (next) => {
-      cookies = next;
-    });
+    ]);
     jest.spyOn(asoKeychainService, "loadCredentials").mockResolvedValue({
       appleId: "user@example.com",
       password: "fixture",
@@ -161,20 +167,20 @@ describe("Apple auth Retry-After", () => {
         status: 200,
         headers: { "set-cookie": ["session=signed-in; Path=/; Secure; HttpOnly"] },
       });
-    const service = new AsoAuthService();
+    const dashboard = new AsoAuthService(dashboardStore);
+    const cli = new AsoAuthService(cliStore);
     const url = "https://app-ads.apple.com/cm/api/v2/keywords/popularities";
 
-    const renewal = service.refreshSavedAppAdsSession(url, "session=original");
+    const renewal = dashboard.refreshSavedAppAdsSession(url, "session=original");
     await renewalStarted;
     try {
-      await expect(service.reAuthenticate()).resolves.toBe("session=signed-in");
+      await expect(cli.reAuthenticate()).resolves.toBe("session=signed-in");
     } finally {
       finishRenewal();
     }
 
     await expect(renewal).resolves.toBe("session=signed-in");
-    await expect(service.getCookieHeader(url)).resolves.toBe("session=signed-in");
-    expect(save).toHaveBeenCalledTimes(1);
+    await expect(dashboard.getCookieHeader(url)).resolves.toBe("session=signed-in");
   });
 
   it("surfaces a SIRP init deadline on the first sign-in attempt", async () => {
@@ -208,17 +214,20 @@ describe("Apple auth Retry-After", () => {
   });
 
   it("records the redirect destination and blocks a later redirect before it is sent", async () => {
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([
-      {
-        name: "session",
-        value: "1",
-        domain: "app-ads.apple.com",
-        path: "/",
-        expires: -1,
-        httpOnly: true,
-        secure: true,
-      },
-    ]);
+    jest.spyOn(asoCookieStoreService, "loadSession").mockResolvedValue({
+      version: "fixture",
+      cookies: [
+        {
+          name: "session",
+          value: "1",
+          domain: "app-ads.apple.com",
+          path: "/",
+          expires: -1,
+          httpOnly: true,
+          secure: true,
+        },
+      ],
+    });
     const destination = "https://app-ads.apple.com/cm/app";
     const reachedDestination = jest.fn();
     request.mockImplementation(async (config) => {
