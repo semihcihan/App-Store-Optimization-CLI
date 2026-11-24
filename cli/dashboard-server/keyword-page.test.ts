@@ -40,17 +40,14 @@ it("returns one page snapshot when another connection edits between statements",
       sortDir: "asc",
       keyword: "%",
     };
-    readKeywordPage(reader, "US", "app-1", query);
     const prepare = reader.prepare.bind(reader);
-    const prepareSpy = jest
-      .spyOn(reader, "prepare")
-      .mockImplementationOnce((sql) => {
-        // A cache hit starts directly with the ordered keys. Commit a separate
-        // write before that query, after the reader has taken its snapshot.
-        expect(sql).toContain("LIMIT ? OFFSET ?");
+    const prepareSpy = jest.spyOn(reader, "prepare").mockImplementation((sql) => {
+      // Commit after the summary count has established the read snapshot.
+      if (sql.includes("SELECT COUNT(*) AS total_count FROM scoped")) {
         edit();
-        return prepare(sql);
-      });
+      }
+      return prepare(sql);
+    });
     const before = readKeywordPage(reader, "US", "app-1", query).data;
     prepareSpy.mockRestore();
     expect(edited).toBe(true);

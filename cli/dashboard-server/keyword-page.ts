@@ -7,7 +7,6 @@ const DEFAULT_MIN_POPULARITY = 0;
 const DEFAULT_MAX_DIFFICULTY = 100;
 const DEFAULT_MIN_RANK = 0;
 const DEFAULT_MAX_RANK = 201;
-const MAX_CACHED_COUNTS = 128;
 
 type KeywordSortKey =
   | "keyword"
@@ -263,41 +262,6 @@ function buildPagedKeywordOrderClause(
   }
 }
 
-type PageCountCache = {
-  version: number;
-  summary: Map<string, KeywordPagedSummaryRow>;
-  filtered: Map<string, number>;
-};
-
-const countCaches = new WeakMap<Database.Database, PageCountCache>();
-
-function cacheForSnapshot(db: Database.Database): PageCountCache | undefined {
-  if (!db.readonly) return;
-  // This pragma is the first statement in the transaction, so the version and
-  // the page SELECTs refer to the same snapshot even if another connection writes.
-  const version = db.pragma("data_version", { simple: true }) as number;
-  const cached = countCaches.get(db);
-  if (cached?.version === version) return cached;
-  const cache = { version, summary: new Map(), filtered: new Map() };
-  countCaches.set(db, cache);
-  return cache;
-}
-
-function cacheCount<T>(
-  cache: Map<string, T> | undefined,
-  key: string,
-  read: () => T
-): T {
-  const cached = cache?.get(key);
-  if (cached !== undefined) return cached;
-  const value = read();
-  if (cache) {
-    if (cache.size >= MAX_CACHED_COUNTS) cache.clear();
-    cache.set(key, value);
-  }
-  return value;
-}
-
 const keywordJoins = (indexed: boolean) => `
   FROM app_keywords AS ak
   LEFT JOIN aso_keywords AS k ${indexed ? "INDEXED BY idx_aso_keywords_dashboard_page" : ""}
@@ -331,7 +295,6 @@ export function readKeywordPage(
   const parsed = parseKeywordPagedQuery(query);
   const where = buildPagedKeywordWhereClause(parsed);
   const orderBy = buildPagedKeywordOrderClause(parsed.sortBy, parsed.sortDir);
-  const appScope = JSON.stringify([country, appId]);
 
   const {
     summary,
@@ -341,42 +304,29 @@ export function readKeywordPage(
     rows,
     associationRows,
   } = db.transaction(() => {
-    const cache = cacheForSnapshot(db);
-    const summary = cacheCount(
-      cache?.summary,
-      appScope,
-      () =>
-        db
-          .prepare(
-            `
-          SELECT COUNT(*) AS total_count,
-                 COUNT(f.stage) AS failed_count,
-                 COUNT(*) FILTER (WHERE f.stage IS NULL AND k.difficulty_score IS NULL) AS pending_count
-          ${keywordJoins(true)}
+    const summary = db
+      .prepare(
         `
-          )
-          .get(country, appId) as KeywordPagedSummaryRow
-    );
-    const filteredTotalCount =
-      where.clause === "1=1"
-        ? Number(summary?.total_count ?? 0)
-        : cacheCount(
-            cache?.filtered,
-            JSON.stringify([appScope, where.clause, where.args]),
-            () => {
-              const result = db
-                .prepare(
-                  `
-            ${scopedSql}
-            SELECT COUNT(*) AS total_count FROM scoped WHERE ${where.clause}
+        SELECT COUNT(*) AS total_count,
+               COUNT(f.stage) AS failed_count,
+               COUNT(*) FILTER (WHERE f.stage IS NULL AND k.difficulty_score IS NULL) AS pending_count
+        ${keywordJoins(true)}
+      `
+      )
+      .get(country, appId) as KeywordPagedSummaryRow;
+
+    let filteredTotalCount = summary.total_count;
+    if (where.clause !== "1=1") {
+      const filtered = db
+        .prepare(
           `
-                )
-                .get(country, appId, ...where.args) as
-                | { total_count: number }
-                | undefined;
-              return Number(result?.total_count ?? 0);
-            }
-          );
+          ${scopedSql}
+          SELECT COUNT(*) AS total_count FROM scoped WHERE ${where.clause}
+        `
+        )
+        .get(country, appId, ...where.args) as { total_count: number };
+      filteredTotalCount = filtered.total_count;
+    }
 
     const totalPages = Math.max(
       1,
@@ -553,9 +503,9 @@ export function readKeywordPage(
       totalPages,
       hasPrevPage: page > 1,
       hasNextPage: page < totalPages,
-      associatedCount: Number(summary?.total_count ?? 0),
-      failedCount: Number(summary?.failed_count ?? 0),
-      pendingCount: Number(summary?.pending_count ?? 0),
+      associatedCount: summary.total_count,
+      failedCount: summary.failed_count,
+      pendingCount: summary.pending_count,
     },
   };
 }

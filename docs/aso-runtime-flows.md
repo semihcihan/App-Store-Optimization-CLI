@@ -179,7 +179,7 @@ The dashboard server runs one selected force-refresh request at a time. An overl
 
 ## Dashboard database access
 
-- Keyword pages read counts, ordered page keys, and row details in one SQLite snapshot. The page worker reuses counts for the same app, country, and filters while the database version stays the same. This also accounts for writes from other processes using the local database.
+- Each keyword page request counts matching rows and reads the ordered page keys, row details, and associations in one SQLite snapshot.
 - SQLite maintains the current rank on each keyword association when associations or stored rankings change. Existing databases backfill ranks once on upgrade. The page worker reads the stored rank for filtering and sorting, and loads details only for the selected keys.
 - Numbered pages use offsets over the ordered keys, with a deterministic tie-breaker. The dashboard prepares the response JSON after releasing the read snapshot.
 - Startup candidate discovery uses its own read connection. The query returns only the keyword and popularity of eligible rows. The worker holds that selection and hands the server one batch at a time. Page reads can complete during discovery, and both readers can see committed data while a writer waits for a shared SQLite file.
