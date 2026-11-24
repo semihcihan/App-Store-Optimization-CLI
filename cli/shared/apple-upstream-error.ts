@@ -1,4 +1,5 @@
 import axios from "axios";
+import { isDashboardDbBusyError } from "../domain/errors/dashboard-errors";
 import { getErrorBugsnagMetadata } from "../services/telemetry/bugsnag-metadata";
 import {
   isRetryableTransientStatusCode,
@@ -166,7 +167,8 @@ export function normalizeAppleUpstreamError(
   }
 
   const normalizedReasonCode = normalizeReasonCode(reasonCode, defaultReasonCode);
-  const retryable = inferRetryable(statusCode, message, errorCode);
+  const retryable = isDashboardDbBusyError(params.error) ||
+    inferRetryable(statusCode, message, errorCode);
   const retryAt = (params.error as { retryAt?: unknown } | null)?.retryAt;
 
   return {

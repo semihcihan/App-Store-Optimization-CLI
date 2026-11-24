@@ -149,9 +149,31 @@ Three offline Chromium samples on macOS arm64, Node 22.23.2, and Chromium 145.0.
 
 The locked read saw the prior committed snapshot. The note save waited for release and committed to the intended app in every sample. The slowest `/health` response was 5.9 ms during contention, 2.1 ms during browser paging, and 11.7 ms during startup. Chromium recorded zero tasks of 50 ms or longer during the measured browser scenarios. [Benchmark instructions](scripts/README.md#dashboard-performance-baseline)
 
+### SQLite write scheduling after item 13
+
+Failure records for accepted adds now wait in submission order for background queue space. The writer still reserves eight of its 32 pending slots for foreground work and gives queued foreground writes priority. An enrichment failure record that hits a SQLite busy timeout requeues and checks the original app and keyword associations again before writing.
+
+A real-worker check held a second SQLite connection's write lock through a timeout and filled all 32 pending slots. The cached keyword page completed while the lock was held. After release, all queued writes finished and the accepted keyword appeared under **Refresh failed keywords** with a retryable failure. A regression test also verifies that recovery leaves completed keywords and removed associations alone.
+
+Three offline Chromium samples per build used the same 50,000-keyword fixture. The baseline was rerun from `ba753f2` immediately before the item 13 samples. Variable host load limits what these timing differences say about the queue change.
+
+| Measurement | Baseline median | After item 13 median |
+| --- | ---: | ---: |
+| Server bind to usable cached view | 991 ms | 887 ms |
+| Type and switch apps while Apple metadata is pending | 273.9 ms | 230.4 ms |
+| Browser Next click to new rows | 108.3 ms | 94.7 ms |
+| Research first, middle, and last page API | 45.2, 75.0, 85.2 ms | 37.2, 67.8, 70.6 ms |
+| Owned first, middle, and last page API | 96.4, 74.3, 82.5 ms | 68.7, 66.9, 72.0 ms |
+| Owned rank-filtered page API | 47.4 ms | 38.3 ms |
+| Cached page read during an external write lock | 90.7 ms | 67.0 ms |
+| Status read during the lock | 2.3 ms | 1.3 ms |
+| Note save including the deliberate lock hold | 158.4 ms | 129.8 ms |
+
+After item 13, the slowest `/health` response during write contention was 11.6 ms. Chromium recorded two long tasks during startup, with a maximum of 152 ms, and none during app switching or paging.
+
 ## Implementation checklist
 
-Continue with **13 → 14** in that order. Keep each item independently reviewable.
+Continue with **14**. Keep each item independently reviewable.
 
 | ID | Required change and reason | Suggested solution | What to test or check | Prerequisites |
 | --- | --- | --- | --- | --- |
@@ -168,7 +190,7 @@ Continue with **13 → 14** in that order. Keep each item independently reviewab
 | 10b ✓ | Give [selected force refresh](docs/aso-runtime-flows.md#flow-b4-dashboard-force-refresh-selected-keywords) one active request per dashboard process. The existing per-keyword guard covers shared keys, so requests for disjoint selections can still overlap and compete for the same progress message. | Disable repeat submissions in the dashboard, including during sign-in for a pending refresh, and return a clear busy response to an overlapping API request. Keep the per-keyword checks for conflicts with add and retry, and preserve the existing success, failure, and skipped counts. Update the runtime docs when the guard ships. | Hold a refresh open and submit a second request with different keywords. Verify the busy response leaves the first run's progress and result intact. Verify force refresh becomes available again when the active run finishes or fails, and the original request can still resume after sign-in. | 02, 06, 09 |
 | 11 ✓ | Reduce requests while typing and keep pagination usable during unrelated work. [Keyword polling](cli/dashboard-ui/hooks/use-keyword-page.ts#L91) already skips requests while a read is in flight. Pagination previously depended on the shared loading banner. | Debounce keyword search and let users turn pages during unrelated actions. Keep table results and selection scoped to their page, app instance, and filters. Use overlap tests to decide which other controls can stay available. Preserve delete confirmations, duplicate-submit protection, and Apple-session requirements. | Type several characters quickly and verify the table requests the final search once. Hold an unrelated action open and verify paging still works. Check that duplicate and conflicting actions remain guarded. | 06, 09, 10a, 10b |
 | 12 ✓ | Trim the [offline benchmark](scripts/README.md#dashboard-performance-baseline) and record a fresh baseline. | Keep 50,000-keyword paging, an external SQLite write lock, and startup with the Apple lookup from `/api/apps/metadata` held open. Use focused regression tests for request ordering. | Run the retained scenarios on the code with 07–09 complete. Verify that cached rows are usable while the Apple lookup is pending and record paging and request latency before changing their runtime paths. | 08, 09 |
-| 13 | Simplify SQLite write scheduling. | Start with how work enters the existing writer queue when it fills. Keep app and keyword validation in the same transaction as the write. Preserve foreground priority and the queue's recovery for accepted adds. | Hold an external SQLite write lock and verify reads stay responsive. Fill the queue and verify accepted keywords finish enrichment or reach a retryable failure. | 09, 12 |
+| 13 ✓ | Simplify SQLite write scheduling. | Start with how work enters the existing writer queue when it fills. Keep app and keyword validation in the same transaction as the write. Preserve foreground priority and the queue's recovery for accepted adds. | Hold an external SQLite write lock and verify reads stay responsive. Fill the queue and verify accepted keywords finish enrichment or reach a retryable failure. | 09, 12 |
 | 14 | Measure whether the keyword count cache is worth keeping. | Compare end-to-end paging with and without cached counts on the 50,000-keyword fixture. Read counts, rows, and associations in one SQLite transaction in both versions. | Measure repeated reads and paging while writes commit. Use the latency difference to decide whether to keep the cache. | 11, 13 |
 
 Compare the retained benchmark scenarios against the baseline on the same fixture. Track browser responsiveness and lightweight API latency independently from how long the underlying job takes. Re-profile remaining synchronous work such as static-file reads, history pruning, and large table or sidebar renders if the trace shows they still affect interactions.

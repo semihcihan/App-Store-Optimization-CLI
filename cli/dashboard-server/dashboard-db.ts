@@ -3,6 +3,7 @@ import { Worker } from "node:worker_threads";
 import { getDbPath } from "../db/store";
 import { ASO_ENV } from "../shared/aso-env";
 import { withDbWriteDispatcher } from "../db/write-dispatch";
+import { isDashboardDbBusyError } from "../domain/errors/dashboard-errors";
 import type { AppTarget } from "./app-target";
 import { keywordForWrite, scopedKeywordWrites, type KeywordTargets, type KeywordWriteItem } from "./keyword-targets";
 import type {
@@ -15,6 +16,7 @@ import type {
 
 const MAX_PENDING_PER_LANE = 32;
 const RESERVED_FOREGROUND_SLOTS = 8;
+const RECOVERY_RETRY_DELAY_MS = 100;
 const workerPath = join(__dirname, "dashboard-db-worker.js");
 
 type PendingTask = {
@@ -32,8 +34,7 @@ class DashboardDbLane {
   private worker?: Worker;
   private active?: PendingTask;
   private readonly queue: PendingTask[] = [];
-  private waitingForCapacity?: Promise<void>;
-  private notifyCapacity?: () => void;
+  private readonly waitingForCapacity: PendingTask[] = [];
 
   constructor(private readonly readOnly: boolean) {}
 
@@ -42,17 +43,8 @@ class DashboardDbLane {
       task.reject(task.signal.reason);
       return;
     }
-    const queueLimit =
-      MAX_PENDING_PER_LANE - (task.background ? RESERVED_FOREGROUND_SLOTS : 0);
-    if (this.queue.length >= queueLimit) {
-      if (task.request.name === "persistPendingEnrichmentFailures") {
-        // The add already succeeded, so its failure record must wait for a slot.
-        this.waitingForCapacity ??= new Promise<void>((resolve) => {
-          this.notifyCapacity = resolve;
-        });
-        void this.waitingForCapacity.then(() => this.enqueue(task));
-        return;
-      }
+    const hasCapacity = this.hasCapacity(task);
+    if (!hasCapacity && task.request.name !== "persistPendingEnrichmentFailures") {
       task.reject(
         Object.assign(new Error("Dashboard database queue is full."), {
           code: "DASHBOARD_DB_BUSY",
@@ -62,20 +54,39 @@ class DashboardDbLane {
     }
     if (task.signal) {
       task.onAbort = () => {
-        const index = this.queue.indexOf(task);
+        const pending = this.queue.includes(task) ? this.queue : this.waitingForCapacity;
+        const index = pending.indexOf(task);
         if (index >= 0) {
-          this.queue.splice(index, 1);
+          pending.splice(index, 1);
+          this.admitWaitingTasks();
           task.reject(task.signal?.reason);
         }
       };
       task.signal.addEventListener("abort", task.onAbort, { once: true });
     }
+    if (hasCapacity) this.insert(task);
+    else this.waitingForCapacity.push(task);
+    void this.dispatch();
+  }
+
+  private hasCapacity(task: PendingTask): boolean {
+    const limit = MAX_PENDING_PER_LANE - (task.background ? RESERVED_FOREGROUND_SLOTS : 0);
+    return this.queue.length < limit;
+  }
+
+  private insert(task: PendingTask): void {
     const backgroundIndex = task.background
       ? -1
       : this.queue.findIndex((pending) => pending.background);
     if (backgroundIndex < 0) this.queue.push(task);
     else this.queue.splice(backgroundIndex, 0, task);
-    void this.dispatch();
+  }
+
+  private admitWaitingTasks(): void {
+    // These writes belong to adds that the dashboard has already accepted.
+    while (this.waitingForCapacity.length > 0 && this.hasCapacity(this.waitingForCapacity[0])) {
+      this.insert(this.waitingForCapacity.shift()!);
+    }
   }
 
   private async dispatch(): Promise<void> {
@@ -87,9 +98,7 @@ class DashboardDbLane {
     }
 
     this.active = task;
-    this.waitingForCapacity = undefined;
-    this.notifyCapacity?.();
-    this.notifyCapacity = undefined;
+    this.admitWaitingTasks();
     if (task.onAbort) task.signal?.removeEventListener("abort", task.onAbort);
     try {
       if (this.readOnly) await initializeDashboardDatabase();
@@ -139,11 +148,15 @@ class DashboardDbLane {
   private finish(response: DashboardDbResponse): void {
     const task = this.active;
     this.active = undefined;
-    if (response.ok) task?.resolve(response.result);
-    else
-      task?.reject(
-        Object.assign(new Error(response.message), { code: response.code })
-      );
+    if (task) {
+      if (response.ok) task.resolve(response.result);
+      else if (task.request.name === "persistPendingEnrichmentFailures" && isDashboardDbBusyError(response)) {
+        // Requeue after the lock wait so other writes get a turn.
+        setTimeout(() => this.enqueue(task), RECOVERY_RETRY_DELAY_MS);
+      } else {
+        task.reject(Object.assign(new Error(response.message), { code: response.code }));
+      }
+    }
     void this.dispatch();
   }
 }

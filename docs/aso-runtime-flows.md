@@ -104,7 +104,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
    - full enrichment for `pendingItems`
      - enrichment is persisted per keyword as each worker finishes (progressive visibility on regular keyword polling).
    - order-only refresh for `orderRefreshKeywords`
-   - if background enrichment throws, the failure write waits for capacity in the background write queue. It checks which `pendingItems` still need enrichment in the same transaction that records their failures. Those keywords become available under **Refresh failed keywords**.
+   - if background enrichment throws, the failure write waits for a background queue slot. If SQLite times out waiting for another writer, the failure write returns to the queue after a short delay. It checks the original app and associations and records failures only for keywords that still need enrichment. Those keywords become available under **Refresh failed keywords**.
 
 ### Dashboard keyword views
 
@@ -183,7 +183,7 @@ The dashboard server runs one selected force-refresh request at a time. An overl
 - SQLite maintains the current rank on each keyword association when associations or stored rankings change. Existing databases backfill ranks once on upgrade. The page worker reads the stored rank for filtering and sorting, and loads details only for the selected keys.
 - Numbered pages use offsets over the ordered keys, with a deterministic tie-breaker. The dashboard prepares the response JSON after releasing the read snapshot.
 - Startup candidate discovery uses its own read connection. The query returns only the keyword and popularity of eligible rows. The worker holds that selection and hands the server one batch at a time. Page reads can complete during discovery, and both readers can see committed data while a writer waits for a shared SQLite file.
-- Dashboard writes use a bounded queue that gives waiting user actions priority over background work. Writes keep their original app, country, and keyword arguments. Database-backed API requests can return a retryable busy response when the queue is full or a lock times out.
+- The dashboard writer allows 32 queued writes and reserves eight of those slots for foreground work. Waiting foreground writes run ahead of background writes. Excess writes receive a retryable busy response. Failure records for already accepted keyword adds wait in submission order for background queue space. Writes keep their original app, country, and keyword arguments.
 - Within a dashboard process, a pending add, retry, or selected refresh claims each country and normalized keyword it updates. Another such operation on any claimed key returns `409 KEYWORD_BUSY`. Independent keywords and local edits can proceed while Apple requests are pending.
 - Keyword metrics, previous positions, and new history points commit together. The CLI and dashboard continue to share the same database in WAL mode.
 

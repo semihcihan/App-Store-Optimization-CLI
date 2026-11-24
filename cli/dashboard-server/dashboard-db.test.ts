@@ -123,10 +123,11 @@ describe("app-scoped database writes", () => {
   });
 });
 
-it("records failures for accepted keywords after the saturated write queue drains", async () => {
+it("preserves foreground priority and recovers accepted keywords when the writer fills and times out", async () => {
   const directory = mkdtempSync(join(tmpdir(), "aso-write-queue-"));
   const previousPath = process.env.ASO_DB_PATH;
   process.env.ASO_DB_PATH = join(directory, "keywords.sqlite");
+  jest.useFakeTimers();
 
   try {
     const country = "US";
@@ -135,11 +136,19 @@ it("records failures for accepted keywords after the saturated write queue drain
       { keyword: "pending", popularity: 42 },
       { keyword: "completes", popularity: 42 },
     ];
-    keywordWriteRepository.upsertPopularityOnly(country, pendingItems);
-    createAppKeywords(appId, pendingItems.map(({ keyword }) => keyword), country);
+    const laterItems = [{ keyword: "later", popularity: 42 }];
+    const removedItems = [{ keyword: "removed", popularity: 42 }];
+    const allItems = [...pendingItems, ...laterItems, ...removedItems];
+    upsertOwnedApps([{ id: appId, kind: "owned", name: "Owned app" }]);
+    const app = resolveAppTarget(appId);
+    keywordWriteRepository.upsertPopularityOnly(country, allItems);
+    createAppKeywords(appId, allItems.map(({ keyword }) => keyword), country);
+    const targets = executeDashboardDbTask("readKeywordTargets", [appId, country, allItems.map(({ keyword }) => keyword)], app);
+    const scope = { country, targets };
 
-    const foregroundWrites = [
-      runDashboardDbTask("upsertKeywordItems", [country, [{
+    const active = runDashboardDbTask(
+      "upsertKeywordItems",
+      [country, [{
         keyword: "completes",
         popularity: 42,
         difficultyScore: 20,
@@ -147,44 +156,92 @@ it("records failures for accepted keywords after the saturated write queue drain
         appCount: 1,
         keywordMatch: "none",
         orderedAppIds: [appId],
-      }]]),
-      ...Array.from({ length: 32 }, (_, index) =>
-        runDashboardDbTask("setMetadataValue", ["queue-fixture", String(index)])
-      ),
-    ];
+      }]],
+      { app, keywords: scope, background: true }
+    );
+    const backgroundWrites = Array.from({ length: 24 }, (_, index) =>
+      runDashboardDbTask("setMetadataValue", ["background", String(index)], { background: true })
+    );
     const queueError = await runDashboardDbTask("persistFailures", [country, []], {
       background: true,
     }).catch((error: unknown) => error);
     expect(queueError).toMatchObject({ code: "DASHBOARD_DB_BUSY" });
 
-    const recovery = withDashboardDbWrites(true, () =>
-      keywordPipelineService.persistBackgroundEnrichmentCrashFailures(country, pendingItems, queueError)
+    const foregroundWrites = Array.from({ length: 8 }, (_, index) =>
+      runDashboardDbTask("setMetadataValue", ["foreground", String(index)])
     );
-    // Attach a rejection handler before allowing any worker tasks to finish.
-    const finished = Promise.all([...foregroundWrites, recovery]);
+    const finished = Promise.all([
+      active,
+      ...foregroundWrites,
+      ...backgroundWrites,
+      ...[[...pendingItems, ...removedItems], laterItems].map((items) =>
+        withDashboardDbWrites(true, () =>
+          keywordPipelineService.persistBackgroundEnrichmentCrashFailures(country, items, queueError), app, scope
+        )
+      ),
+    ]);
     void finished.catch(() => {});
-    expect(readKeywordPage(getDb(), country, appId, {}).data.pendingCount).toBe(2);
+    await expect(runDashboardDbTask("setMetadataValue", ["foreground", "overflow"]))
+      .rejects.toMatchObject({ code: "DASHBOARD_DB_BUSY" });
+    expect(readKeywordPage(getDb(), country, appId, {}).data.pendingCount).toBe(4);
 
-    for (let write = postedWrites.shift(); write; write = postedWrites.shift()) {
-      const { worker, request } = write;
+    function next() {
+      const posted = postedWrites.shift();
+      if (!posted) throw new Error("Expected a dispatched SQLite write");
+      return posted;
+    }
+
+    function complete({ worker, request }: ReturnType<typeof next>) {
       const result = executeDashboardDbTask(request.name, request.args, request.app, request.keywords);
       worker.emit("message", { ok: true, result });
-      await Promise.resolve();
     }
+
+    complete(next());
+    for (const [key, count] of [["foreground", 8], ["background", 24]] as const) {
+      for (let index = 0; index < count; index++) {
+        const posted = next();
+        expect(posted.request).toMatchObject({ name: "setMetadataValue", args: [key, String(index)] });
+        complete(posted);
+      }
+    }
+
+    const firstRecovery = next();
+    expect(firstRecovery.request).toMatchObject({
+      name: "persistPendingEnrichmentFailures",
+      args: [country, ["pending", "completes", "removed"].map((keyword) => expect.objectContaining({ keyword }))],
+    });
+    firstRecovery.worker.emit("message", { ok: false, message: "database is locked", code: "SQLITE_BUSY" });
+    const laterRecovery = next();
+    expect(laterRecovery.request).toMatchObject({
+      name: "persistPendingEnrichmentFailures",
+      args: [country, [expect.objectContaining({ keyword: "later" })]],
+    });
+    complete(laterRecovery);
+    expect(postedWrites).toHaveLength(0);
+
+    executeDashboardDbTask("commitKeywordRemoval", [appId, country, ["removed"]], app);
+    jest.runOnlyPendingTimers();
+    const retry = next();
+    expect(retry.request).toEqual(firstRecovery.request);
+    complete(retry);
     await finished;
 
     expect(readKeywordPage(getDb(), country, appId, {}).data).toMatchObject({
       pendingCount: 0,
-      failedCount: 1,
+      failedCount: 2,
       items: expect.arrayContaining([
         expect.objectContaining({ keyword: "completes", keywordStatus: "ok" }),
         expect.objectContaining({ keyword: "pending", keywordStatus: "failed" }),
+        expect.objectContaining({ keyword: "later", keywordStatus: "failed" }),
       ]),
     });
-    expect(listKeywordFailuresForApp(appId, country)).toMatchObject([
-      { keyword: "pending", stage: "enrichment", reasonCode: "DASHBOARD_DB_BUSY" },
-    ]);
+    const failures = listKeywordFailuresForApp(appId, country);
+    expect(failures.map(({ keyword }) => keyword).sort()).toEqual(["later", "pending"]);
+    for (const failure of failures) {
+      expect(failure).toMatchObject({ stage: "enrichment", reasonCode: "DASHBOARD_DB_BUSY", retryable: true });
+    }
   } finally {
+    jest.useRealTimers();
     closeDbForTests();
     if (previousPath === undefined) delete process.env.ASO_DB_PATH;
     else process.env.ASO_DB_PATH = previousPath;

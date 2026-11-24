@@ -22,6 +22,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - `PRIMARY_APP_ID_RECONFIGURE_REQUIRED`
 - `AUTHORIZATION_FAILED`
 - `RATE_LIMITED`
+- `DASHBOARD_DB_BUSY` (503) when a dashboard request reaches the database queue limit or SQLite times out waiting for a lock
 - `REQUEST_TIMEOUT`
 - `NETWORK_ERROR`
 - `NOT_FOUND`
@@ -65,7 +66,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - If stage-2 enrichment fails, stage-1 writes remain; caller can retry later.
 - Stage-2 enrichment writes are per-keyword progressive: successful keywords are visible in cache/UI polling as soon as that keyword finishes, while other keywords continue running.
 - For `appCount >= 5`, enrichment does not persist fallback `difficultyScore=1` when top-5 docs are incomplete; it records a retryable enrichment failure instead.
-- If dashboard background stage-2 enrichment throws, the write that records `enrichment` failures in `aso_keyword_failures` waits for queue capacity. The write checks for completed enrichment before recording failures, so keywords still awaiting enrichment become available under **Refresh failed keywords**.
+- If dashboard background stage-2 enrichment throws, the write that records `enrichment` failures in `aso_keyword_failures` waits for queue capacity and requeues after a SQLite busy timeout. It records failures for still-matching associations with incomplete enrichment. Queue saturation and lock contention are recorded as retryable, and the affected keywords become available under **Refresh failed keywords**.
 - Dashboard retry-failed counts come from the final persisted failure state for still-matching keyword associations. `succeededCount + failedCount = retriedCount`. Removed or replaced associations are counted separately in `skippedCount`.
 - Top-app and competitor app-doc hydration (`/api/aso/top-apps`, `/api/aso/apps`):
   - Missing/expired competitor docs trigger backend fetch.

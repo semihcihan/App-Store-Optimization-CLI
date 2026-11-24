@@ -28,6 +28,11 @@ type MapErrorOptions = {
   isAuthReauthRequiredError?: (error: unknown) => boolean;
 };
 
+export function isDashboardDbBusyError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === "DASHBOARD_DB_BUSY" || (typeof code === "string" && code.startsWith("SQLITE_BUSY"));
+}
+
 export function mapToDashboardUserSafeError(
   error: unknown,
   options: MapErrorOptions
@@ -38,7 +43,7 @@ export function mapToDashboardUserSafeError(
   if (code === "APP_CHANGED" || code === "KEYWORD_CHANGED" || code === "KEYWORD_BUSY" || code === "NOT_FOUND") {
     return { errorCode: code, message: rawMessage };
   }
-  if (code === "DASHBOARD_DB_BUSY" || (typeof code === "string" && code.startsWith("SQLITE_BUSY"))) {
+  if (isDashboardDbBusyError(error)) {
     return {
       errorCode: "DASHBOARD_DB_BUSY",
       message: "The dashboard database is busy. Retry in a moment.",

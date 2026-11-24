@@ -43,4 +43,14 @@ describe("normalizeAppleUpstreamError", () => {
       })
     );
   });
+
+  it.each(["DASHBOARD_DB_BUSY", "SQLITE_BUSY", "SQLITE_BUSY_TIMEOUT"])(
+    "marks keyword persistence failures with %s as retryable",
+    (code) => {
+      const error = Object.assign(new Error("database is busy"), { code });
+
+      expect(normalizeAppleUpstreamError({ error, operation: "keyword-enrichment" }))
+        .toMatchObject({ reasonCode: code, retryable: true });
+    }
+  );
 });
