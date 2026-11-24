@@ -30,7 +30,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 - `keywordPipelineService` (`cli/services/keywords/keyword-pipeline-service.ts`) runs the shared metric pipeline for CLI and dashboard requests.
 - Dashboard keyword workflows (`cli/dashboard-server/keyword-workflows.ts`) capture app and keyword targets, own conflicts and one-use retry IDs, call the metric pipeline, and return typed counts and recovery details. Keyword HTTP handlers validate the request and write the response.
 - `keywordWriteRepository` (`cli/services/keywords/keyword-write-repository.ts`) is the only write-side owner for keyword cache rows, failure rows, competitor app docs, and previous-position updates.
-- Interactive setup/auth prompts are emitted from shared services and fulfilled by either CLI prompts or dashboard prompt sessions; the prompt transport is not duplicated per surface.
+- Shared services emit interactive prompts. The CLI prompts in the terminal. On the dashboard, auth and setup each have a prompt session that tracks the active operation and prompt. Both response routes check the prompt ID and validate the answer before advancing the session.
 - Dashboard `App` composes the sidebar, keyword workspace, settings, and prompt dialogs. It passes the selected app and shared refresh and sign-in controls to those features. Table actions and menus live with the keyword workspace, app commands and menus live with the sidebar, and settings owns its form reads and writes.
 - Dashboard HTTP dispatch (`server.ts`) declares each method and path together with its handler, database preparation, and foreground treatment. Health, auth status, and refresh status respond independently of database preparation. Cached keyword pages use their database task directly. Setup status reads the configured Primary App ID and waits for preparation.
 - Dashboard HTTP support lives in these modules.
@@ -165,7 +165,7 @@ The dashboard server runs one selected force-refresh request at a time. An overl
 2. If Primary App ID is already configured (`--primary-app-id` save, env, or saved local value), dashboard setup is skipped unless a later API call proves that the configured ID is inaccessible for the current Apple Ads account.
 3. If Primary App ID is missing, or if the dashboard receives `PRIMARY_APP_ID_RECONFIGURE_REQUIRED`, server starts a single-flight setup session and exposes its prompt state via `GET /api/aso/setup/status`.
 4. The setup status includes the setup operation ID and each prompt's own ID. The dashboard sends `promptId` with the chosen Primary App ID through `POST /api/aso/setup/respond`.
-5. On success, the value is persisted through the same `resolveAsoAdamId` / `saveAsoAdamId` path used by CLI, becomes active for the current dashboard process immediately, and startup refresh begins.
+5. A failed forced setup can be retried in forced mode. A successful setup persists the value through the same resolver used by the CLI and activates it for the current dashboard process. Startup refresh begins when the dashboard is configured for startup mode.
 
 ## Flow C: Dashboard Reauthentication
 1. Add Keywords, Refresh failed keywords, and Force Refresh enter this flow when their request returns `AUTH_REQUIRED` or `AUTH_IN_PROGRESS`.

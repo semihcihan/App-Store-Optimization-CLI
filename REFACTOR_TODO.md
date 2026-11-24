@@ -1,6 +1,6 @@
 # Dashboard simplification
 
-Dashboard features own their actions and views. The server has callable keyword workflows and a single route table. The final review and optional auth and setup consolidation remain.
+Dashboard features own their actions and views. The server has callable keyword workflows, a single route table, and shared prompt mechanics for auth and setup. The final review remains.
 
 The original regression involved **Add Keywords and Refresh failed keywords**. Holding an add open and completing a retry made the shared progress banner go blank while the add was still pending. [Keyword action lifecycle](cli/dashboard-ui/hooks/use-keyword-actions.ts) · [Overlap and ordering tests](cli/dashboard-ui/app.behaviors.test.tsx)
 
@@ -18,7 +18,7 @@ The original regression involved **Add Keywords and Refresh failed keywords**. H
 | 08 | Done | Reduce `App` to dashboard composition | 03–07 | The root wires features together through a small set of values and callbacks. Feature-specific state and markup live together. |
 | 09 | Done | Pull keyword workflows out of HTTP handlers | — | Retry, Force Refresh, and Add can be exercised with typed inputs and results, including auth and partial failures. |
 | 10 | Done | Put API routes and request policy in one place | 09 | Each route declares its handler, database preparation, and foreground treatment together. |
-| 11 | Optional | Consolidate duplicated auth and setup prompt mechanics | 04, 10 | Shared mechanics remove duplicate code and each flow retains its own lifecycle rules. |
+| 11 | Done | Consolidate duplicated auth and setup prompt mechanics | 04, 10 | Shared mechanics remove duplicate code and each flow retains its own lifecycle rules. |
 | 12 | Open | Review what disappeared and run the relevant verification | 08, 10 | The final diff shows fewer copies of state and request orchestration. Dashboard tests and checks for affected runtime paths pass. |
 
 ## Implementation notes
@@ -64,11 +64,11 @@ Start with Retry Failed, then move Force Refresh and the two-stage Add. Have han
 
 ### 10 · Put route policy next to the route
 
-Use an explicit method-and-path table or an equally small dispatcher. Move the URL-based database preparation check and the per-handler foreground wrappers into the route declarations. Apply common request dispatch, foreground cleanup, and unexpected-error handling in one place. Preserve structured responses for expected failures and report unexpected failures once. Check that health and status routes stay responsive while database work is pending, and cover unknown routes, invalid bodies, and static-file fallback. [Route declarations](cli/dashboard-server/server.ts#L494) · [Route tests](cli/dashboard-server/server.routes.test.ts)
+Use an explicit method-and-path table or an equally small dispatcher. Move the URL-based database preparation check and the per-handler foreground wrappers into the route declarations. Apply common request dispatch, foreground cleanup, and unexpected-error handling in one place. Preserve structured responses for expected failures and report unexpected failures once. Check that health and status routes stay responsive while database work is pending, and cover unknown routes, invalid bodies, and static-file fallback. [Route declarations](cli/dashboard-server/server.ts#L469) · [Route tests](cli/dashboard-server/server.routes.test.ts)
 
 ### 11 · Share auth and setup mechanics if the duplication remains
 
-Start with the two prompt-response handlers, which both check a prompt ID, validate the answer, and return current status. Use the existing prompt session and status poll. Evaluate the two state managers separately once the handler change lands. Share their single-flight mechanics only if it removes code while keeping setup's force-prompt and start-refresh rules easy to follow. Check delayed answers to a replacement prompt of the same kind, failures, and setup completion. [Prompt response handlers](cli/dashboard-server/server.ts#L410) · [Prompt session](cli/dashboard-server/prompt-session.ts) · [Setup tests](cli/dashboard-server/setup-state.test.ts)
+Auth and setup use one response handler to check the prompt ID, validate the answer, and return current status. The prompt session owns operation IDs, in-flight tracking, and cleanup for both flows. The auth manager supplies sign-in options, and the setup manager keeps forced retries and its completion callback. Both browser flows use `useStatusPoll`. Route tests cover stale answers, invalid responses, and a forced setup retry that saves the new ID before starting refresh. [Prompt response handler](cli/dashboard-server/server.ts#L401) · [Prompt session](cli/dashboard-server/prompt-session.ts) · [Route tests](cli/dashboard-server/server.routes.test.ts)
 
 ### 12 · Verify behavior and compare the result
 

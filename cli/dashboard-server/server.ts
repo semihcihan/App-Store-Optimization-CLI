@@ -215,19 +215,10 @@ function isTruthyQueryParam(value: string | undefined): boolean {
 }
 
 function getPendingPromptResponse(
-  prompt: AsoInteractivePrompt | null,
-  body: unknown
+  prompt: AsoInteractivePrompt,
+  payload: Record<string, unknown>
 ): AsoInteractivePromptResponse | null {
-  if (!prompt || typeof body !== "object" || body == null) {
-    return null;
-  }
-
-  const payload = body as Record<string, unknown>;
-  const submittedKind =
-    typeof payload.kind === "string" ? payload.kind : undefined;
-  if (submittedKind !== prompt.kind) {
-    return null;
-  }
+  if (payload.kind !== prompt.kind) return null;
 
   switch (prompt.kind) {
     case "primary_app_id": {
@@ -407,43 +398,27 @@ function handleApiAsoSetupStartPost(
   sendJson(res, 202, { success: true, data: getDashboardSetupState() });
 }
 
-async function handleApiAsoAuthRespondPost(
-  req: http.IncomingMessage,
-  res: http.ServerResponse
-): Promise<void> {
-  const body = await parseJsonBody<{ promptId?: unknown }>(req, res);
-  if (!body) return;
-  const prompt = getDashboardAuthState().pendingPrompt;
-  if (!prompt || body.promptId !== prompt.id) {
-    sendApiError(res, 409, "PROMPT_CHANGED", "This authentication step has changed. Use the current prompt.");
-    return;
-  }
-  const response = getPendingPromptResponse(prompt, body);
-  if (!response || !dashboardAuthStateManager.submitPromptResponse(prompt.id, response)) {
-    sendApiError(res, 400, "INVALID_PROMPT_RESPONSE", "Prompt response did not match the active authentication step.");
-    return;
-  }
-  sendJson(res, 202, { success: true, data: getDashboardAuthState() });
+function createPromptResponseHandler(
+  manager: typeof dashboardAuthStateManager | typeof dashboardSetupStateManager,
+  step: "authentication" | "setup"
+) {
+  return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    const body = await parseJsonBody<Record<string, unknown>>(req, res);
+    if (!body) return;
+    const { pendingPrompt } = manager.getState();
+    if (!pendingPrompt || body.promptId !== pendingPrompt.id) {
+      sendApiError(res, 409, "PROMPT_CHANGED", `This ${step} step has changed. Use the current prompt.`);
+      return;
+    }
+    const response = getPendingPromptResponse(pendingPrompt, body);
+    if (!response || !manager.submitPromptResponse(pendingPrompt.id, response)) {
+      sendApiError(res, 400, "INVALID_PROMPT_RESPONSE", `Prompt response did not match the active ${step} step.`);
+      return;
+    }
+    sendJson(res, 202, { success: true, data: manager.getState() });
+  };
 }
 
-async function handleApiAsoSetupRespondPost(
-  req: http.IncomingMessage,
-  res: http.ServerResponse
-): Promise<void> {
-  const body = await parseJsonBody<{ promptId?: unknown }>(req, res);
-  if (!body) return;
-  const prompt = getDashboardSetupState().pendingPrompt;
-  if (!prompt || body.promptId !== prompt.id) {
-    sendApiError(res, 409, "PROMPT_CHANGED", "This setup step has changed. Use the current prompt.");
-    return;
-  }
-  const response = getPendingPromptResponse(prompt, body);
-  if (!response || !dashboardSetupStateManager.submitPromptResponse(prompt.id, response)) {
-    sendApiError(res, 400, "INVALID_PROMPT_RESPONSE", "Prompt response did not match the active setup step.");
-    return;
-  }
-  sendJson(res, 202, { success: true, data: getDashboardSetupState() });
-}
 const asoRouteHandlers = createAsoRouteHandlers({
   parseJsonBody,
   sendJson,
@@ -523,14 +498,18 @@ const routes: Partial<Record<string, DashboardRoute>> = {
   "POST /api/aso/auth/start": {
     handle: (_req, res) => handleApiAsoAuthStartPost(res), prepareDatabase: true, foreground: true,
   },
-  "POST /api/aso/auth/respond": { handle: handleApiAsoAuthRespondPost, prepareDatabase: true, foreground: true },
+  "POST /api/aso/auth/respond": {
+    handle: createPromptResponseHandler(dashboardAuthStateManager, "authentication"), prepareDatabase: true, foreground: true,
+  },
   "GET /api/aso/setup/status": {
     handle: (_req, res) => handleApiAsoSetupStatusGet(res), prepareDatabase: true,
   },
   "POST /api/aso/setup/start": {
     handle: (_req, res, query) => handleApiAsoSetupStartPost(res, query), prepareDatabase: true, foreground: true,
   },
-  "POST /api/aso/setup/respond": { handle: handleApiAsoSetupRespondPost, prepareDatabase: true, foreground: true },
+  "POST /api/aso/setup/respond": {
+    handle: createPromptResponseHandler(dashboardSetupStateManager, "setup"), prepareDatabase: true, foreground: true,
+  },
 
   "GET /api/aso/refresh-status": { handle: (_req, res) => handleApiAsoRefreshStatusGet(res) },
   "POST /api/aso/refresh/start": {

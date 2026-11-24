@@ -31,6 +31,11 @@ import {
 } from "../services/keywords/aso-local-cache-service";
 import { getDb } from "../db/store";
 import { asoAuthService } from "../services/auth/aso-auth-service";
+import {
+  getConfiguredAsoAdamId,
+  resetAsoAdamIdRuntimeOverrideForTests,
+  saveAsoAdamId,
+} from "../services/keywords/aso-adam-id-service";
 import { keywordPipelineService } from "../services/keywords/keyword-pipeline-service";
 import { isAsoAuthReauthRequiredError } from "../services/keywords/aso-popularity-service";
 import { reportBugsnagError } from "../services/telemetry/error-reporter";
@@ -933,6 +938,9 @@ describe("dashboard server routes", () => {
       method: "POST", path: "/api/aso/auth/respond",
       body: { promptId, kind: "verification_code", code },
     });
+    const invalid = await respond(firstId, "12345");
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.json.errorCode).toBe("INVALID_PROMPT_RESPONSE");
     expect((await respond(firstId, "123456")).statusCode).toBe(202);
 
     const current = await request({ method: "GET", path: "/api/aso/auth/status" });
@@ -944,6 +952,59 @@ describe("dashboard server routes", () => {
     expect(answers).toEqual([{ kind: "verification_code", code: "123456" }]);
     expect((await respond(secondId, "654321")).statusCode).toBe(202);
     expect(answers).toHaveLength(2);
+  });
+
+  it("retries failed forced setup with a new prompt and starts refresh after saving", async () => {
+    const start = (force = false) => request({
+      method: "POST", path: force ? "/api/aso/setup/start?force=1" : "/api/aso/setup/start",
+    });
+    const status = () => request({ method: "GET", path: "/api/aso/setup/status" });
+    const respond = (promptId: string, adamId: string) => request({
+      method: "POST", path: "/api/aso/setup/respond", body: { promptId, kind: "primary_app_id", adamId },
+    });
+
+    saveAsoAdamId("1111111111");
+    try {
+      const initial = await start(true);
+      expect(initial.statusCode).toBe(202);
+      const { operationId, pendingPrompt } = initial.json.data;
+      expect(pendingPrompt).toMatchObject({ kind: "primary_app_id", defaultValue: "1111111111" });
+      const overlapping = await start(true);
+      expect(overlapping.statusCode).toBe(409);
+      expect(overlapping.json).toMatchObject({ errorCode: "SETUP_IN_PROGRESS", operationId });
+
+      expect((await respond(pendingPrompt.id, "invalid")).statusCode).toBe(202);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect((await status()).json.data).toMatchObject({
+        status: "failed", isRequired: true, pendingPrompt: null,
+        lastError: expect.stringContaining("Invalid Primary App ID"),
+      });
+      expect(reportBugsnagError).toHaveBeenCalledTimes(1);
+      expect(mockDiscoverRefresh).not.toHaveBeenCalled();
+
+      const retry = await start();
+      expect(retry.statusCode).toBe(202);
+      const nextPrompt = retry.json.data.pendingPrompt;
+      expect(nextPrompt.kind).toBe(pendingPrompt.kind);
+      expect(nextPrompt.id).not.toBe(pendingPrompt.id);
+      expect(retry.json.data.operationId).not.toBe(operationId);
+
+      const stale = await respond(pendingPrompt.id, "2222222222");
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json.errorCode).toBe("PROMPT_CHANGED");
+      expect((await status()).json.data.pendingPrompt.id).toBe(nextPrompt.id);
+      expect(getConfiguredAsoAdamId()).toBe("1111111111");
+
+      expect((await respond(nextPrompt.id, "3333333333")).statusCode).toBe(202);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect((await status()).json.data).toMatchObject({
+        status: "succeeded", isRequired: false, pendingPrompt: null, lastError: null,
+      });
+      expect(getConfiguredAsoAdamId()).toBe("3333333333");
+      expect(mockDiscoverRefresh).toHaveBeenCalledTimes(1);
+    } finally {
+      resetAsoAdamIdRuntimeOverrideForTests();
+    }
   });
 
   it("returns keywords with app-specific positions and failure metadata", async () => {
