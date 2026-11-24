@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import type React from "react";
 
 type KeywordRow = {
@@ -7,12 +7,17 @@ type KeywordRow = {
 
 type UseSelectionParams = {
   keywords: KeywordRow[];
-  filteredRows: KeywordRow[];
+  viewKey: string | null;
 };
 
 export function useSelection(params: UseSelectionParams) {
   const [selectedKeywords, setSelectedKeywords] = useState<Set<string>>(new Set());
   const [selectionAnchor, setSelectionAnchor] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    setSelectedKeywords(new Set());
+    setSelectionAnchor(null);
+  }, [params.viewKey]);
 
   useEffect(() => {
     const keep = new Set(params.keywords.map((row) => row.keyword));
@@ -42,11 +47,11 @@ export function useSelection(params: UseSelectionParams) {
     event: React.MouseEvent<HTMLTableRowElement>
   ) => {
     if (event.shiftKey && selectionAnchor) {
-      const start = params.filteredRows.findIndex((r) => r.keyword === selectionAnchor);
+      const start = params.keywords.findIndex((r) => r.keyword === selectionAnchor);
       if (start >= 0) {
         const [from, to] = start <= rowIndex ? [start, rowIndex] : [rowIndex, start];
         const next = new Set<string>();
-        for (let i = from; i <= to; i += 1) next.add(params.filteredRows[i].keyword);
+        for (let i = from; i <= to; i += 1) next.add(params.keywords[i].keyword);
         setSelectedKeywords(next);
         return;
       }

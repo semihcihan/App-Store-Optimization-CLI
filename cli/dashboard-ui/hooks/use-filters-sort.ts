@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
-import { getChange } from "../app-helpers";
+import { useEffect, useState } from "react";
 import {
   DASHBOARD_FILTER_BOUNDS,
   DASHBOARD_FILTER_DEFAULTS,
@@ -148,27 +147,7 @@ function getStoredFilterState(): typeof DEFAULT_FILTER_STATE {
   }
 }
 
-type FilterableRow = {
-  keyword: string;
-  popularity: number;
-  difficultyScore: number | null;
-  isBrandKeyword: boolean | null;
-  isFavorite: boolean;
-  appCount: number | null;
-  addedAt?: string | null;
-  updatedAt?: string;
-  previousPosition: number | null;
-  currentPosition: number | null;
-  keywordStatus: "ok" | "pending" | "failed";
-};
-
-type UseFiltersSortParams<T extends FilterableRow> = {
-  keywords: T[];
-  showRankingColumns: boolean;
-  mode?: "local" | "server";
-};
-
-export function useFiltersSort<T extends FilterableRow>(params: UseFiltersSortParams<T>) {
+export function useFiltersSort({ showRankingColumns }: { showRankingColumns: boolean }) {
   const [initialFilterState] = useState(() => getStoredFilterState());
   const [keywordFilter, setKeywordFilter] = useState("");
   const [maxDifficulty, setMaxDifficulty] = useState(initialFilterState.maxDifficulty);
@@ -226,106 +205,12 @@ export function useFiltersSort<T extends FilterableRow>(params: UseFiltersSortPa
   ]);
 
   useEffect(() => {
-    if (params.showRankingColumns) return;
+    if (showRankingColumns) return;
     if (sortBy !== "rank" && sortBy !== "change") return;
     setSortBy(DEFAULT_SORT_STATE.key);
     setSortDir(DEFAULT_SORT_STATE.dir);
-  }, [params.showRankingColumns, sortBy]);
+  }, [showRankingColumns, sortBy]);
 
-  const filteredRows = useMemo(() => {
-    if (params.mode === "server") {
-      return params.keywords;
-    }
-
-    const term = keywordFilter.trim().toLowerCase();
-    const hasPopularityMinBound = minPopularity > DEFAULT_FILTER_STATE.minPopularity;
-    const hasDifficultyMaxBound = maxDifficulty < DEFAULT_FILTER_STATE.maxDifficulty;
-    const hasBrandFilter = brandFilter !== DEFAULT_FILTER_STATE.brand;
-    const hasFavoriteFilter = favoriteFilter !== DEFAULT_FILTER_STATE.favorite;
-    const hasRankLowerBound = minRank > DEFAULT_FILTER_STATE.minRank;
-    const hasRankUpperBound = maxRank !== DEFAULT_FILTER_STATE.maxRank;
-    const hasRankFilter =
-      params.showRankingColumns && (hasRankLowerBound || hasRankUpperBound);
-
-    let rows = params.keywords.filter((row) => {
-      if (term && !row.keyword.toLowerCase().includes(term)) return false;
-      if (
-        hasDifficultyMaxBound &&
-        row.difficultyScore != null &&
-        row.difficultyScore >= maxDifficulty
-      ) {
-        return false;
-      }
-      if (hasPopularityMinBound && row.popularity <= minPopularity) return false;
-      if (hasBrandFilter) {
-        if (brandFilter === "brand" && row.isBrandKeyword !== true) return false;
-        if (brandFilter === "non_brand" && row.isBrandKeyword !== false) return false;
-      }
-      if (hasFavoriteFilter) {
-        if (favoriteFilter === "favorite" && row.isFavorite !== true) return false;
-        if (favoriteFilter === "non_favorite" && row.isFavorite === true) return false;
-      }
-      if (hasRankFilter) {
-        if (row.currentPosition == null) return false;
-        if (hasRankLowerBound && row.currentPosition <= minRank) return false;
-        if (hasRankUpperBound && row.currentPosition >= maxRank) return false;
-      }
-      return true;
-    });
-
-    rows = [...rows].sort((a, b) => {
-      const dir = sortDir === "desc" ? -1 : 1;
-      const compareNullable = (x: number | null, y: number | null) => {
-        if (x == null && y == null) return 0;
-        if (x == null) return 1;
-        if (y == null) return -1;
-        if (x === y) return 0;
-        return x > y ? dir : -dir;
-      };
-
-      switch (sortBy) {
-        case "keyword": {
-          const cmp = a.keyword.localeCompare(b.keyword);
-          return sortDir === "desc" ? -cmp : cmp;
-        }
-        case "updatedAt":
-          return compareNullable(
-            a.updatedAt ? new Date(a.updatedAt).getTime() : null,
-            b.updatedAt ? new Date(b.updatedAt).getTime() : null
-          );
-        case "addedAt":
-          return compareNullable(
-            a.addedAt ? new Date(a.addedAt).getTime() : null,
-            b.addedAt ? new Date(b.addedAt).getTime() : null
-          );
-        case "change":
-          return compareNullable(getChange(a), getChange(b));
-        case "rank":
-          return compareNullable(a.currentPosition, b.currentPosition);
-        case "difficulty":
-          return compareNullable(a.difficultyScore, b.difficultyScore);
-        case "appCount":
-          return compareNullable(a.appCount, b.appCount);
-        case "popularity":
-          return compareNullable(a.popularity, b.popularity);
-      }
-    });
-
-    return rows;
-  }, [
-    params.mode,
-    params.keywords,
-    params.showRankingColumns,
-    keywordFilter,
-    maxDifficulty,
-    minPopularity,
-    brandFilter,
-    favoriteFilter,
-    minRank,
-    maxRank,
-    sortBy,
-    sortDir,
-  ]);
 
   return {
     keywordFilter,
@@ -350,6 +235,5 @@ export function useFiltersSort<T extends FilterableRow>(params: UseFiltersSortPa
     setSortBy,
     sortDir,
     setSortDir,
-    filteredRows,
   };
 }

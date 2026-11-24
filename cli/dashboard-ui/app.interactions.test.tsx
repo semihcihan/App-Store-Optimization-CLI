@@ -545,7 +545,7 @@ describe("dashboard app interactions", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Position history for meditation",
     });
-    expect(within(dialog).getByText(/Best rank:/)).toBeInTheDocument();
+    expect(await within(dialog).findByText(/Best rank:/)).toBeInTheDocument();
     expect(within(dialog).getByText(/Worst rank:/)).toBeInTheDocument();
   });
 

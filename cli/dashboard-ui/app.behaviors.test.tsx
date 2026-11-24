@@ -30,6 +30,12 @@ function jsonResponse(status: number, body: unknown): Response {
   } as Response;
 }
 
+function deferredResponse() {
+  let finish!: (value: Response) => void;
+  const response = new Promise<Response>((resolve) => { finish = resolve; });
+  return { response, finish };
+}
+
 function setupMatchMediaMock(): void {
   Object.defineProperty(window, "matchMedia", {
     writable: true,
@@ -842,17 +848,15 @@ describe("dashboard app behaviors", () => {
     submitThreshold(emptyInput, custom);
 
     expect(getTrigger()).toHaveTextContent(customLabel);
-    await waitFor(() => expect(screen.queryByText("at-custom")).not.toBeInTheDocument());
-    expect(screen.getByText("between-thresholds")).toBeInTheDocument();
+    expect(await screen.findByText("between-thresholds")).toBeInTheDocument();
+    expect(screen.queryByText("at-custom")).not.toBeInTheDocument();
 
     const savedInput = getCustomInput(openMenu());
     expect(savedInput).toHaveValue(custom);
     submitThreshold(savedInput, preset);
     expect(getTrigger()).toHaveTextContent(presetLabel);
-    await waitFor(() =>
-      expect(screen.queryByText("between-thresholds")).not.toBeInTheDocument()
-    );
-    expect(screen.getByText("within-both")).toBeInTheDocument();
+    expect(await screen.findByText("within-both")).toBeInTheDocument();
+    expect(screen.queryByText("between-thresholds")).not.toBeInTheDocument();
 
     unmount();
     render(<App />);
@@ -972,8 +976,7 @@ describe("dashboard app behaviors", () => {
     });
   });
 
-  // TODO.md item 06 should turn this known failure into a regular assertion.
-  it.failing("keeps the new app's rows when an earlier app's favorite save completes", async () => {
+  it("keeps the new app's rows when an earlier app's favorite save completes", async () => {
     let releaseFavorite!: () => void;
     const favoriteResponseGate = new Promise<void>((resolve) => {
       releaseFavorite = resolve;
@@ -1018,15 +1021,238 @@ describe("dashboard app behaviors", () => {
     });
     const ownedTab = screen.getByRole("tab", { name: /Owned App/ });
     fireEvent.click(ownedTab);
-    await screen.findByText("owned-only");
+    const ownedRow = (await screen.findByText("owned-only")).closest("tr");
+    expect(screen.getByRole("button", { name: "Favorite keyword shared" })).toBeEnabled();
+    fireEvent.click(ownedRow!);
 
-    await act(async () => {
-      releaseFavorite();
-    });
+    await act(async () => releaseFavorite());
 
     expect(ownedTab).toHaveAttribute("aria-selected", "true");
-    expect(screen.queryByText("owned-only")).toBeInTheDocument();
+    expect(ownedRow).toHaveClass("selected");
     expect(screen.getByRole("button", { name: "Favorite keyword shared" })).toBeEnabled();
+    expect(screen.queryByText("research-only")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Research/ }));
+    expect(await screen.findByRole("button", { name: "Unfavorite keyword shared" })).toBeEnabled();
+  });
+
+  it("reloads the latest search and page when a save for that app finishes", async () => {
+    const baseFetch = buildFetchMock({
+      apps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
+      keywordsByAppId: {},
+    });
+    const save = deferredResponse();
+    const reads: Array<[string | null, string | null]> = [];
+    global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/aso/keywords/favorite") return save.response;
+      if (url.pathname !== "/api/aso/keywords") return baseFetch(input, init);
+      const search = url.searchParams.get("keyword");
+      const page = url.searchParams.get("page");
+      reads.push([search, page]);
+      const keyword = search ? `match-page-${page}` : "before-search";
+      return Promise.resolve(jsonResponse(200, {
+        success: true,
+        data: { items: [{ keyword, difficultyScore: 10 }], page: Number(page), totalPages: 2 },
+      }));
+    }) as typeof fetch;
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Favorite keyword before-search" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Keyword search" }), {
+      target: { value: "match" },
+    });
+    await screen.findByText("match-page-1");
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    await screen.findByText("match-page-2");
+    reads.length = 0;
+
+    await act(async () => save.finish(jsonResponse(200, { success: true })));
+    expect(reads).toEqual([["match", "2"]]);
+    expect(screen.getByText("Page 2 of 2")).toBeInTheDocument();
+    expect(screen.getByText("match-page-2")).toBeInTheDocument();
+  });
+
+  it("keeps the displayed page label and discards a superseded page error", async () => {
+    const baseFetch = buildFetchMock({
+      apps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
+      keywordsByAppId: {},
+    });
+    const second = deferredResponse();
+    const third = deferredResponse();
+    let secondSignal: AbortSignal | null | undefined;
+    const pageResponse = (page: number) => jsonResponse(200, {
+      success: true,
+      data: {
+        items: [{ keyword: `page-${page}-row`, difficultyScore: 10 }],
+        page, totalPages: 3, totalCount: 201,
+      },
+    });
+    global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname !== "/api/aso/keywords") return baseFetch(input, init);
+      switch (url.searchParams.get("page")) {
+        case "2": secondSignal = init?.signal; return second.response;
+        case "3": return third.response;
+        default: return Promise.resolve(pageResponse(1));
+      }
+    }) as typeof fetch;
+
+    render(<App />);
+    const firstRow = await screen.findByText("page-1-row");
+    fireEvent.click(firstRow);
+    const next = screen.getByRole("button", { name: "Next" });
+    fireEvent.click(next);
+    fireEvent.click(next);
+    expect(secondSignal?.aborted).toBe(true);
+    expect(screen.getByText("Page 1 of 3")).toBeInTheDocument();
+    expect(firstRow.closest("tr")).toHaveClass("selected");
+
+    await act(async () => second.finish(jsonResponse(500, { success: false })));
+    expect(screen.queryByText("Failed to load keywords")).not.toBeInTheDocument();
+    expect(screen.getByRole("table").closest(".table-card")).toHaveAttribute("aria-busy", "true");
+    await act(async () => third.finish(pageResponse(3)));
+
+    expect(screen.getByText("Page 3 of 3")).toBeInTheDocument();
+    expect(screen.getByText("page-3-row").closest("tr")).not.toHaveClass("selected");
+    expect(firstRow).not.toBeInTheDocument();
+  });
+
+  it("ignores an earlier app and an earlier search after the newest search loads", async () => {
+    const baseFetch = buildFetchMock({
+      apps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }, { id: "111", name: "Owned App" }],
+      keywordsByAppId: {
+        [DEFAULT_RESEARCH_APP_ID]: [{ keyword: "research-row", difficultyScore: 10 }],
+        "111": [{ keyword: "middle", difficultyScore: 10 }, { keyword: "latest", difficultyScore: 10 }],
+      },
+    });
+    const olderApp = deferredResponse();
+    const olderSearch = deferredResponse();
+    const heldSignals: Array<AbortSignal | null | undefined> = [];
+    global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/aso/keywords") {
+        if (url.searchParams.get("keyword") === "research") {
+          heldSignals.push(init?.signal);
+          return olderApp.response;
+        }
+        if (url.searchParams.get("keyword") === "middle") {
+          heldSignals.push(init?.signal);
+          return olderSearch.response;
+        }
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+
+    render(<App />);
+    await screen.findByText("research-row");
+    const search = screen.getByRole("textbox", { name: "Keyword search" });
+    fireEvent.change(search, { target: { value: "research" } });
+    fireEvent.click(screen.getByRole("tab", { name: /Owned App/ }));
+    expect(screen.queryByText("research-row")).not.toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "middle" } });
+    fireEvent.change(search, { target: { value: "latest" } });
+    await screen.findByText("latest", { selector: ".keyword-cell-label" });
+    expect(heldSignals.map((signal) => signal?.aborted)).toEqual([true, true, true]);
+    await act(async () => {
+      olderApp.finish(jsonResponse(500, { success: false }));
+      olderSearch.finish(jsonResponse(200, {
+        success: true,
+        data: { items: [{ keyword: "middle", difficultyScore: 10 }], page: 1, totalCount: 9 },
+      }));
+    });
+    expect(screen.getByText("1 keyword")).toBeInTheDocument();
+    expect(screen.getByText("latest", { selector: ".keyword-cell-label" })).toBeInTheDocument();
+    expect(screen.queryByText("middle")).not.toBeInTheDocument();
+    expect(screen.queryByText("Failed to load keywords")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { route: "/api/aso/top-apps", name: "Top Apps", loading: "Loading top apps...", empty: "No app data found for this keyword." },
+    { route: "/api/aso/keywords/history", name: "4", loading: "Loading history...", empty: "No position history yet." },
+  ])("keeps the latest $route dialog loading until its own response", async ({ route, name, loading, empty }) => {
+    localStorage.setItem("aso-dashboard:selected-app-id", "111");
+    const baseFetch = buildFetchMock({
+      apps: [{ id: "111", name: "Owned App" }],
+      keywordsByAppId: {
+        "111": ["earlier", "later"].map((keyword) => ({
+          keyword, difficultyScore: 10,
+          positions: [{ appId: "111", previousPosition: 4, currentPosition: 4 }],
+        })),
+      },
+    });
+    const earlier = deferredResponse();
+    const later = deferredResponse();
+    let earlierSignal: AbortSignal | null | undefined;
+    global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname !== route) return baseFetch(input, init);
+      if (url.searchParams.get("keyword") === "earlier") {
+        earlierSignal = init?.signal;
+        return earlier.response;
+      }
+      return later.response;
+    }) as typeof fetch;
+
+    render(<App />);
+    const open = async (keyword: string) => {
+      const row = (await screen.findByText(keyword)).closest("tr")!;
+      fireEvent.click(within(row).getByRole("button", { name }));
+    };
+    await open("earlier");
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Close" }));
+    await open("later");
+    const dialog = screen.getByRole("dialog", { name: /later/ });
+    expect(earlierSignal?.aborted).toBe(true);
+    await act(async () => earlier.finish(jsonResponse(500, { success: false })));
+    expect(within(dialog).getByText(loading)).toBeInTheDocument();
+
+    await act(async () => later.finish(jsonResponse(200, {
+      success: true,
+      data: { keyword: "later", appDocs: [], points: [] },
+    })));
+    expect(within(dialog).getByText(empty)).toBeInTheDocument();
+  });
+
+  it("keeps a favorite save when a pending-keyword poll returns an older snapshot", async () => {
+    const interval = jest.spyOn(window, "setInterval");
+    const baseFetch = buildFetchMock({
+      apps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
+      keywordsByAppId: {
+        [DEFAULT_RESEARCH_APP_ID]: [{ keyword: "pending", difficultyScore: null, isFavorite: false }],
+      },
+    });
+    const stale = deferredResponse();
+    let hold = false;
+    let pollSignal: AbortSignal | null | undefined;
+    global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (hold && String(input).startsWith("/api/aso/keywords?")) {
+        hold = false;
+        pollSignal = init?.signal;
+        return stale.response;
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      render(<App />);
+      const favorite = await screen.findByRole("button", { name: "Favorite keyword pending" });
+      const poll = interval.mock.calls.find(([, ms]) => ms === 3000)?.[0];
+      if (typeof poll !== "function") throw new Error("Pending-keyword poll did not start");
+      hold = true;
+      act(() => poll());
+      fireEvent.click(favorite);
+      await screen.findByRole("button", { name: "Unfavorite keyword pending" });
+      expect(pollSignal?.aborted).toBe(true);
+
+      await act(async () => stale.finish(jsonResponse(200, {
+        success: true,
+        data: { items: [{ keyword: "pending", difficultyScore: null, isFavorite: false }], page: 1 },
+      })));
+      expect(screen.getByRole("button", { name: "Unfavorite keyword pending" })).toBeEnabled();
+    } finally {
+      interval.mockRestore();
+    }
   });
 
   it("toggles keyword favorites and filters by favorite status", async () => {

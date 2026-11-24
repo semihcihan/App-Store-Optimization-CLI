@@ -106,6 +106,13 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
    - order-only refresh for `orderRefreshKeywords`
    - if the background enrichment call throws before returning per-keyword results, unresolved `pendingItems` are persisted as `enrichment` failures so dashboard rows transition from `pending` to `failed` (retryable UX) instead of staying on `Calculating...`.
 
+### Dashboard keyword views
+
+- Table reads are scoped to app, country, filters, sort, and requested page. A replacement request supersedes earlier results, errors, and loading updates.
+- When paging under the same filters and sort, the table keeps the displayed rows and page label together until the next result arrives. Switching apps, filters, or sort clears the previous rows while the requested view loads. Row selection follows the displayed page.
+- A keyword save refreshes the current page if that page belongs to the affected app and country. If the user has moved to another app, the save keeps its original target and the current page keeps its rows and selection.
+- Top Apps and rank history use the request for the open dialog. Closing the dialog, opening a different one, or switching apps cancels the earlier read.
+
 ## Flow B2: Dashboard Retry Failed Keywords (`POST /api/aso/keywords/retry-failed`)
 1. Resolve failed keywords for selected `appId` + `country`.
 2. Rerun the same keyword pipeline in non-interactive auth mode, chunked into max `100` keyword batches.
@@ -126,7 +133,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 - Stores text verbatim in `app_keywords.notes` for the exact app, normalized keyword, and country, including default and custom research apps.
 - App-scoped paginated keyword reads return the complete `notes` value for every association, including pending and failed keywords.
 - Keyword refresh and repeated association preserve notes; deleting the association removes them.
-- After a successful note save, the dashboard updates the note locally and reloads the current keyword page. This replacement read supersedes older in-flight reads while retaining refreshed metrics and the saved note.
+- After a successful note save, the dashboard updates a matching visible row and reloads the active page for the affected app. The replacement read supersedes any earlier poll so refreshed metrics and saved notes can appear together.
 
 ## Flow B4: Dashboard Force Refresh Selected Keywords
 
@@ -211,7 +218,7 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
 2. UI debounces search requests and calls `GET /api/aso/apps/search`.
 3. UI always prepends a research candidate row (`Research: <typed text>`) so the typed value can be added as a research app even when Apple search has no app hits.
 4. UI allows multi-select across search results and submits one `POST /api/apps` per selected entry (`type="app"` or `type="research"`).
-5. After submission, UI refreshes owned app list from `GET /api/apps` and selects the latest successfully added app when available.
+5. After submission, the UI refreshes the app list from `GET /api/apps`. It selects the latest successfully added app if the user kept the same selection while the request was pending.
 
 ## Flow E3: Dashboard Delete Apps
 1. User right-clicks a sidebar app row (owned apps + non-default research apps) and chooses `Delete`.

@@ -29,7 +29,7 @@ The JSON lines include sample counts, p50, p95, and max. Compare runs on the sam
 | `responseBytes` | Keyword page response size in bytes. |
 | `proofAttemptsPerRun` | Hash attempts per 18-bit challenge. The production proof includes the current UTC timestamp, so attempts vary between runs. Use this count when comparing auth wall time. |
 
-The dashboard behavior tests also include a deterministic reproduction of the known favorite-save race. The test holds the earlier app's reply until the new app's rows have loaded. Item 06 can convert the expected failure to a regular regression test after the fix.
+The dashboard behavior tests hold requests open to verify view ownership. They cover a favorite save after switching apps, an old poll returning after a save, superseded page and search reads, and dialog requests that finish out of order.
 
 ```bash
 npm test -- --watchman=false --runInBand -t "keeps the new app's rows"

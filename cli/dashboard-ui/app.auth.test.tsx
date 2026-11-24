@@ -259,7 +259,7 @@ describe("dashboard auth modal UI flow", () => {
 
   it("auto-retries the keyword add once after auth succeeds", async () => {
     let keywordPostCount = 0;
-    let authStatusCount = 0;
+    let authStartCount = 0;
     const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = (init?.method ?? "GET").toUpperCase();
@@ -318,6 +318,7 @@ describe("dashboard auth modal UI flow", () => {
         });
       }
       if (method === "POST" && url === "/api/aso/auth/start") {
+        authStartCount += 1;
         return jsonResponse({
           status: 202,
           body: {
@@ -333,29 +334,13 @@ describe("dashboard auth modal UI flow", () => {
         });
       }
       if (method === "GET" && url === "/api/aso/auth/status") {
-        authStatusCount += 1;
-        if (authStatusCount === 1) {
-          return jsonResponse({
-            status: 200,
-            body: {
-              success: true,
-              data: {
-                status: "succeeded",
-                updatedAt: "2026-03-07T00:00:02.000Z",
-                lastError: null,
-                requiresTerminalAction: false,
-                canPrompt: true,
-              },
-            },
-          });
-        }
         return jsonResponse({
           status: 200,
           body: {
             success: true,
             data: {
-              status: "idle",
-              updatedAt: "2026-03-07T00:00:03.000Z",
+              status: "succeeded",
+              updatedAt: "2026-03-07T00:00:02.000Z",
               lastError: null,
               requiresTerminalAction: false,
               canPrompt: true,
@@ -374,9 +359,8 @@ describe("dashboard auth modal UI flow", () => {
     fireEvent.change(input, { target: { value: "term" } });
     fireEvent.click(screen.getByRole("button", { name: "Add Keywords" }));
 
-    await waitFor(() => expect(authStatusCount).toBeGreaterThan(0));
     await waitFor(() => expect(keywordPostCount).toBe(2));
-    expect(authStatusCount).toBe(1);
+    expect(authStartCount).toBe(1);
     expect(input).toHaveValue("");
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Add Keywords" })).not.toBeDisabled()
@@ -386,7 +370,6 @@ describe("dashboard auth modal UI flow", () => {
   it("leaves manual retry fallback when the resumed keyword add still needs auth", async () => {
     let keywordPostCount = 0;
     let authStartCount = 0;
-    let authStatusCount = 0;
     const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = (init?.method ?? "GET").toUpperCase();
@@ -450,7 +433,6 @@ describe("dashboard auth modal UI flow", () => {
         });
       }
       if (method === "GET" && url === "/api/aso/auth/status") {
-        authStatusCount += 1;
         return jsonResponse({
           status: 200,
           body: {
@@ -479,7 +461,6 @@ describe("dashboard auth modal UI flow", () => {
 
     await waitFor(() => expect(keywordPostCount).toBe(2));
     expect(authStartCount).toBe(1);
-    expect(authStatusCount).toBe(1);
     expect(input).toHaveValue("term");
     expect(
       await screen.findByText("Apple Search Ads session expired. Use Reauthenticate and retry.")

@@ -89,10 +89,12 @@ export function toActionableErrorMessage(
 export async function apiRequest<T>(
   method: "GET" | "POST" | "PATCH" | "DELETE",
   path: string,
-  body?: unknown
+  body?: unknown,
+  signal?: AbortSignal
 ): Promise<T> {
   const response = await fetch(path, {
     method,
+    signal,
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -112,8 +114,8 @@ export async function apiRequest<T>(
   return json.data as T;
 }
 
-export async function apiGet<T>(path: string): Promise<T> {
-  return apiRequest<T>("GET", path);
+export async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
+  return apiRequest<T>("GET", path, undefined, signal);
 }
 
 export async function apiWrite<T>(

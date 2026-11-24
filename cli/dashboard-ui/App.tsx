@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Badge, Button, Card, Input } from "./ui-react";
 import { DEFAULT_RESEARCH_APP_ID } from "../shared/aso-research";
 import {
@@ -26,6 +26,8 @@ import {
 } from "../shared/aso-keyword-limits";
 import { useFiltersSort, type SortDir, type SortKey } from "./hooks/use-filters-sort";
 import { useSelection } from "./hooks/use-selection";
+import { keywordRecordKey, useKeywordPage } from "./hooks/use-keyword-page";
+import { useLatestRead } from "./hooks/use-latest-read";
 import { sanitizeKeywords } from "../domain/keywords/policy";
 import { useAuthFlow } from "./hooks/use-auth-flow";
 import { usePrimaryAppSetupFlow } from "./hooks/use-primary-app-setup-flow";
@@ -79,31 +81,6 @@ type AppDoc = {
   artworkUrl512?: string;
   lastMonthDownloads?: string;
   lastMonthRevenue?: string;
-};
-type KeywordItem = {
-  keyword: string;
-  popularity: number | null;
-  difficultyScore: number | null;
-  isBrandKeyword?: boolean | null;
-  isFavorite?: boolean;
-  notes?: string;
-  appCount: number | null;
-  addedAt?: string | null;
-  updatedAt?: string;
-  keywordStatus?: "ok" | "pending" | "failed";
-  positions?: Array<{ appId: string; previousPosition: number | null; currentPosition: number | null }>;
-};
-type KeywordPagedPayload = {
-  items: KeywordItem[];
-  page: number;
-  pageSize: number;
-  totalCount: number;
-  totalPages: number;
-  hasPrevPage: boolean;
-  hasNextPage: boolean;
-  associatedCount: number;
-  failedCount: number;
-  pendingCount: number;
 };
 type KeywordDetails = {
   keyword: string;
@@ -175,20 +152,6 @@ type PendingKeywordAuthResume =
   | ({ kind: "retry-failed" } & RetryFailedRequestContext)
   | ({ kind: "force-refresh" } & ForceRefreshRequestContext);
 
-type Row = {
-  keyword: string;
-  popularity: number;
-  difficultyScore: number | null;
-  isBrandKeyword: boolean | null;
-  isFavorite: boolean;
-  notes: string;
-  appCount: number | null;
-  addedAt?: string | null;
-  updatedAt?: string;
-  previousPosition: number | null;
-  currentPosition: number | null;
-  keywordStatus: "ok" | "pending" | "failed";
-};
 type TopAppRow = AppDoc & {
   rank: number;
 };
@@ -415,14 +378,7 @@ export function App() {
       return DEFAULT_RESEARCH_APP_ID;
     }
   });
-  const [keywords, setKeywords] = useState<Row[]>([]);
   const [notesEditor, setNotesEditor] = useState<KeywordNotesTarget | null>(null);
-  const [keywordPage, setKeywordPage] = useState(1);
-  const [keywordTotalCount, setKeywordTotalCount] = useState(0);
-  const [keywordTotalPages, setKeywordTotalPages] = useState(1);
-  const [associatedKeywordCount, setAssociatedKeywordCount] = useState(0);
-  const [pendingKeywordCount, setPendingKeywordCount] = useState(0);
-  const [failedKeywordCount, setFailedKeywordCount] = useState(0);
   const [favoriteMutationKeywords, setFavoriteMutationKeywords] = useState<Set<string>>(
     () => new Set()
   );
@@ -438,7 +394,6 @@ export function App() {
     return window.matchMedia(MOBILE_BREAKPOINT).matches;
   });
   const [isInitialLoad, setIsInitialLoad] = useState(true);
-  const [hasCachedData, setHasCachedData] = useState(false);
   const [isAddingKeywords, setIsAddingKeywords] = useState(false);
   const [isRetryingFailedKeywords, setIsRetryingFailedKeywords] = useState(false);
   const [isForceRefreshingKeywords, setIsForceRefreshingKeywords] = useState(false);
@@ -462,6 +417,8 @@ export function App() {
   const [copiedAppId, setCopiedAppId] = useState<string | null>(null);
   const [addInput, setAddInput] = useState("");
   const [isAddingApp, setIsAddingApp] = useState(false);
+  const { start: startTopAppsRead, cancel: cancelTopAppsRead } = useLatestRead();
+  const { start: startHistoryRead, cancel: cancelHistoryRead } = useLatestRead();
   const [topAppsKeyword, setTopAppsKeyword] = useState<string | null>(null);
   const [topAppsRows, setTopAppsRows] = useState<TopAppRow[]>([]);
   const [topAppsLoading, setTopAppsLoading] = useState(false);
@@ -479,10 +436,9 @@ export function App() {
   const [startupRefreshState, setStartupRefreshState] =
     useState<StartupRefreshStatusPayload | null>(null);
   const [displayLocale] = useState(() => getBrowserLocale());
-  const isInitializedRef = useRef(false);
   const addKeywordsInputRef = useRef<HTMLInputElement | null>(null);
-  const keywordLoadRequestIdRef = useRef(0);
-  const keywordQueryKeyRef = useRef<string | null>(null);
+  const appsRequestId = useRef(0);
+  const appSelectionVersion = useRef(0);
   const selectedAppIdRef = useRef(selectedAppId);
   const startupAppSyncAtRef = useRef<string | null>(null);
   const resumeStartupRefreshAfterAuthRef = useRef(false);
@@ -524,12 +480,44 @@ export function App() {
     setSortBy,
     sortDir,
     setSortDir,
-    filteredRows,
-  } = useFiltersSort({
-    keywords,
-    showRankingColumns,
-    mode: "server",
-  });
+  } = useFiltersSort({ showRankingColumns });
+
+  const keywordSearch = keywordFilter.trim().toLowerCase();
+  const queryMinRank = showRankingColumns ? minRank : DEFAULT_MIN_RANK;
+  const queryMaxRank = showRankingColumns ? maxRank : DEFAULT_MAX_RANK;
+  const keywordQuery = useMemo(() => {
+    const country = DEFAULT_ASO_COUNTRY;
+    const params = new URLSearchParams({
+      country,
+      appId: selectedAppId,
+      view: "table",
+      pageSize: String(KEYWORDS_PAGE_SIZE),
+      sortBy,
+      sortDir,
+      minPopularity: String(minPopularity),
+      maxDifficulty: String(maxDifficulty),
+      brand: brandFilter,
+      favorite: favoriteFilter,
+      minRank: String(queryMinRank),
+      maxRank: String(queryMaxRank),
+    });
+    if (keywordSearch) params.set("keyword", keywordSearch);
+    return { key: params.toString(), appId: selectedAppId, country };
+  }, [
+    selectedAppId, sortBy, sortDir, minPopularity, maxDifficulty,
+    brandFilter, favoriteFilter, queryMinRank, queryMaxRank, keywordSearch,
+  ]);
+  const keywordTable = useKeywordPage(keywordQuery, !isInitialLoad);
+  const {
+    rows: keywords,
+    refresh: refreshAffectedKeywords,
+    view: keywordView,
+    viewKey: keywordViewKey,
+  } = keywordTable;
+  const associatedKeywordCount = keywordView?.associatedCount ?? 0;
+  const failedKeywordCount = keywordView?.failedCount ?? 0;
+  const keywordTotalCount = keywordView?.totalCount ?? 0;
+  const keywordTotalPages = keywordView?.totalPages ?? 1;
   const {
     selectedKeywords,
     setSelectedKeywords,
@@ -537,7 +525,7 @@ export function App() {
     onSelectRow: onSelectKeywordRow,
   } = useSelection({
     keywords,
-    filteredRows,
+    viewKey: keywordViewKey,
   });
   const {
     authModalOpen,
@@ -630,8 +618,9 @@ export function App() {
   );
 
   const loadApps = useCallback(async (): Promise<AppItem[]> => {
-    const list = await apiGet<AppItem[]>(`/api/apps`);
-    setApps(list);
+    const requestId = ++appsRequestId.current;
+    const list = await apiGet<AppItem[]>("/api/apps");
+    if (requestId === appsRequestId.current) setApps(list);
     return list;
   }, []);
 
@@ -740,184 +729,38 @@ export function App() {
     [loadDashboardSettings]
   );
 
-  const buildKeywordQueryKey = useCallback((appId: string) => {
-    const normalizedKeywordFilter = keywordFilter.trim().toLowerCase();
-    const normalizedMinRank = showRankingColumns ? minRank : DEFAULT_MIN_RANK;
-    const normalizedMaxRank = showRankingColumns ? maxRank : DEFAULT_MAX_RANK;
-    return [
-      appId,
-      normalizedKeywordFilter,
-      String(minPopularity),
-      String(maxDifficulty),
-      brandFilter,
-      favoriteFilter,
-      String(normalizedMinRank),
-      String(normalizedMaxRank),
-      sortBy,
-      sortDir,
-    ].join("|");
-  }, [
-    brandFilter,
-    favoriteFilter,
-    keywordFilter,
-    maxDifficulty,
-    maxRank,
-    minPopularity,
-    minRank,
-    showRankingColumns,
-    sortBy,
-    sortDir,
-  ]);
-
-  const keywordQueryKey = useMemo(
-    () => buildKeywordQueryKey(selectedAppId),
-    [buildKeywordQueryKey, selectedAppId]
-  );
-
-  const loadKeywords = useCallback(async (appId: string, requestedPage: number = 1) => {
-    const requestId = ++keywordLoadRequestIdRef.current;
-    const params = new URLSearchParams({
-      country: DEFAULT_ASO_COUNTRY,
-      appId,
-      view: "table",
-      page: String(Math.max(1, requestedPage)),
-      pageSize: String(KEYWORDS_PAGE_SIZE),
-      sortBy,
-      sortDir,
-      minPopularity: String(minPopularity),
-      maxDifficulty: String(maxDifficulty),
-      brand: brandFilter,
-      favorite: favoriteFilter,
-    });
-    const trimmedKeywordFilter = keywordFilter.trim();
-    if (trimmedKeywordFilter !== "") {
-      params.set("keyword", trimmedKeywordFilter);
-    }
-    if (showRankingColumns) {
-      params.set("minRank", String(minRank));
-      params.set("maxRank", String(maxRank));
-    } else {
-      params.set("minRank", String(DEFAULT_MIN_RANK));
-      params.set("maxRank", String(DEFAULT_MAX_RANK));
-    }
-
-    const data = await apiGet<KeywordPagedPayload>(
-      `/api/aso/keywords?${params.toString()}`
-    );
-    if (requestId !== keywordLoadRequestIdRef.current) return;
-
-    const rows = (data.items ?? []).map((item) => {
-      const p = (item.positions ?? []).find((x) => x.appId === appId);
-      const keywordStatus =
-        item.keywordStatus ?? (item.difficultyScore == null ? "pending" : "ok");
-      return {
-        keyword: item.keyword,
-        popularity: item.popularity ?? 0,
-        difficultyScore: item.difficultyScore,
-        isBrandKeyword: item.isBrandKeyword ?? null,
-        isFavorite: item.isFavorite === true,
-        notes: item.notes ?? "",
-        appCount: item.appCount,
-        addedAt: item.addedAt,
-        updatedAt: item.updatedAt,
-        previousPosition: p?.previousPosition ?? null,
-        currentPosition: p?.currentPosition ?? null,
-        keywordStatus,
-      } satisfies Row;
-    });
-
-    setKeywords(rows);
-    setKeywordPage((prev) => {
-      const nextPage = Math.max(1, data.page ?? requestedPage);
-      return prev === nextPage ? prev : nextPage;
-    });
-    setKeywordTotalCount(Math.max(0, data.totalCount ?? rows.length));
-    setKeywordTotalPages(Math.max(1, data.totalPages ?? 1));
-    setAssociatedKeywordCount(
-      typeof data.associatedCount === "number"
-        ? Math.max(0, data.associatedCount)
-        : Math.max(0, data.totalCount ?? rows.length)
-    );
-    setFailedKeywordCount(
-      typeof data.failedCount === "number"
-        ? Math.max(0, data.failedCount)
-        : rows.filter((row) => row.keywordStatus === "failed").length
-    );
-    setPendingKeywordCount(
-      typeof data.pendingCount === "number"
-        ? Math.max(0, data.pendingCount)
-        : rows.filter((row) => row.keywordStatus === "pending").length
-    );
-  }, [
-    brandFilter,
-    favoriteFilter,
-    keywordFilter,
-    maxDifficulty,
-    minPopularity,
-    minRank,
-    maxRank,
-    showRankingColumns,
-    sortBy,
-    sortDir,
-  ]);
-
   useEffect(() => {
+    let active = true;
+    const startingSelection = appSelectionVersion.current;
     void (async () => {
       try {
-        setLoadingText("Loading dashboard...");
         const list = await loadApps();
-        setHasCachedData(true);
-        let activeAppId = selectedAppIdRef.current;
-        if (
-          activeAppId === DEFAULT_RESEARCH_APP_ID &&
-          !list.some((a) => a.id === activeAppId)
-        ) {
-          const firstResearch = list.find((a) => a.kind === "research");
-          if (firstResearch) {
-            activeAppId = firstResearch.id;
-            setSelectedAppId(firstResearch.id);
+        if (!active || appSelectionVersion.current !== startingSelection) return;
+        setSelectedAppId((current) => {
+          if (list.some((app) => app.id === current)) return current;
+          if (current === DEFAULT_RESEARCH_APP_ID) {
+            return list.find((app) => app.kind === "research")?.id ?? current;
           }
-        }
-        if (activeAppId !== DEFAULT_RESEARCH_APP_ID && !list.some((a) => a.id === activeAppId)) {
-          activeAppId = DEFAULT_RESEARCH_APP_ID;
-          setSelectedAppId(DEFAULT_RESEARCH_APP_ID);
-        }
-        await loadKeywords(activeAppId, 1);
-        keywordQueryKeyRef.current = buildKeywordQueryKey(activeAppId);
+          return DEFAULT_RESEARCH_APP_ID;
+        });
       } catch (error) {
-        setErrorText(toActionableErrorMessage(error, "Failed to load dashboard"));
+        if (active) setErrorText(toActionableErrorMessage(error, "Failed to load dashboard"));
       } finally {
-        isInitializedRef.current = true;
-        setIsInitialLoad(false);
-        setLoadingText("");
+        if (active) setIsInitialLoad(false);
       }
     })();
+    return () => { active = false; };
   }, [loadApps]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (selectedAppIdRef.current !== selectedAppId) appSelectionVersion.current += 1;
     selectedAppIdRef.current = selectedAppId;
   }, [selectedAppId]);
 
-  useEffect(() => {
-    if (!isInitializedRef.current) return;
-    const queryChanged = keywordQueryKeyRef.current !== keywordQueryKey;
-    if (queryChanged) {
-      keywordQueryKeyRef.current = keywordQueryKey;
-      if (keywordPage !== 1) {
-        setKeywordPage(1);
-        return;
-      }
-    }
-
-    void loadKeywords(selectedAppId, keywordPage).catch((error) => {
-      setErrorText(toActionableErrorMessage(error, "Failed to load keywords"));
-    });
-  }, [
-    keywordPage,
-    keywordQueryKey,
-    loadKeywords,
-    selectedAppId,
-  ]);
+  useLayoutEffect(() => {
+    setKeywordActionMenu(null);
+    setDeleteConfirmMenu((current) => current?.kind === "keywords" ? null : current);
+  }, [keywordViewKey]);
 
   useEffect(() => {
     document.title = `ASO Dashboard - ${selectedAppName}`;
@@ -1068,28 +911,32 @@ export function App() {
     };
   }, [deleteConfirmMenu]);
 
-  useEffect(() => {
-    if (!topAppsKeyword) return;
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setTopAppsKeyword(null);
-    };
-    document.addEventListener("keydown", onEscape);
-    return () => document.removeEventListener("keydown", onEscape);
-  }, [topAppsKeyword]);
+  const closeTopApps = useCallback(() => {
+    cancelTopAppsRead();
+    setTopAppsKeyword(null);
+  }, [cancelTopAppsRead]);
 
-  useEffect(() => {
-    if (!positionHistoryKeyword) return;
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setPositionHistoryKeyword(null);
-    };
-    document.addEventListener("keydown", onEscape);
-    return () => document.removeEventListener("keydown", onEscape);
-  }, [positionHistoryKeyword]);
-
-  useEffect(() => {
-    if (positionHistoryKeyword) return;
+  const closePositionHistory = useCallback(() => {
+    cancelHistoryRead();
+    setPositionHistoryKeyword(null);
     setPositionHistoryHoverPoint(null);
-  }, [positionHistoryKeyword]);
+  }, [cancelHistoryRead]);
+
+  useLayoutEffect(() => {
+    closeTopApps();
+    closePositionHistory();
+  }, [selectedAppId, closeTopApps, closePositionHistory]);
+
+  useEffect(() => {
+    if (!topAppsKeyword && !positionHistoryKeyword) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      closeTopApps();
+      closePositionHistory();
+    };
+    document.addEventListener("keydown", onEscape);
+    return () => document.removeEventListener("keydown", onEscape);
+  }, [topAppsKeyword, positionHistoryKeyword, closeTopApps, closePositionHistory]);
 
   useEffect(() => {
     if (!isSettingsOpen) return;
@@ -1144,8 +991,6 @@ export function App() {
     };
   }, [isRestartingStartupRefresh, startupRefreshState?.status]);
 
-  const hasPendingDifficulty = pendingKeywordCount > 0;
-
   const copyAppId = useCallback(async (appId: string) => {
     try {
       await navigator.clipboard.writeText(appId);
@@ -1158,7 +1003,6 @@ export function App() {
   const selectSidebarApp = useCallback((appId: string) => {
     if (selectedAppId === appId) return;
     setAppActionMenu(null);
-    setKeywordPage(1);
     setDeleteConfirmMenu(null);
     setSelectedAppId(appId);
     setSelectedKeywords(new Set());
@@ -1172,14 +1016,6 @@ export function App() {
     },
     [selectSidebarApp]
   );
-
-  useEffect(() => {
-    if (!hasPendingDifficulty) return;
-    const id = window.setInterval(() => {
-      void loadKeywords(selectedAppId, keywordPage).catch(() => {});
-    }, 3000);
-    return () => window.clearInterval(id);
-  }, [hasPendingDifficulty, loadKeywords, keywordPage, selectedAppId]);
 
   const onSelectRow = (
     rowKeyword: string,
@@ -1203,18 +1039,16 @@ export function App() {
           keywords: selected,
           country: DEFAULT_ASO_COUNTRY,
         });
-        setSelectedKeywords(new Set());
-        setSelectionAnchor(null);
         setSuccessText(`Deleted ${selected.length} keyword${selected.length === 1 ? "" : "s"}.`);
+        await refreshAffectedKeywords({ appId, country: DEFAULT_ASO_COUNTRY });
         await loadApps();
-        await loadKeywords(selectedAppIdRef.current, keywordPage);
       } catch (error) {
         setErrorText(toActionableErrorMessage(error, "Failed to delete keywords"));
       } finally {
         setLoadingText("");
       }
     },
-    [keywordPage, loadApps, loadKeywords, setSelectionAnchor]
+    [loadApps, refreshAffectedKeywords]
   );
 
   const onContextDelete = useCallback(
@@ -1228,25 +1062,20 @@ export function App() {
 
   const onToggleKeywordFavorite = useCallback(
     async (rowKeyword: string, nextIsFavorite: boolean) => {
+      const target = { appId: selectedAppId, country: DEFAULT_ASO_COUNTRY };
+      const key = keywordRecordKey(target, rowKeyword);
       setErrorText("");
-      setFavoriteMutationKeywords((prev) => {
-        const next = new Set(prev);
-        next.add(rowKeyword);
-        return next;
-      });
+      setFavoriteMutationKeywords((prev) => new Set(prev).add(key));
       try {
         await apiWrite("POST", "/api/aso/keywords/favorite", {
-          appId: selectedAppId,
+          ...target,
           keyword: rowKeyword,
           isFavorite: nextIsFavorite,
-          country: DEFAULT_ASO_COUNTRY,
         });
-        setKeywords((prev) =>
-          prev.map((row) =>
-            row.keyword === rowKeyword ? { ...row, isFavorite: nextIsFavorite } : row
-          )
-        );
-        await loadKeywords(selectedAppId, keywordPage);
+        await refreshAffectedKeywords(target, {
+          keyword: rowKeyword,
+          changes: { isFavorite: nextIsFavorite },
+        });
       } catch (error) {
         setErrorText(
           toActionableErrorMessage(error, "Failed to update keyword favorite status")
@@ -1254,12 +1083,12 @@ export function App() {
       } finally {
         setFavoriteMutationKeywords((prev) => {
           const next = new Set(prev);
-          next.delete(rowKeyword);
+          next.delete(key);
           return next;
         });
       }
     },
-    [keywordPage, loadKeywords, selectedAppId]
+    [refreshAffectedKeywords, selectedAppId]
   );
 
   const deleteSidebarApp = useCallback(
@@ -1269,21 +1098,17 @@ export function App() {
         setSuccessText("");
         setLoadingText(`Deleting "${appName}"...`);
         await apiWrite("DELETE", "/api/apps", { appId });
-        setAppActionMenu(null);
-        setSelectedKeywords(new Set());
-        setSelectionAnchor(null);
+        setAppActionMenu((current) => current?.appId === appId ? null : current);
 
         const list = await loadApps();
-        let nextSelectedAppId = selectedAppIdRef.current;
-        if (!list.some((app) => app.id === nextSelectedAppId) || nextSelectedAppId === appId) {
-          const fallbackApp =
+        setSelectedAppId((current) => {
+          if (current !== appId) return current;
+          const fallback =
             list.find((app) => app.id === DEFAULT_RESEARCH_APP_ID) ??
             list.find((app) => app.kind === "research") ??
             list[0];
-          nextSelectedAppId = fallbackApp?.id ?? DEFAULT_RESEARCH_APP_ID;
-          setSelectedAppId(nextSelectedAppId);
-        }
-        await loadKeywords(nextSelectedAppId, 1);
+          return fallback?.id ?? DEFAULT_RESEARCH_APP_ID;
+        });
         setSuccessText(`Deleted "${appName}".`);
       } catch (error) {
         setErrorText(toActionableErrorMessage(error, "Failed to delete app"));
@@ -1291,7 +1116,7 @@ export function App() {
         setLoadingText("");
       }
     },
-    [loadApps, loadKeywords]
+    [loadApps]
   );
 
   const onSidebarAppContextMenuOpen = useCallback(
@@ -1361,9 +1186,7 @@ export function App() {
           keywords: context.keywords,
           country: context.country,
         });
-        if (selectedAppIdRef.current === context.appId) {
-          await loadKeywords(context.appId, keywordPage);
-        }
+        await refreshAffectedKeywords(context);
         if (result.failedCount === 0) {
           setSuccessText(
             `Force refreshed ${result.succeededCount} keyword${result.succeededCount === 1 ? "" : "s"}.`
@@ -1400,8 +1223,7 @@ export function App() {
     },
     [
       isKeywordMutationBlockedByStartupReauth,
-      keywordPage,
-      loadKeywords,
+      refreshAffectedKeywords,
       openAuthModalForForceRefresh,
       openSetupModalForPrimaryAppAccessError,
     ]
@@ -1418,7 +1240,7 @@ export function App() {
       return element.closest("[contenteditable='true']") != null;
     };
     const getVisibleSelectedKeywords = (): string[] =>
-      filteredRows
+      keywords
         .map((row) => row.keyword)
         .filter((keyword) => selectedKeywords.has(keyword));
 
@@ -1490,18 +1312,18 @@ export function App() {
       document.removeEventListener("paste", onPaste);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [filteredRows, notesEditor, onContextCopy, onContextDelete, selectedKeywords]);
+  }, [keywords, notesEditor, onContextCopy, onContextDelete, selectedKeywords]);
 
   const getContextSelection = useCallback(
     (rowKeyword: string): string[] => {
       if (selectedKeywords.has(rowKeyword) && selectedKeywords.size > 0) {
-        return filteredRows
+        return keywords
           .map((row) => row.keyword)
           .filter((keyword) => selectedKeywords.has(keyword));
       }
       return [rowKeyword];
     },
-    [filteredRows, selectedKeywords]
+    [keywords, selectedKeywords]
   );
 
   const onContextMenuOpen = useCallback(
@@ -1627,14 +1449,8 @@ export function App() {
           setErrorText(`${SEARCH_ADS_UNAVAILABLE_MESSAGE} Try again later with Refresh failed keywords.`);
         }
         setPendingAddContext(null);
+        await refreshAffectedKeywords(context);
         await loadApps();
-        if (selectedAppIdRef.current === context.appId) {
-          if (keywordPage === 1) {
-            await loadKeywords(context.appId, 1);
-          } else {
-            setKeywordPage(1);
-          }
-        }
         return true;
       } catch (error) {
         if (options.allowAuthResume && openAuthModalForPendingAdd(error, context.keywords)) {
@@ -1656,9 +1472,8 @@ export function App() {
       }
     },
     [
-      keywordPage,
       loadApps,
-      loadKeywords,
+      refreshAffectedKeywords,
       openAuthModalForPendingAdd,
       openSetupModalForPrimaryAppAccessError,
       isKeywordMutationBlockedByStartupReauth,
@@ -1722,9 +1537,7 @@ export function App() {
           appId: context.appId,
           country: context.country,
         });
-        if (selectedAppIdRef.current === context.appId) {
-          await loadKeywords(context.appId, keywordPage);
-        }
+        await refreshAffectedKeywords(context);
         const retriedLabel = `Retried ${result.retriedCount} failed keyword${result.retriedCount === 1 ? "" : "s"}`;
         if (result.failedCount === 0) {
           setSuccessText(`${retriedLabel}: ${result.succeededCount} succeeded.`);
@@ -1759,8 +1572,7 @@ export function App() {
       }
     },
     [
-      keywordPage,
-      loadKeywords,
+      refreshAffectedKeywords,
       openAuthModalForRetryFailed,
       openSetupModalForPrimaryAppAccessError,
       isKeywordMutationBlockedByStartupReauth,
@@ -1855,6 +1667,7 @@ export function App() {
       return;
     }
 
+    const selectionAtSubmit = appSelectionVersion.current;
     try {
       setErrorText("");
       setSuccessText("");
@@ -1901,11 +1714,8 @@ export function App() {
       const selectedAddedId = [...addedIds].reverse().find((id) =>
         list.some((app) => app.id === id)
       );
-      if (selectedAddedId) {
+      if (selectedAddedId && appSelectionVersion.current === selectionAtSubmit) {
         setSelectedAppId(selectedAddedId);
-        await loadKeywords(selectedAddedId, 1);
-      } else {
-        await loadKeywords(selectedAppIdRef.current, keywordPage);
       }
 
       if (failedErrors.length === 0) {
@@ -1934,23 +1744,28 @@ export function App() {
   };
 
   const onOpenTopApps = async (rowKeyword: string) => {
+    closePositionHistory();
+    const signal = startTopAppsRead();
     setTopAppsKeyword(rowKeyword);
     setTopAppsRows([]);
     setTopAppsError("");
     setTopAppsLoading(true);
     try {
       const data = await apiGet<KeywordDetails>(
-        `/api/aso/top-apps?country=${DEFAULT_ASO_COUNTRY}&keyword=${encodeURIComponent(rowKeyword)}&limit=${TOP_APPS_DIALOG_LIMIT}`
+        `/api/aso/top-apps?country=${DEFAULT_ASO_COUNTRY}&keyword=${encodeURIComponent(rowKeyword)}&limit=${TOP_APPS_DIALOG_LIMIT}`,
+        signal
       );
-      setTopAppsRows(buildTopAppRows(data));
+      if (!signal.aborted) setTopAppsRows(buildTopAppRows(data));
     } catch (error) {
-      setTopAppsError(toActionableErrorMessage(error, "Failed to load top apps"));
+      if (!signal.aborted) setTopAppsError(toActionableErrorMessage(error, "Failed to load top apps"));
     } finally {
-      setTopAppsLoading(false);
+      if (!signal.aborted) setTopAppsLoading(false);
     }
   };
 
   const onOpenPositionHistory = async (rowKeyword: string) => {
+    closeTopApps();
+    const signal = startHistoryRead();
     setPositionHistoryKeyword(rowKeyword);
     setPositionHistoryPoints([]);
     setPositionHistoryError("");
@@ -1960,8 +1775,10 @@ export function App() {
       const data = await apiGet<KeywordPositionHistoryPayload>(
         `/api/aso/keywords/history?country=${DEFAULT_ASO_COUNTRY}&appId=${encodeURIComponent(
           selectedAppId
-        )}&keyword=${encodeURIComponent(rowKeyword)}`
+        )}&keyword=${encodeURIComponent(rowKeyword)}`,
+        signal
       );
+      if (signal.aborted) return;
       setPositionHistoryPoints(
         (data.points ?? [])
           .filter((point) => Number.isFinite(point.position))
@@ -1971,11 +1788,11 @@ export function App() {
           }))
       );
     } catch (error) {
-      setPositionHistoryError(
-        toActionableErrorMessage(error, "Failed to load position history")
-      );
+      if (!signal.aborted) {
+        setPositionHistoryError(toActionableErrorMessage(error, "Failed to load position history"));
+      }
     } finally {
-      setPositionHistoryLoading(false);
+      if (!signal.aborted) setPositionHistoryLoading(false);
     }
   };
 
@@ -2332,9 +2149,9 @@ export function App() {
     );
   };
 
-  const effectiveLoadingText = loadingText || authCheckLoadingText;
+  const effectiveLoadingText = loadingText || (isInitialLoad ? "Loading dashboard..." : authCheckLoadingText);
   const showLoading = effectiveLoadingText !== "";
-  const isColdStart = isInitialLoad && !hasCachedData;
+  const isColdStart = isInitialLoad;
   const isAnyAppMutationInFlight = isAddingApp;
   const isAddKeywordsBusy = isAddingKeywords || isAddKeywordsAuthBusy;
   const isRetryFailedBusy = isRetryingFailedKeywords || isRetryFailedAuthBusy;
@@ -2450,7 +2267,7 @@ export function App() {
     hasRankFiltersApplied;
   const keywordCountLabelValue = keywordTotalCount;
   const showKeywordPagination = keywordTotalPages > 1;
-  const keywordPageLabel = Math.min(keywordPage, keywordTotalPages);
+  const keywordPageLabel = keywordView?.page ?? 1;
   return (
     <div id="app-shell" className="app-shell">
       <aside className="sidebar ui-card" aria-label="Apps">
@@ -2836,9 +2653,11 @@ export function App() {
             Clear selection ({selectedKeywords.size})
           </Button>
 
-          <Badge id="stats-pill">
-            {keywordCountLabelValue} keyword{keywordCountLabelValue === 1 ? "" : "s"}
-          </Badge>
+          {keywordView ? (
+            <Badge id="stats-pill">
+              {keywordCountLabelValue} keyword{keywordCountLabelValue === 1 ? "" : "s"}
+            </Badge>
+          ) : null}
           {showKeywordPagination ? (
             <div className="keyword-pagination" aria-label="Keyword pagination">
               <Button
@@ -2846,25 +2665,22 @@ export function App() {
                 variant="outline"
                 size="sm"
                 type="button"
-                disabled={keywordPageLabel <= 1 || showLoading}
-                onClick={() => {
-                  setKeywordPage((prev) => Math.max(1, prev - 1));
-                }}
+                disabled={keywordTable.navigationPage <= 1 || showLoading}
+                onClick={() => keywordTable.move(-1)}
               >
                 Prev
               </Button>
               <span className="keyword-pagination-label">
                 Page {keywordPageLabel} of {keywordTotalPages}
               </span>
+              {keywordTable.isChangingPage ? <span role="status">Loading...</span> : null}
               <Button
                 id="keywords-page-next"
                 variant="outline"
                 size="sm"
                 type="button"
-                disabled={keywordPageLabel >= keywordTotalPages || showLoading}
-                onClick={() => {
-                  setKeywordPage((prev) => Math.min(keywordTotalPages, prev + 1));
-                }}
+                disabled={keywordTable.navigationPage >= keywordTotalPages || showLoading}
+                onClick={() => keywordTable.move(1)}
               >
                 Next
               </Button>
@@ -2872,7 +2688,7 @@ export function App() {
           ) : null}
         </Card>
 
-        <Card className="table-card">
+        <Card className="table-card" aria-busy={keywordTable.isLoading}>
           <div className="table-wrap">
             <table>
               <thead>
@@ -3025,7 +2841,7 @@ export function App() {
                 </tr>
               </thead>
               <tbody id="keywords-tbody">
-                {filteredRows.map((row, index) => {
+                {keywords.map((row, index) => {
                   const isSelected = selectedKeywords.has(row.keyword);
                   const change = getChange(row);
                   return (
@@ -3113,7 +2929,7 @@ export function App() {
                           className={`favorite-heart-button ${row.isFavorite ? "is-favorite" : ""}`}
                           aria-label={`${row.isFavorite ? "Unfavorite" : "Favorite"} keyword ${row.keyword}`}
                           aria-pressed={row.isFavorite}
-                          disabled={favoriteMutationKeywords.has(row.keyword)}
+                          disabled={favoriteMutationKeywords.has(keywordRecordKey(keywordQuery, row.keyword))}
                           onClick={(event) => {
                             event.stopPropagation();
                             void onToggleKeywordFavorite(row.keyword, !row.isFavorite);
@@ -3138,6 +2954,7 @@ export function App() {
                             event.stopPropagation();
                             setNotesEditor({
                               appId: selectedAppId,
+                              country: DEFAULT_ASO_COUNTRY,
                               appName: selectedApp?.name ?? selectedAppId,
                               keyword: row.keyword,
                               notes: row.notes,
@@ -3152,11 +2969,14 @@ export function App() {
                 })}
               </tbody>
             </table>
+            {keywords.length === 0 && keywordTable.isLoading ? (
+              <p className="empty">Loading keywords...</p>
+            ) : null}
           </div>
-          {filteredRows.length === 0 ? (
-            <p id="empty-state" className="empty">
-              {emptyStateText}
-            </p>
+          {keywordTable.error ? (
+            <p className="empty" role="alert">{keywordTable.error}</p>
+          ) : keywords.length === 0 && !keywordTable.isLoading ? (
+            <p id="empty-state" className="empty">{emptyStateText}</p>
           ) : null}
         </Card>
       </main>
@@ -3164,16 +2984,13 @@ export function App() {
         <KeywordNotesDialog
           target={notesEditor}
           onClose={() => setNotesEditor(null)}
+          key={keywordRecordKey(notesEditor, notesEditor.keyword)}
           onSaved={(notes) => {
-            if (selectedAppIdRef.current === notesEditor.appId) {
-              setKeywords((rows) => rows.map((row) =>
-                row.keyword === notesEditor.keyword ? { ...row, notes } : row
-              ));
-              void loadKeywords(notesEditor.appId, keywordPage).catch((error) => {
-                setErrorText(toActionableErrorMessage(error, "Failed to reload keywords after saving notes"));
-              });
-            }
-            setNotesEditor(null);
+            void refreshAffectedKeywords(notesEditor, {
+              keyword: notesEditor.keyword,
+              changes: { notes },
+            });
+            setNotesEditor((current) => current === notesEditor ? null : current);
           }}
         />
       ) : null}
@@ -3222,7 +3039,7 @@ export function App() {
       {topAppsKeyword ? (
         <div
           className="dialog-backdrop"
-          onClick={() => setTopAppsKeyword(null)}
+          onClick={closeTopApps}
           role="presentation"
         >
           <section
@@ -3238,7 +3055,7 @@ export function App() {
                 type="button"
                 className="dialog-close"
                 aria-label="Close"
-                onClick={() => setTopAppsKeyword(null)}
+                onClick={closeTopApps}
               >
                 ×
               </button>
@@ -3360,10 +3177,7 @@ export function App() {
       {positionHistoryKeyword ? (
         <div
           className="dialog-backdrop"
-          onClick={() => {
-            setPositionHistoryHoverPoint(null);
-            setPositionHistoryKeyword(null);
-          }}
+          onClick={closePositionHistory}
           role="presentation"
         >
           <section
@@ -3379,10 +3193,7 @@ export function App() {
                 type="button"
                 className="dialog-close"
                 aria-label="Close"
-                onClick={() => {
-                  setPositionHistoryHoverPoint(null);
-                  setPositionHistoryKeyword(null);
-                }}
+                onClick={closePositionHistory}
               >
                 ×
               </button>

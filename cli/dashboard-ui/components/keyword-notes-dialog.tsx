@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import {
   apiWrite,
-  DEFAULT_ASO_COUNTRY,
   toActionableErrorMessage,
 } from "../app-helpers";
 import { Button } from "../ui-react";
 
 export type KeywordNotesTarget = {
   appId: string;
+  country: string;
   appName: string;
   keyword: string;
   notes: string;
@@ -49,7 +49,7 @@ export function KeywordNotesDialog({
     try {
       await apiWrite("PATCH", "/api/aso/keywords/notes", {
         appId: target.appId,
-        country: DEFAULT_ASO_COUNTRY,
+        country: target.country,
         keyword: target.keyword,
         notes,
       });
