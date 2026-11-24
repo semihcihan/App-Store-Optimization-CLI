@@ -14,9 +14,43 @@ import {
 import { normalizeCountry, normalizeKeyword } from "../../domain/keywords/policy";
 import type { AsoRouteDeps } from "./aso-route-types";
 import { getOwnedAppById } from "../../db/owned-apps";
-import { isAppChangedError, resolveAppTarget } from "../app-target";
+import { isAppChangedError, resolveAppTarget, type AppTarget } from "../app-target";
+import type { KeywordTargets } from "../keyword-targets";
 
 export function createKeywordHandlers(deps: AsoRouteDeps) {
+  const metricWork = new Map<string, AppTarget>();
+  const metricKey = (country: string, keyword: string) => JSON.stringify([country, keyword]);
+
+  function claimKeywordMetrics(app: AppTarget, scope: KeywordTargets): () => void {
+    const keys = scope.targets.map(({ keyword }) => metricKey(scope.country, keyword));
+    const busy = keys.some((key) => {
+      const owner = metricWork.get(key);
+      return owner && (owner.appId !== app.appId || owner.instanceId === app.instanceId);
+    });
+    if (busy) {
+      throw Object.assign(new Error("Some of these keywords are already being updated. Try again when that work finishes."), {
+        code: "KEYWORD_BUSY",
+      });
+    }
+    const owner = { ...app };
+    for (const key of keys) metricWork.set(key, owner);
+    return () => {
+      for (const key of keys) {
+        if (metricWork.get(key) === owner) metricWork.delete(key);
+      }
+    };
+  }
+
+  async function captureKeywordEdit(app: AppTarget, country: string, keyword: string, associationId?: string) {
+    const [target] = await runDashboardDbTask("readKeywordTargets", [app.appId, country, [keyword]], { app });
+    if (associationId !== undefined && associationId !== target.associationId) {
+      throw Object.assign(new Error("This keyword was removed or re-added. Reload its page and try again."), {
+        code: "KEYWORD_CHANGED",
+      });
+    }
+    return target.associationId === null ? undefined : { country, targets: [target] };
+  }
+
   async function handleApiAsoKeywordsPost(
     req: http.IncomingMessage,
     res: http.ServerResponse
@@ -26,6 +60,7 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       instanceId?: string;
       keywords?: string[];
       country?: string;
+      removalIds?: Record<string, string | null>;
     }>(req, res);
     if (!body) {
       return;
@@ -57,7 +92,14 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       await runDashboardDbTask("ensureDefaultResearchAppExists", []);
     }
     const app = resolveAppTarget(appId, body.instanceId);
-    const keywordsToAdd = await runDashboardDbTask("keywordsToAdd", [appId, country, keywords], { app });
+    const snapshot = await runDashboardDbTask("readKeywordTargets", [appId, country, keywords], { app });
+    const candidates = snapshot.filter(({ associationId }) => associationId === null);
+    const targets = candidates.filter(({ keyword, removalId }) =>
+      !body.removalIds || (Object.prototype.hasOwnProperty.call(body.removalIds, keyword) && body.removalIds[keyword] === removalId));
+    const keywordsToAdd = targets.map(({ keyword }) => keyword);
+    const removalIds = Object.fromEntries(targets.map(({ keyword, removalId }) => [keyword, removalId]));
+    const scope = { country, targets };
+    const canceledCount = candidates.length - targets.length;
     logger.debug("[aso-dashboard] request", {
       method: "POST",
       path: "/api/aso/keywords",
@@ -74,6 +116,7 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
           cachedCount: 0,
           pendingCount: 0,
           failedCount: 0,
+          ...(canceledCount > 0 && { skippedCount: canceledCount }),
         },
       });
       logger.debug("[aso-dashboard] response", {
@@ -89,25 +132,37 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
     }
 
     if (deps.isDashboardAuthInProgress()) {
-      deps.sendApiError(
-        res,
-        409,
-        "AUTH_IN_PROGRESS",
-        "Reauthentication is in progress. Finish it in terminal and retry."
-      );
+      deps.sendJson(res, 409, {
+        success: false,
+        errorCode: "AUTH_IN_PROGRESS",
+        error: "Reauthentication is in progress. Finish it in terminal and retry.",
+        removalIds,
+      });
       return;
     }
 
+    let release: (() => void) | undefined;
+    let backgroundOwnsClaim = false;
     try {
-      const { hits, pendingItems, orderRefreshKeywords, failedKeywords } =
+      release = claimKeywordMetrics(app, scope);
+      const stage =
         await withDashboardDbWrites(false, () =>
           keywordPipelineService.runPopularityStage(country, keywordsToAdd, {
             allowInteractiveAuthRecovery: false,
           }),
-          app
+          app,
+          scope
         );
-      await runDashboardDbTask("createAppKeywords", [appId, keywordsToAdd, country], { app });
+      const created = await runDashboardDbTask("commitKeywordAdd", [appId, scope], { app });
+      const createdKeywords = new Set(created.map(({ keyword }) => keyword));
+      const wasCreated = (keyword: string) => createdKeywords.has(normalizeKeyword(keyword));
+      const hits = stage.hits.filter(({ keyword }) => wasCreated(keyword));
+      const failedKeywords = stage.failedKeywords.filter(({ keyword }) => wasCreated(keyword));
+      const pendingItems = stage.pendingItems.filter(({ keyword }) => wasCreated(keyword));
+      const orderRefreshKeywords = stage.orderRefreshKeywords.filter(wasCreated);
       const pendingCount = pendingItems.length + orderRefreshKeywords.length;
+      const skippedCount = canceledCount + targets.length - created.length;
+      const backgroundScope = { country, targets: created };
 
       deps.sendJson(res, 201, {
         success: true,
@@ -115,6 +170,7 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
           cachedCount: hits.length,
           pendingCount,
           failedCount: failedKeywords.length,
+          ...(skippedCount > 0 && { skippedCount }),
           ...(hasSearchAdsUnavailableFailure(failedKeywords) && { searchAdsUnavailable: true }),
         },
       });
@@ -142,13 +198,15 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
             withDashboardDbWrites(
               true,
               () => keywordPipelineService.enrichAndPersist(country, pendingItems),
-              app
+              app,
+              backgroundScope
             )
               .catch(async (err) => {
                 if (isAppChangedError(err)) return null;
                 await withDashboardDbWrites(true, () =>
                   keywordPipelineService.persistBackgroundEnrichmentCrashFailures(country, pendingItems, err),
-                  app
+                  app,
+                  backgroundScope
                 );
                 deps.reportDashboardError(err, {
                   method: "POST",
@@ -195,7 +253,8 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
           backgroundTasks.push(
             withDashboardDbWrites(true, () =>
               keywordPipelineService.refreshOrder(country, orderRefreshKeywords),
-              app
+              app,
+              backgroundScope
             )
               .catch((err) => {
                 if (isAppChangedError(err)) return null;
@@ -233,7 +292,11 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
           );
         }
 
-        void Promise.all(backgroundTasks).catch((error) => {
+        backgroundOwnsClaim = true;
+        void Promise.allSettled(backgroundTasks).then((results) => {
+          const failure = results.find((result) => result.status === "rejected");
+          if (!failure) return;
+          const error = failure.reason;
           if (isAppChangedError(error)) return;
           deps.reportDashboardError(error, {
             method: "POST",
@@ -242,16 +305,16 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
             country,
             phase: "background-keyword-persistence",
           });
-        });
+        }).finally(release);
       }
     } catch (err) {
       if (isAsoAuthReauthRequiredError(err)) {
-        deps.sendApiError(
-          res,
-          401,
-          "AUTH_REQUIRED",
-          "Apple Search Ads session expired. Reauthenticate from the dashboard and retry."
-        );
+        deps.sendJson(res, 401, {
+          success: false,
+          errorCode: "AUTH_REQUIRED",
+          error: "Apple Search Ads session expired. Reauthenticate from the dashboard and retry.",
+          removalIds,
+        });
         return;
       }
 
@@ -278,6 +341,8 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
         publicError.errorCode,
         publicError.message
       );
+    } finally {
+      if (!backgroundOwnsClaim) release?.();
     }
   }
 
@@ -290,12 +355,13 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       instanceId?: string;
       keywords?: string[];
       country?: string;
+      associationIds?: Record<string, string>;
     }>(req, res);
     if (!body) {
       return;
     }
     const appId = body.appId ?? DEFAULT_RESEARCH_APP_ID;
-    const keywords = body.keywords ?? [];
+    const keywords = keywordPipelineService.normalizeKeywords(body.keywords ?? []);
     const country = normalizeCountry(body.country);
     const startedAt = Date.now();
     logger.debug("[aso-dashboard] request", {
@@ -316,7 +382,15 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
     }
     const app = resolveAppTarget(appId, body.instanceId);
     try {
-      const removedCount = await runDashboardDbTask("deleteAppKeywords", [appId, keywords, country], { app });
+      const { removedCount, acceptedKeywords } = await runDashboardDbTask(
+        "commitKeywordRemoval", [appId, country, keywords, body.associationIds], { app }
+      );
+      for (const keyword of acceptedKeywords) {
+        const key = metricKey(country, keyword);
+        const owner = metricWork.get(key);
+        if (owner?.appId === appId && owner.instanceId === app.instanceId) metricWork.delete(key);
+      }
+      const skippedCount = keywords.length - acceptedKeywords.length;
       logger.debug("[aso-dashboard] response", {
         method: "DELETE",
         path: "/api/aso/keywords",
@@ -324,7 +398,9 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
         durationMs: Date.now() - startedAt,
         removedCount,
       });
-      deps.sendJson(res, 200, { success: true, data: { removedCount } });
+      deps.sendJson(res, 200, {
+        success: true, data: { removedCount, ...(skippedCount > 0 && { skippedCount }) },
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const publicError = deps.toUserSafeError(err, "Failed to delete keywords");
@@ -377,15 +453,25 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
     }
 
     const app = resolveAppTarget(appId, body.instanceId);
+    let release: (() => void) | undefined;
     try {
+      const targets = await runDashboardDbTask("readFailedKeywordTargets", [appId, country], { app });
+      const scope = { country, targets };
+      release = claimKeywordMetrics(app, scope);
       const retryResult = await withDashboardDbWrites(false, () =>
-        keywordPipelineService.retryFailed(appId, country),
-        app
+        keywordPipelineService.retryKeywordMetrics(country, targets.map(({ keyword }) => keyword)),
+        app,
+        scope
       );
-      resolveAppTarget(appId, app.instanceId);
+      const result = await runDashboardDbTask("keywordRetryResult", [appId, scope], { app });
+      const skippedCount = targets.length - result.retriedCount;
       deps.sendJson(res, 200, {
         success: true,
-        data: retryResult,
+        data: {
+          ...result,
+          ...(skippedCount > 0 && { skippedCount }),
+          ...(result.failedCount > 0 && retryResult.searchAdsUnavailable && { searchAdsUnavailable: true }),
+        },
       });
     } catch (error) {
       if (isAsoAuthReauthRequiredError(error)) {
@@ -413,6 +499,8 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
         publicError.errorCode,
         publicError.message
       );
+    } finally {
+      release?.();
     }
   }
 
@@ -425,6 +513,7 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       instanceId?: string;
       keywords?: string[];
       country?: string;
+      associationIds?: Record<string, string>;
     }>(req, res);
     if (!body) {
       return;
@@ -462,21 +551,34 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
     }
 
     const app = resolveAppTarget(appId, body.instanceId);
+    let release: (() => void) | undefined;
     try {
+      const snapshot = await runDashboardDbTask("readKeywordTargets", [appId, country, keywords], { app });
+      const targets = snapshot.filter(({ keyword, associationId }) =>
+        associationId !== null &&
+        (!Object.prototype.hasOwnProperty.call(body.associationIds ?? {}, keyword) || body.associationIds?.[keyword] === associationId));
+      const scope = { country, targets };
+      release = claimKeywordMetrics(app, scope);
       const result = await withDashboardDbWrites(false, () =>
-        keywordPipelineService.forceRefresh(country, keywords, {
+        keywordPipelineService.forceRefresh(country, targets.map(({ keyword }) => keyword), {
           allowInteractiveAuthRecovery: false,
         }),
-        app
+        app,
+        scope
       );
-      resolveAppTarget(appId, app.instanceId);
+      const active = await runDashboardDbTask("matchingKeywordTargets", [appId, scope], { app });
+      const activeKeywords = new Set(active.map(({ keyword }) => keyword));
+      const succeeded = result.items.filter(({ keyword }) => activeKeywords.has(normalizeKeyword(keyword)));
+      const failed = result.failedKeywords.filter(({ keyword }) => activeKeywords.has(normalizeKeyword(keyword)));
+      const skippedCount = keywords.length - active.length;
       deps.sendJson(res, 200, {
         success: true,
         data: {
           requestedCount: keywords.length,
-          succeededCount: result.items.length,
-          failedCount: result.failedKeywords.length,
-          ...(hasSearchAdsUnavailableFailure(result.failedKeywords) && { searchAdsUnavailable: true }),
+          succeededCount: succeeded.length,
+          failedCount: failed.length,
+          ...(skippedCount > 0 && { skippedCount }),
+          ...(hasSearchAdsUnavailableFailure(failed) && { searchAdsUnavailable: true }),
         },
       });
     } catch (error) {
@@ -506,6 +608,8 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
         publicError.errorCode,
         publicError.message
       );
+    } finally {
+      release?.();
     }
   }
 
@@ -517,6 +621,7 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       appId?: unknown;
       instanceId?: string;
       keyword?: unknown;
+      associationId?: string;
       notes?: unknown;
       country?: string;
     }>(req, res);
@@ -529,7 +634,10 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       return;
     }
     const app = resolveAppTarget(appId, body.instanceId);
-    const updated = await runDashboardDbTask("setAppKeywordNotes", [appId, keyword, body.notes, country], { app });
+    const scope = await captureKeywordEdit(app, country, keyword, body.associationId);
+    const updated = scope && await runDashboardDbTask(
+      "setAppKeywordNotes", [appId, keyword, body.notes, country], { app, keywords: scope }
+    );
     if (!updated) {
       deps.sendApiError(res, 404, "NOT_FOUND", "Keyword association was not found for this app.");
       return;
@@ -548,6 +656,7 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       appId?: string;
       instanceId?: string;
       keyword?: string;
+      associationId?: string;
       isFavorite?: boolean;
       country?: string;
     }>(req, res);
@@ -555,7 +664,7 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       return;
     }
     const appId = body.appId ?? DEFAULT_RESEARCH_APP_ID;
-    const keyword = body.keyword?.trim() ?? "";
+    const keyword = normalizeKeyword(body.keyword ?? "");
     const country = normalizeCountry(body.country);
     if (!keyword) {
       deps.sendApiError(
@@ -578,7 +687,10 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
 
     const app = resolveAppTarget(appId, body.instanceId);
     try {
-      const updated = await runDashboardDbTask("setAppKeywordFavorite", [appId, keyword, body.isFavorite, country], { app });
+      const scope = await captureKeywordEdit(app, country, keyword, body.associationId);
+      const updated = scope && await runDashboardDbTask(
+        "setAppKeywordFavorite", [appId, keyword, body.isFavorite, country], { app, keywords: scope }
+      );
       if (!updated) {
         deps.sendApiError(
           res,

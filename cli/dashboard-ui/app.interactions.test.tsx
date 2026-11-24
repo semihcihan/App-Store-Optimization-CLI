@@ -90,6 +90,7 @@ function buildFetchMock(params: {
   onPostApps?: (payload: any) => void;
   onDeleteApps?: (payload: any) => void;
   onDeleteKeywords?: (payload: any) => void;
+  deleteKeywordsResult?: { removedCount: number; skippedCount?: number };
   onRetryFailed?: (payload: any) => void;
   retryFailedResult?: {
     retriedCount: number;
@@ -279,7 +280,7 @@ function buildFetchMock(params: {
 
     if (method === "DELETE" && url === "/api/aso/keywords") {
       params.onDeleteKeywords?.(body);
-      return jsonResponse(200, { success: true, data: { removedCount: 1 } });
+      return jsonResponse(200, { success: true, data: params.deleteKeywordsResult ?? { removedCount: 1 } });
     }
 
     if (method === "POST" && url === "/api/aso/keywords/retry-failed") {
@@ -650,6 +651,35 @@ describe("dashboard app interactions", () => {
         country: "US",
       })
     );
+  });
+
+  it("sends the selected association and reports the committed delete count", async () => {
+    const onDeleteKeywords = jest.fn();
+    global.fetch = buildFetchMock({
+      initialApps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
+      keywordsByAppId: {
+        [DEFAULT_RESEARCH_APP_ID]: [
+          { keyword: "Guided Meditation", normalizedKeyword: "meditation", associationId: "original-row" },
+        ],
+      },
+      onDeleteKeywords,
+      deleteKeywordsResult: { removedCount: 0, skippedCount: 1 },
+    }) as typeof fetch;
+    render(<App />);
+
+    const keyword = await screen.findByText("Guided Meditation");
+    fireEvent.contextMenu(keyword.closest("tr")!);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    const dialog = await screen.findByRole("dialog", { name: "Delete keywords?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+
+    await screen.findByText("Deleted 0 keywords. Skipped 1 keyword whose association changed.");
+    expect(onDeleteKeywords).toHaveBeenCalledWith({
+      appId: DEFAULT_RESEARCH_APP_ID,
+      country: "US",
+      keywords: ["meditation"],
+      associationIds: { meditation: "original-row" },
+    });
   });
 
   it("deletes an app from sidebar using right-click action", async () => {

@@ -8,9 +8,11 @@ import { Button } from "../ui-react";
 export type KeywordNotesTarget = {
   appId: string;
   instanceId?: string;
+  associationId?: string;
   country: string;
   appName: string;
   keyword: string;
+  normalizedKeyword: string;
   notes: string;
 };
 
@@ -51,8 +53,9 @@ export function KeywordNotesDialog({
       await apiWrite("PATCH", "/api/aso/keywords/notes", {
         appId: target.appId,
         instanceId: target.instanceId,
+        associationId: target.associationId,
         country: target.country,
-        keyword: target.keyword,
+        keyword: target.normalizedKeyword,
         notes,
       });
       onSaved(notes);

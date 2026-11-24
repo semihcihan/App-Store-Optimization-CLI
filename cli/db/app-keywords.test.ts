@@ -14,7 +14,7 @@ import {
   setAppKeywordFavorite,
   setAppKeywordNotes,
 } from "./app-keywords";
-import { closeDbForTests } from "./store";
+import { closeDbForTests, getDb } from "./store";
 
 const TEST_DB_PATH = path.join(
   os.tmpdir(),
@@ -143,9 +143,19 @@ describe("app-keywords", () => {
     expect(listByApp("app1")[0]).toMatchObject({
       keyword: "legacy", isFavorite: true, previousPosition: 8, addedAt: "2026-01-01", notes: "",
     });
+    const readAssociationId = () => getDb().prepare(
+      "SELECT association_id FROM app_keywords WHERE app_id = 'app1' AND keyword = 'legacy' AND country = 'US'"
+    ).pluck().get();
+    const originalAssociationId = readAssociationId();
+    expect(originalAssociationId).toEqual(expect.stringMatching(/^[0-9a-f]{32}$/));
     expect(setAppKeywordNotes("app1", "legacy", "Migrated note")).toBe(true);
     closeDbForTests();
     expect(listByApp("app1")[0].notes).toBe("Migrated note");
+    expect(readAssociationId()).toBe(originalAssociationId);
+    deleteAppKeywords("app1", ["legacy"]);
+    createAppKeyword("app1", "legacy");
+    expect(readAssociationId()).toEqual(expect.stringMatching(/^[0-9a-f]{32}$/));
+    expect(readAssociationId()).not.toBe(originalAssociationId);
   });
 
   it("returns latest addedAt per app", () => {

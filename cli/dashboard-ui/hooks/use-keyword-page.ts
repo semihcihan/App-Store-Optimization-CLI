@@ -14,6 +14,8 @@ import { normalizeKeyword } from "../../domain/keywords/policy";
 import { useLatestRead } from "./use-latest-read";
 
 type KeywordRow = RankRow & {
+  normalizedKeyword: string;
+  associationId?: string;
   isBrandKeyword: boolean | null;
   isFavorite: boolean;
   notes: string;
@@ -22,7 +24,8 @@ type KeywordRow = RankRow & {
 
 type KeywordPagePayload = {
   items: Array<
-    Omit<KeywordRow, "previousPosition" | "currentPosition" | "popularity"> & {
+    Omit<KeywordRow, "previousPosition" | "currentPosition" | "popularity" | "normalizedKeyword"> & {
+      normalizedKeyword?: string;
       popularity: number | null;
       positions?: Array<{
         appId: string;
@@ -46,17 +49,19 @@ type KeywordPage = Omit<KeywordPagePayload, "items"> &
 type PageRequest = { query: KeywordQuery; page: number };
 type RowEdit = {
   keyword: string;
+  associationId?: string;
   changes: Partial<Pick<KeywordRow, "notes" | "isFavorite">>;
 };
 
 const EMPTY_ROWS: KeywordRow[] = [];
 
-export function keywordRecordKey(scope: KeywordScope, keyword: string): string {
+export function keywordRecordKey(scope: KeywordScope, keyword: string, associationId?: string): string {
   return JSON.stringify([
     scope.country,
     scope.appId,
     scope.instanceId,
     normalizeKeyword(keyword),
+    associationId,
   ]);
 }
 
@@ -103,6 +108,8 @@ export function useKeywordPage(query: KeywordQuery, enabled: boolean) {
           );
           return {
             keyword: item.keyword,
+            normalizedKeyword: item.normalizedKeyword ?? normalizeKeyword(item.keyword),
+            associationId: item.associationId,
             popularity: item.popularity ?? 0,
             difficultyScore: item.difficultyScore,
             isBrandKeyword: item.isBrandKeyword ?? null,
@@ -183,7 +190,7 @@ export function useKeywordPage(query: KeywordQuery, enabled: boolean) {
         return {
           ...current,
           rows: current.rows.map((row) =>
-            normalizeKeyword(row.keyword) === keyword
+            row.normalizedKeyword === keyword && row.associationId === edit.associationId
               ? { ...row, ...edit.changes }
               : row
           ),

@@ -37,6 +37,7 @@ import { createServerRequestHandler } from "./server";
 import { getPackageUpdateStatus } from "../services/runtime/version-check-service";
 import { DEFAULT_RESEARCH_APP_ID } from "../shared/aso-research";
 import { logger } from "../utils/logger";
+import { readKeywordTargets, type KeywordTargets } from "./keyword-targets";
 import { fetchSensorTowerMetricsForApps } from "../services/sensortower/sensortower-app-service";
 import {
   getSensorTowerAppMetrics,
@@ -50,13 +51,25 @@ const mockReleaseRefresh = jest.fn();
 
 jest.mock("./dashboard-db", () => ({
   withDashboardDbWrites: (_background: boolean, operation: () => unknown) => operation(),
-  runDashboardDbTask: async (name: string, args: unknown[], { app }: { app?: unknown } = {}) => {
+  runDashboardDbTask: async (name: string, args: unknown[], { app, keywords }: { app?: unknown; keywords?: unknown } = {}) => {
     if (name === "refreshCandidates") return mockDiscoverRefresh(...args);
     if (name === "releaseRefreshCandidates") return mockReleaseRefresh(...args);
     return jest.requireActual<{
-      executeDashboardDbTask: (name: string, args: unknown[], app?: unknown) => unknown;
-    }>("./dashboard-db-tasks").executeDashboardDbTask(name, args, app);
+      executeDashboardDbTask: (name: string, args: unknown[], app?: unknown, keywords?: unknown) => unknown;
+    }>("./dashboard-db-tasks").executeDashboardDbTask(name, args, app, keywords);
   },
+}));
+
+jest.mock("./keyword-targets", () => ({
+  ...jest.requireActual<object>("./keyword-targets"),
+  readKeywordTargets: jest.fn(),
+  readFailedKeywordTargets: jest.fn(() => []),
+  matchingKeywordTargets: (_appId: string, scope: KeywordTargets) => scope.targets,
+  commitKeywordRemoval: (appId: string, country: string, keywords: string[]) => ({
+    removedCount: jest.requireMock<typeof import("../db/app-keywords")>("../db/app-keywords")
+      .deleteAppKeywords(appId, keywords, country),
+    acceptedKeywords: keywords,
+  }),
 }));
 
 jest.mock("../services/runtime/version-check-service", () => ({
@@ -125,11 +138,7 @@ jest.mock("../services/keywords/keyword-pipeline-service", () => ({
     })),
     persistBackgroundEnrichmentCrashFailures: jest.fn(),
     refreshOrder: jest.fn(async () => []),
-    retryFailed: jest.fn(async () => ({
-      retriedCount: 0,
-      succeededCount: 0,
-      failedCount: 0,
-    })),
+    retryKeywordMetrics: jest.fn(async () => ({})),
     forceRefresh: jest.fn(async () => ({
       items: [],
       failedKeywords: [],
@@ -313,7 +322,7 @@ describe("dashboard server routes", () => {
     keywordPipelineService.runPopularityStage
   );
   const mockRefreshOrder = jest.mocked(keywordPipelineService.refreshOrder);
-  const mockRetryFailed = jest.mocked(keywordPipelineService.retryFailed);
+  const mockRetryFailed = jest.mocked(keywordPipelineService.retryKeywordMetrics);
   const mockForceRefresh = jest.mocked(keywordPipelineService.forceRefresh);
   const mockIsAsoAuthReauthRequiredError = jest.mocked(isAsoAuthReauthRequiredError);
 
@@ -329,6 +338,9 @@ describe("dashboard server routes", () => {
       })),
     } as any);
     mockGetOwnedAppById.mockImplementation((id) => ({ id, instanceId: "current", name: id }) as any);
+    jest.mocked(readKeywordTargets).mockImplementation((_appId, _country, keywords) =>
+      keywords.map((keyword) => ({ keyword, associationId: "fixture", removalId: null }))
+    );
     mockDeleteOwnedAppById.mockReturnValue(0);
     mockListOwnedApps.mockReturnValue([]);
     mockGetAppLastKeywordAddedAtMap.mockReturnValue(new Map());
@@ -359,11 +371,7 @@ describe("dashboard server routes", () => {
       filteredOut: [],
     });
     mockRefreshOrder.mockResolvedValue([]);
-    mockRetryFailed.mockResolvedValue({
-      retriedCount: 0,
-      succeededCount: 0,
-      failedCount: 0,
-    });
+    mockRetryFailed.mockResolvedValue({});
     mockForceRefresh.mockResolvedValue({
       items: [],
       failedKeywords: [],
@@ -2002,6 +2010,9 @@ describe("dashboard server routes", () => {
   });
 
   it("maps add-keywords errors to public API error codes", async () => {
+    jest.mocked(readKeywordTargets).mockImplementation((_appId, _country, keywords) =>
+      keywords.map((keyword) => ({ keyword, associationId: null, removalId: null }))
+    );
     mockFetchKeywordStage.mockRejectedValueOnce(new Error("Too many requests"));
     const rateLimited = await request({
       method: "POST",
@@ -2030,6 +2041,7 @@ describe("dashboard server routes", () => {
   });
 
   it("maps inaccessible Primary App ID errors to the reconfigure error code", async () => {
+    jest.mocked(readKeywordTargets).mockReturnValueOnce([{ keyword: "term", associationId: null, removalId: null }]);
     mockFetchKeywordStage.mockRejectedValueOnce(
       new Error(
         "Primary App ID 345345 is not accessible for this Apple Ads account. (messageCode=NO_USER_OWNED_APPS_FOUND_CODE)"
@@ -2051,6 +2063,7 @@ describe("dashboard server routes", () => {
   });
 
   it("returns auth-required for keyword routes when reauth is required", async () => {
+    jest.mocked(readKeywordTargets).mockReturnValueOnce([{ keyword: "failed-term", associationId: null, removalId: null }]);
     mockIsAsoAuthReauthRequiredError.mockReturnValue(true);
     mockFetchKeywordStage.mockRejectedValue(new Error("session expired"));
     mockRetryFailed.mockRejectedValue(new Error("session expired"));

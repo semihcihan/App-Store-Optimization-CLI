@@ -1,30 +1,23 @@
 import { PassThrough } from "stream";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { jest } from "@jest/globals";
 import { createAppKeywords, listByApp } from "../db/app-keywords";
-import { getOwnedAppById } from "../db/owned-apps";
+import { deleteKeywordFailures, upsertKeywordFailures } from "../db/aso-keyword-failures";
+import { deleteOwnedAppById, upsertOwnedApps } from "../db/owned-apps";
+import { closeDbForTests } from "../db/store";
 import { keywordPipelineService } from "../services/keywords/keyword-pipeline-service";
+import { isAsoAuthReauthRequiredError } from "../services/keywords/aso-popularity-service";
 import { createServerRequestHandler } from "./server";
 import { logger } from "../utils/logger";
 
-jest.mock("../db/store", () => ({
-  getDb: () => ({
-    transaction: (operation: () => unknown) => Object.assign(operation, { immediate: operation }),
-  }),
-}));
-
 jest.mock("./dashboard-db", () => ({
   withDashboardDbWrites: (_background: boolean, operation: () => unknown) => operation(),
-  runDashboardDbTask: async (name: string, args: unknown[], { app }: { app?: unknown } = {}) =>
+  runDashboardDbTask: async (name: string, args: unknown[], { app, keywords }: { app?: unknown; keywords?: unknown } = {}) =>
     jest.requireActual<{
-      executeDashboardDbTask: (name: string, args: unknown[], app?: unknown) => unknown;
-    }>("./dashboard-db-tasks").executeDashboardDbTask(name, args, app),
-}));
-
-jest.mock("../db/owned-apps", () => ({
-  getOwnedAppById: jest.fn((id: string) => ({ id, instanceId: "current" })),
-  listOwnedApps: jest.fn(() => []),
-  upsertOwnedApps: jest.fn(),
-  updateOwnedAppSnapshots: jest.fn(),
+      executeDashboardDbTask: (name: string, args: unknown[], app?: unknown, keywords?: unknown) => unknown;
+    }>("./dashboard-db-tasks").executeDashboardDbTask(name, args, app, keywords),
 }));
 
 jest.mock("../db/aso-keywords", () => ({
@@ -36,20 +29,6 @@ jest.mock("../db/aso-apps", () => ({
   upsertCompetitorAppDocs: jest.fn(),
 }));
 
-jest.mock("../db/app-keywords", () => ({
-  listByApp: jest.fn(() => []),
-  createAppKeywords: jest.fn(),
-  deleteAppKeywords: jest.fn(() => 0),
-  getAppLastKeywordAddedAtMap: jest.fn(() => new Map()),
-  setAppKeywordFavorite: jest.fn(() => true),
-}));
-
-jest.mock("../db/aso-keyword-failures", () => ({
-  listKeywordFailuresForApp: jest.fn(() => []),
-  getKeywordFailures: jest.fn(() => []),
-  deleteKeywordFailures: jest.fn(() => 0),
-}));
-
 jest.mock("../services/keywords/keyword-pipeline-service", () => ({
   keywordPipelineService: {
     normalizeKeywords: jest.fn((input: string[]) =>
@@ -59,7 +38,7 @@ jest.mock("../services/keywords/keyword-pipeline-service", () => ({
     enrichAndPersist: jest.fn(),
     persistBackgroundEnrichmentCrashFailures: jest.fn(),
     refreshOrder: jest.fn(),
-    retryFailed: jest.fn(),
+    retryKeywordMetrics: jest.fn(),
     forceRefresh: jest.fn(),
     refreshStartup: jest.fn(async () => []),
   },
@@ -148,9 +127,9 @@ function requestJson(params: {
 }
 
 describe("dashboard server keyword add flow", () => {
+  let directory: string;
+  const previousPath = process.env.ASO_DB_PATH;
   const mockLogger = jest.mocked(logger);
-  const mockListByApp = jest.mocked(listByApp);
-  const mockCreateAppKeywords = jest.mocked(createAppKeywords);
   const mockFetchKeywordStage = jest.mocked(
     keywordPipelineService.runPopularityStage
   );
@@ -159,13 +138,15 @@ describe("dashboard server keyword add flow", () => {
     keywordPipelineService.persistBackgroundEnrichmentCrashFailures
   );
   const mockRefreshOrder = jest.mocked(keywordPipelineService.refreshOrder);
-  const mockRetryFailed = jest.mocked(keywordPipelineService.retryFailed);
+  const mockRetryFailed = jest.mocked(keywordPipelineService.retryKeywordMetrics);
   const mockForceRefresh = jest.mocked(keywordPipelineService.forceRefresh);
 
   beforeEach(() => {
     jest.clearAllMocks();
-    jest.mocked(getOwnedAppById).mockImplementation((id) => ({ id, instanceId: "current" }) as any);
-    mockListByApp.mockReturnValue([]);
+    directory = mkdtempSync(join(tmpdir(), "aso-keyword-routes-"));
+    process.env.ASO_DB_PATH = join(directory, "keywords.sqlite");
+    upsertOwnedApps([{ id: "app-1", kind: "owned", name: "Original" }]);
+    jest.mocked(isAsoAuthReauthRequiredError).mockReturnValue(false);
     mockFetchKeywordStage.mockResolvedValue({
       hits: [],
       pendingItems: [],
@@ -179,16 +160,19 @@ describe("dashboard server keyword add flow", () => {
     });
     mockPersistBackgroundEnrichmentCrashFailures.mockResolvedValue(undefined);
     mockRefreshOrder.mockResolvedValue([]);
-    mockRetryFailed.mockResolvedValue({
-      retriedCount: 0,
-      succeededCount: 0,
-      failedCount: 0,
-    });
+    mockRetryFailed.mockResolvedValue({});
     mockForceRefresh.mockResolvedValue({
       items: [],
       failedKeywords: [],
       filteredOut: [],
     });
+  });
+
+  afterEach(() => {
+    closeDbForTests();
+    if (previousPath === undefined) delete process.env.ASO_DB_PATH;
+    else process.env.ASO_DB_PATH = previousPath;
+    rmSync(directory, { recursive: true, force: true });
   });
 
   it.each([false, true])("rejects a keyword add after deletion (re-added: %s)", async (readded) => {
@@ -208,15 +192,14 @@ describe("dashboard server keyword add flow", () => {
       body: { appId: "app-1", country: "US", keywords: ["term"] },
     });
     await popularityStarted;
-    jest.mocked(getOwnedAppById).mockReturnValue(readded
-      ? { id: "app-1", instanceId: "replacement" } as any
-      : null);
+    deleteOwnedAppById("app-1");
+    if (readded) upsertOwnedApps([{ id: "app-1", kind: "owned", name: "Replacement" }]);
     finishPopularity();
 
     const response = await pending;
     expect(response.statusCode).toBe(409);
     expect(response.body.errorCode).toBe("APP_CHANGED");
-    expect(mockCreateAppKeywords).not.toHaveBeenCalled();
+    expect(listByApp("app-1")).toEqual([]);
   });
 
   it("rejects an auth retry submitted with the deleted app's identity", async () => {
@@ -228,6 +211,95 @@ describe("dashboard server keyword add flow", () => {
     expect(response.statusCode).toBe(409);
     expect(response.body.errorCode).toBe("APP_CHANGED");
     expect(mockFetchKeywordStage).not.toHaveBeenCalled();
+  });
+
+  it("cancels a pending add for the deleted keyword and lets an unrelated note save commit", async () => {
+    upsertOwnedApps([{ id: "app-2", kind: "owned", name: "Other app" }]);
+    createAppKeywords("app-2", ["another"]);
+    let release!: (result: Awaited<ReturnType<typeof keywordPipelineService.runPopularityStage>>) => void;
+    let signalStarted!: () => void;
+    const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+    mockFetchKeywordStage.mockImplementationOnce(() => new Promise((resolve) => {
+      release = resolve;
+      signalStarted();
+    }));
+
+    const original = requestJson({
+      method: "POST", path: "/api/aso/keywords",
+      body: { appId: "app-1", country: "US", keywords: [" Term ", "retained"] },
+    });
+    await started;
+    const duplicate = await requestJson({
+      method: "POST", path: "/api/aso/keywords",
+      body: { appId: "app-1", country: "US", keywords: ["TERM"] },
+    });
+    expect(duplicate.body.errorCode).toBe("KEYWORD_BUSY");
+    const edited = await requestJson({
+      method: "PATCH", path: "/api/aso/keywords/notes",
+      body: { appId: "app-2", country: "US", keyword: "another", notes: "independent edit" },
+    });
+    expect(edited.statusCode).toBe(200);
+    expect(listByApp("app-2")).toMatchObject([{ keyword: "another", notes: "independent edit" }]);
+
+    const deleted = await requestJson({
+      method: "DELETE", path: "/api/aso/keywords",
+      body: { appId: "app-1", country: "US", keywords: [" term "] },
+    });
+    expect(deleted.body.data).toEqual({ removedCount: 0 });
+
+    release({
+      hits: [], pendingItems: [{ keyword: "term", popularity: 40 }, { keyword: "retained", popularity: 35 }],
+      orderRefreshKeywords: [], failedKeywords: [], filteredOut: [],
+    });
+    const response = await original;
+    expect(response.body.data).toEqual({ cachedCount: 0, pendingCount: 1, failedCount: 0, skippedCount: 1 });
+    expect(listByApp("app-1").map(({ keyword }) => keyword)).toEqual(["retained"]);
+    expect(mockEnrichKeywords).toHaveBeenCalledWith("US", [{ keyword: "retained", popularity: 35 }]);
+  });
+
+  it("preserves a deletion made while a pending add is waiting for reauthentication", async () => {
+    jest.mocked(isAsoAuthReauthRequiredError).mockReturnValueOnce(true);
+    mockFetchKeywordStage.mockRejectedValueOnce(new Error("fixture auth required"));
+    const body = { appId: "app-1", country: "US", keywords: ["term"] };
+    const initial = await requestJson({ method: "POST", path: "/api/aso/keywords", body });
+    expect(initial.statusCode).toBe(401);
+    expect(initial.body.removalIds).toEqual({ term: null });
+
+    await requestJson({ method: "DELETE", path: "/api/aso/keywords", body });
+    const resumed = await requestJson({
+      method: "POST", path: "/api/aso/keywords", body: { ...body, removalIds: initial.body.removalIds },
+    });
+    expect(resumed.body.data).toEqual({ cachedCount: 0, pendingCount: 0, failedCount: 0, skippedCount: 1 });
+    expect(mockFetchKeywordStage).toHaveBeenCalledTimes(1);
+    expect(listByApp("app-1")).toEqual([]);
+  });
+
+  it("reports a deleted association as skipped when a retry finishes", async () => {
+    createAppKeywords("app-1", ["term"]);
+    upsertKeywordFailures("US", [{
+      keyword: "term", stage: "popularity", reasonCode: "FIXTURE", message: "Fixture failure", retryable: true, attempts: 1,
+    }]);
+    let release!: () => void;
+    let signalStarted!: () => void;
+    const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+    mockRetryFailed.mockImplementationOnce(() => new Promise((resolve) => {
+      release = () => resolve({});
+      signalStarted();
+    }));
+    const body = { appId: "app-1", country: "US" };
+    const pending = requestJson({ method: "POST", path: "/api/aso/keywords/retry-failed", body });
+    await started;
+    const duplicate = await requestJson({ method: "POST", path: "/api/aso/keywords/retry-failed", body });
+    expect(duplicate.body.errorCode).toBe("KEYWORD_BUSY");
+    const deleted = await requestJson({
+      method: "DELETE", path: "/api/aso/keywords", body: { ...body, keywords: ["term"] },
+    });
+    expect(deleted.body.data).toEqual({ removedCount: 1 });
+    release();
+    const response = await pending;
+    expect(response.body.data).toEqual({ retriedCount: 0, succeededCount: 0, failedCount: 0, skippedCount: 1 });
+    expect(mockRetryFailed).toHaveBeenCalledTimes(1);
+    expect(listByApp("app-1")).toEqual([]);
   });
 
   it("rejects over-limit keyword requests before association lookup and stage calls", async () => {
@@ -247,9 +319,8 @@ describe("dashboard server keyword add flow", () => {
       errorCode: "INVALID_REQUEST",
       error: "A maximum of 100 keywords is supported per request.",
     });
-    expect(mockListByApp).not.toHaveBeenCalled();
     expect(mockFetchKeywordStage).not.toHaveBeenCalled();
-    expect(mockCreateAppKeywords).not.toHaveBeenCalled();
+    expect(listByApp("app-1")).toEqual([]);
   });
 
   it("reports Apple Search Ads unavailability while keeping failed adds available for retry", async () => {
@@ -277,7 +348,7 @@ describe("dashboard server keyword add flow", () => {
 
     expect(response.statusCode).toBe(201);
     expect(response.body.data).toMatchObject({ failedCount: 1, searchAdsUnavailable: true });
-    expect(mockCreateAppKeywords).toHaveBeenCalledWith("app-1", ["term"], "US");
+    expect(listByApp("app-1").map(({ keyword }) => keyword)).toEqual(["term"]);
   });
 
   it("schedules order refresh when stage returns order-only misses", async () => {
@@ -308,7 +379,7 @@ describe("dashboard server keyword add flow", () => {
         failedCount: 0,
       },
     });
-    expect(mockCreateAppKeywords).toHaveBeenCalledWith("app-1", ["order-stale"], "US");
+    expect(listByApp("app-1").map(({ keyword }) => keyword)).toEqual(["order-stale"]);
     expect(mockRefreshOrder).toHaveBeenCalledWith("US", ["order-stale"]);
     expect(mockEnrichKeywords).not.toHaveBeenCalled();
     expect(mockLogger.debug).toHaveBeenCalledWith(
@@ -361,10 +432,13 @@ describe("dashboard server keyword add flow", () => {
   });
 
   it("retries failed keywords for selected app", async () => {
-    mockRetryFailed.mockResolvedValue({
-      retriedCount: 1,
-      succeededCount: 1,
-      failedCount: 0,
+    createAppKeywords("app-1", ["failed term"]);
+    upsertKeywordFailures("US", [{
+      keyword: "failed term", stage: "popularity", reasonCode: "FIXTURE", message: "Fixture failure", retryable: true, attempts: 1,
+    }]);
+    mockRetryFailed.mockImplementationOnce(async () => {
+      deleteKeywordFailures("US", ["failed term"]);
+      return {};
     });
 
     const response = await requestJson({
@@ -385,10 +459,11 @@ describe("dashboard server keyword add flow", () => {
         failedCount: 0,
       },
     });
-    expect(mockRetryFailed).toHaveBeenCalledWith("app-1", "US");
+    expect(mockRetryFailed).toHaveBeenCalledWith("US", ["failed term"]);
   });
 
   it("force refreshes selected keywords through the cache-bypassing pipeline", async () => {
+    createAppKeywords("app-1", ["fresh term"]);
     mockForceRefresh.mockResolvedValue({
       items: [
         {

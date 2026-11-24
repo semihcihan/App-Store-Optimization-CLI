@@ -745,7 +745,7 @@ export function createServerRequestHandler(
       if (res.writableEnded || res.destroyed) return;
       if (pathname.startsWith("/api/")) {
         const publicError = toUserSafeError(error, "Internal server error.");
-        if (["DASHBOARD_DB_BUSY", "APP_CHANGED", "NOT_FOUND"].includes(publicError.errorCode)) {
+        if (["DASHBOARD_DB_BUSY", "APP_CHANGED", "KEYWORD_CHANGED", "KEYWORD_BUSY", "NOT_FOUND"].includes(publicError.errorCode)) {
           sendApiError(
             res,
             statusForDashboardErrorCode(publicError.errorCode),

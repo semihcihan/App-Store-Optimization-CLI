@@ -26,6 +26,8 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - `NETWORK_ERROR`
 - `NOT_FOUND`
 - `APP_CHANGED` (409) when the dashboard action targets a deleted or replaced app record
+- `KEYWORD_CHANGED` (409) when a note or favorite save targets a deleted or replaced keyword association
+- `KEYWORD_BUSY` (409) when an add, retry, or selected refresh overlaps a keyword already being updated by one of those operations in the same dashboard process
 - `INTERNAL_ERROR`
 
 ## Retry Policy
@@ -50,7 +52,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 
 - Dashboard add-keyword:
   - If auth is invalid in stage 1, return `AUTH_REQUIRED` or `AUTH_IN_PROGRESS` (no interactive prompt in request path).
-  - After dashboard reauthentication succeeds, retry the original add once against the originally selected app/country.
+  - After dashboard reauthentication succeeds, retry the original add once against the originally selected app and country, with the deletion IDs captured before sign-in.
   - If the configured Primary App ID is inaccessible for the current Apple Ads account, return `PRIMARY_APP_ID_RECONFIGURE_REQUIRED` so the dashboard can reopen the shared Primary App ID setup flow.
 - Dashboard retry-failed:
   - If auth is invalid, return `AUTH_REQUIRED` or `AUTH_IN_PROGRESS` (no interactive prompt in request path); the browser starts the shared reauthentication flow and retries the original mutation once after auth succeeds.
@@ -60,7 +62,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - Stage-2 enrichment writes are per-keyword progressive: successful keywords are visible in cache/UI polling as soon as that keyword finishes, while other keywords continue running.
 - For `appCount >= 5`, enrichment does not persist fallback `difficultyScore=1` when top-5 docs are incomplete; it records a retryable enrichment failure instead.
 - If dashboard background stage-2 enrichment throws, the write that records `enrichment` failures in `aso_keyword_failures` waits for queue capacity. The write checks for completed enrichment before recording failures, so keywords still awaiting enrichment become available under **Refresh failed keywords**.
-- Dashboard retry-failed endpoint retries only failed keywords for selected app/country and returns `{ retriedCount, succeededCount, failedCount }`; success/failure counts come from the final persisted failure state, so `succeededCount + failedCount = retriedCount`.
+- Dashboard retry-failed counts come from the final persisted failure state for still-matching keyword associations. `succeededCount + failedCount = retriedCount`. Removed or replaced associations are counted separately in `skippedCount`.
 - Top-app and competitor app-doc hydration (`/api/aso/top-apps`, `/api/aso/apps`):
   - Missing/expired competitor docs trigger backend fetch.
   - On hydration failure, return available cached competitor data when possible.

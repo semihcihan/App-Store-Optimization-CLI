@@ -547,7 +547,7 @@ async function runFixture(browser, entry, size, scenario, trial, record) {
     };
     assert.deepEqual(
       addRequests,
-      [original, original],
+      [original, { ...original, removalIds: { [reauthTerm]: null } }],
       "Reauthentication should resume the original add once"
     );
   } finally {

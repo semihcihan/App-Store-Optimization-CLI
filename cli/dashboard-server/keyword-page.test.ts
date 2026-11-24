@@ -216,6 +216,7 @@ it("preserves table filtering, ordering, and numbered pages while returning comp
     expect(combined.items[0]).toEqual({
       keyword: "Echo",
       normalizedKeyword: "alpha",
+      associationId: expect.stringMatching(/^[0-9a-f]{32}$/),
       country: "US",
       popularity: 55,
       difficultyScore: 20,

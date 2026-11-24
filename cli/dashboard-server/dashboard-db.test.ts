@@ -56,7 +56,7 @@ describe("app-scoped database writes", () => {
     expect(listByApp(id, "US")).toEqual([]);
     expect(listByApp(id, "CA")).toEqual([]);
     expect(listAppKeywordPositionHistory(id, "same")).toEqual([]);
-    expect(() => executeDashboardDbTask("createAppKeywords", [id, ["new"], "US"], oldApp))
+    expect(() => executeDashboardDbTask("commitKeywordAdd", [id, { country: "US", targets: [] }], oldApp))
       .toThrow(expect.objectContaining({ code: "APP_CHANGED" }));
     expect(getOwnedAppById(id)).toBeNull();
 
@@ -88,6 +88,38 @@ describe("app-scoped database writes", () => {
     expect(getOwnedAppById("123")).toMatchObject({ instanceId: app.instanceId, userRatingCount: 42 });
     expect(listByApp("123")).toHaveLength(1);
     expect(listAppKeywordPositionHistory("123", "same")).toHaveLength(1);
+  });
+
+  it("protects replacement associations from queued edits and filters stale metric writes", () => {
+    const id = "123";
+    const country = "US";
+    upsertOwnedApps([{ id, kind: "owned", name: "Owned app" }]);
+    createAppKeywords(id, ["same", "retained"], country);
+    createAppKeywords(id, ["same"], "CA");
+    const app = resolveAppTarget(id);
+    const targets = executeDashboardDbTask("readKeywordTargets", [id, country, ["same", "retained"]], app);
+    const edit = { country, targets: [targets[0]] };
+    const oldAssociation = targets[0].associationId!;
+
+    expect(executeDashboardDbTask("commitKeywordRemoval", [id, country, ["same"], { same: oldAssociation }], app))
+      .toEqual({ removedCount: 1, acceptedKeywords: ["same"] });
+    createAppKeywords(id, ["same"], country);
+    expect(() => executeDashboardDbTask("setAppKeywordNotes", [id, "same", "old note", country], app, edit))
+      .toThrow(expect.objectContaining({ code: "KEYWORD_CHANGED" }));
+    expect(() => executeDashboardDbTask("setAppKeywordFavorite", [id, "same", true, country], app, edit))
+      .toThrow(expect.objectContaining({ code: "KEYWORD_CHANGED" }));
+    expect(executeDashboardDbTask("commitKeywordRemoval", [id, country, ["same"], { same: oldAssociation }], app))
+      .toEqual({ removedCount: 0, acceptedKeywords: [] });
+
+    executeDashboardDbTask("upsertPopularityOnly", [country, [
+      { keyword: "same", popularity: 11 }, { keyword: "retained", popularity: 23 },
+    ]], app, { country, targets });
+    expect(getKeyword(country, "same")).toBeNull();
+    expect(getKeyword(country, "retained")?.popularity).toBe(23);
+    expect(listByApp(id, country)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ keyword: "same", notes: "", isFavorite: false }),
+    ]));
+    expect(listByApp(id, "CA")).toHaveLength(1);
   });
 });
 
@@ -135,7 +167,7 @@ it("records failures for accepted keywords after the saturated write queue drain
 
     for (let write = postedWrites.shift(); write; write = postedWrites.shift()) {
       const { worker, request } = write;
-      const result = executeDashboardDbTask(request.name, request.args, request.app);
+      const result = executeDashboardDbTask(request.name, request.args, request.app, request.keywords);
       worker.emit("message", { ok: true, result });
       await Promise.resolve();
     }

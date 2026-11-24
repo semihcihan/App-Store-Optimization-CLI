@@ -36,18 +36,20 @@ function ensureAppKeywordNotesColumn(database: Database.Database): void {
   }
 }
 
-function ensureOwnedAppInstanceIds(database: Database.Database): void {
-  const columns = () => database.pragma("table_info(owned_apps)") as Array<{ name: string }>;
-  if (columns().some(({ name }) => name === "instance_id")) return;
+function ensureInstanceIds(database: Database.Database, table: "owned_apps" | "app_keywords"): void {
+  const column = table === "owned_apps" ? "instance_id" : "association_id";
+  const hasColumn = () => (database.pragma(`table_info(${table})`) as Array<{ name: string }>)
+    .some(({ name }) => name === column);
+  if (hasColumn()) return;
   database.transaction(() => {
-    if (columns().some(({ name }) => name === "instance_id")) return;
+    if (hasColumn()) return;
     database.exec(`
-      ALTER TABLE owned_apps ADD COLUMN instance_id TEXT NOT NULL DEFAULT '';
-      UPDATE owned_apps SET instance_id = lower(hex(randomblob(16)));
-      CREATE TRIGGER owned_apps_assign_instance_id
-      AFTER INSERT ON owned_apps WHEN NEW.instance_id = ''
+      ALTER TABLE ${table} ADD COLUMN ${column} TEXT NOT NULL DEFAULT '';
+      UPDATE ${table} SET ${column} = lower(hex(randomblob(16)));
+      CREATE TRIGGER ${table}_assign_${column}
+      AFTER INSERT ON ${table} WHEN NEW.${column} = ''
       BEGIN
-        UPDATE owned_apps SET instance_id = lower(hex(randomblob(16))) WHERE id = NEW.id;
+        UPDATE ${table} SET ${column} = lower(hex(randomblob(16))) WHERE rowid = NEW.rowid;
       END;
     `);
   }).immediate();
@@ -143,12 +145,20 @@ function initializeDatabase(database: Database.Database): void {
       notes TEXT NOT NULL DEFAULT '',
       previous_position INTEGER,
       added_at TEXT,
+      association_id TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
       PRIMARY KEY (app_id, keyword, country)
     );
     CREATE INDEX IF NOT EXISTS idx_app_keywords_country_app
       ON app_keywords(country, app_id);
     CREATE INDEX IF NOT EXISTS idx_app_keywords_country_keyword
       ON app_keywords(country, keyword);
+    CREATE TABLE IF NOT EXISTS app_keyword_removals (
+      app_id TEXT NOT NULL REFERENCES owned_apps(id) ON DELETE CASCADE,
+      country TEXT NOT NULL,
+      keyword TEXT NOT NULL,
+      removal_id TEXT NOT NULL,
+      PRIMARY KEY (app_id, country, keyword)
+    );
     CREATE TABLE IF NOT EXISTS app_keyword_position_history (
       app_id TEXT NOT NULL,
       keyword TEXT NOT NULL,
@@ -184,7 +194,8 @@ function initializeDatabase(database: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_aso_keyword_failures_country_stage
       ON aso_keyword_failures(country, stage);
   `);
-  ensureOwnedAppInstanceIds(database);
+  ensureInstanceIds(database, "owned_apps");
+  ensureInstanceIds(database, "app_keywords");
   const columns = database.prepare("PRAGMA table_info(app_keywords)").all() as Array<{ name: string }>;
   const names = new Set(columns.map((column) => column.name));
   if (!names.has("is_favorite") || !names.has("notes")) {

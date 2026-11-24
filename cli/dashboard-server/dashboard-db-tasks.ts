@@ -1,10 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
-  createAppKeywords,
-  deleteAppKeywords,
   deleteAppKeywordsByAppId,
   getAppLastKeywordAddedAtMap,
-  listByApp,
   setAppKeywordFavorite,
   setAppKeywordNotes,
 } from "../db/app-keywords";
@@ -32,6 +29,17 @@ import {
 } from "../shared/aso-research";
 import { readKeywordPage } from "./keyword-page";
 import { requireAppRecord, type AppTarget } from "./app-target";
+import {
+  commitKeywordAdd,
+  commitKeywordRemoval,
+  keywordForWrite,
+  matchingKeywordTargets,
+  readFailedKeywordTargets,
+  readKeywordTargets,
+  scopedKeywordWrites,
+  type KeywordTargets,
+  type KeywordWriteItem,
+} from "./keyword-targets";
 
 // Keep the selection on the refresh worker. Batches share its snapshot without
 // keeping a SQLite read transaction open during network calls.
@@ -58,11 +66,14 @@ export const dashboardDbTasks = {
     appId: string,
     query: Record<string, string>
   ) => JSON.stringify(readKeywordPage(getDb(), country, appId, query)),
-  keywordsToAdd: (appId: string, country: string, keywords: string[]) => {
-    const existing = new Set(
-      listByApp(appId, country).map((row) => row.keyword.trim().toLowerCase())
-    );
-    return keywords.filter((keyword) => !existing.has(keyword));
+  readKeywordTargets,
+  readFailedKeywordTargets,
+  matchingKeywordTargets,
+  keywordRetryResult: (appId: string, scope: KeywordTargets) => {
+    const targets = matchingKeywordTargets(appId, scope);
+    const failed = new Set(readFailedKeywordTargets(appId, scope.country).map(({ keyword }) => keyword));
+    const failedCount = targets.filter(({ keyword }) => failed.has(keyword)).length;
+    return { retriedCount: targets.length, succeededCount: targets.length - failedCount, failedCount };
   },
   sidebarApps: (hydrationCountry: string, keywordCountry: string) =>
     getDb().transaction(() => {
@@ -99,8 +110,8 @@ export const dashboardDbTasks = {
   releaseRefreshCandidates: (id: string) => {
     if (refreshSelection?.id === id) refreshSelection = undefined;
   },
-  createAppKeywords,
-  deleteAppKeywords,
+  commitKeywordAdd,
+  commitKeywordRemoval,
   setAppKeywordFavorite,
   setAppKeywordNotes,
   ensureDefaultResearchAppExists,
@@ -158,17 +169,22 @@ export type DashboardDbResult<K extends DashboardDbTaskName> = ReturnType<
 >;
 
 export type DashboardDbRequest = {
-  [K in DashboardDbTaskName]: { name: K; args: DashboardDbArgs<K>; app?: AppTarget };
+  [K in DashboardDbTaskName]: { name: K; args: DashboardDbArgs<K>; app?: AppTarget; keywords?: KeywordTargets };
 }[DashboardDbTaskName];
 
 export type DashboardDbResponse =
   | { ok: true; result: DashboardDbResult<DashboardDbTaskName> }
   | { ok: false; message: string; code?: string };
 
+const scopedReads = new Set<DashboardDbTaskName>([
+  "keywordPage", "readKeywordTargets", "readFailedKeywordTargets", "matchingKeywordTargets", "keywordRetryResult",
+]);
+
 export function executeDashboardDbTask<K extends DashboardDbTaskName>(
   name: K,
   args: DashboardDbArgs<K>,
-  app?: AppTarget
+  app?: AppTarget,
+  keywords?: KeywordTargets
 ): DashboardDbResult<K> {
   const task = dashboardDbTasks[name] as (
     ...input: DashboardDbArgs<K>
@@ -177,9 +193,20 @@ export function executeDashboardDbTask<K extends DashboardDbTaskName>(
   // The app check and mutation must share the same SQLite transaction.
   const transaction = getDb().transaction(() => {
     requireAppRecord(app.appId, app.instanceId);
+    if (keywords) {
+      const current = matchingKeywordTargets(app.appId, keywords);
+      if (scopedKeywordWrites.has(name)) {
+        const validKeywords = new Set(current.map(({ keyword }) => keyword));
+        const items = (args[1] as KeywordWriteItem[]).filter((item) => validKeywords.has(keywordForWrite(item)));
+        return task(...[args[0], items] as DashboardDbArgs<K>);
+      }
+      if (current.length !== keywords.targets.length) {
+        throw Object.assign(new Error("This keyword was removed or re-added. Reload its page and try again."), {
+          code: "KEYWORD_CHANGED",
+        });
+      }
+    }
     return task(...args);
   });
-  return name === "keywordPage" || name === "keywordsToAdd"
-    ? transaction()
-    : transaction.immediate();
+  return scopedReads.has(name) ? transaction() : transaction.immediate();
 }

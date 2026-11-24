@@ -410,7 +410,10 @@ export class KeywordPipelineService {
       }
     };
 
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    // A dashboard operation must keep its keyword claim until all writers settle.
+    const results = await Promise.allSettled(Array.from({ length: workerCount }, () => runWorker()));
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure) throw failure.reason;
   }
 
   private buildEnrichmentResult(outcomes: EnrichmentOutcome[]): {
@@ -881,50 +884,46 @@ export class KeywordPipelineService {
     };
   }
 
-  async retryFailed(
-    appId: string,
-    country: string
-  ): Promise<{
-    retriedCount: number;
-    succeededCount: number;
-    failedCount: number;
-    searchAdsUnavailable?: boolean;
-  }> {
-    const failures = listKeywordFailuresForApp(appId, country);
-    const keywordsToRetry = Array.from(
-      new Set(failures.map((failure) => failure.keyword))
-    );
-    if (keywordsToRetry.length === 0) {
-      return {
-        retriedCount: 0,
-        succeededCount: 0,
-        failedCount: 0,
-      };
-    }
-
+  async retryKeywordMetrics(country: string, keywords: string[]): Promise<{ searchAdsUnavailable?: boolean }> {
     let searchAdsUnavailable = false;
-    for (const keywordBatch of chunkKeywords(keywordsToRetry)) {
+    for (const keywordBatch of chunkKeywords(this.normalizeKeywords(keywords))) {
       const stageResult = await this.runPopularityStage(country, keywordBatch, {
         allowInteractiveAuthRecovery: false,
       });
       searchAdsUnavailable ||= hasSearchAdsUnavailableFailure(stageResult.failedKeywords);
-      const [enrichedResult, orderRefreshedItems] = await Promise.all([
+      const [enrichment, orderRefresh] = await Promise.allSettled([
         this.enrichAndPersist(country, stageResult.pendingItems),
         this.refreshOrder(country, stageResult.orderRefreshKeywords),
       ]);
+      if (enrichment.status === "rejected") throw enrichment.reason;
+      if (orderRefresh.status === "rejected") throw orderRefresh.reason;
       const succeededKeywords = Array.from(
         new Set([
           ...stageResult.hits.map((item) => item.keyword),
-          ...orderRefreshedItems.map((item) => item.keyword),
-          ...enrichedResult.items.map((item) => item.keyword),
+          ...orderRefresh.value.map((item) => item.keyword),
+          ...enrichment.value.items.map((item) => item.keyword),
         ])
       );
       if (succeededKeywords.length > 0) {
         await writeKeywordData("clearFailures", country, succeededKeywords);
       }
     }
+    return searchAdsUnavailable ? { searchAdsUnavailable } : {};
+  }
 
-    const retriedKeywords = new Set(keywordsToRetry.map(normalizeKeyword));
+  async retryFailed(appId: string, country: string): Promise<{
+    retriedCount: number;
+    succeededCount: number;
+    failedCount: number;
+    searchAdsUnavailable?: boolean;
+  }> {
+    const keywordsToRetry = this.normalizeKeywords(
+      listKeywordFailuresForApp(appId, country).map((failure) => failure.keyword)
+    );
+    if (keywordsToRetry.length === 0) return { retriedCount: 0, succeededCount: 0, failedCount: 0 };
+
+    const upstream = await this.retryKeywordMetrics(country, keywordsToRetry);
+    const retriedKeywords = new Set(keywordsToRetry);
     const failedCount = new Set(
       listKeywordFailuresForApp(appId, country)
         .map((failure) => normalizeKeyword(failure.keyword))
@@ -935,7 +934,7 @@ export class KeywordPipelineService {
       retriedCount: keywordsToRetry.length,
       succeededCount: keywordsToRetry.length - failedCount,
       failedCount,
-      ...(searchAdsUnavailable && { searchAdsUnavailable }),
+      ...upstream,
     };
   }
 }

@@ -76,8 +76,8 @@ export function createAppKeywords(
   appId: string,
   keywords: string[],
   country: string = COUNTRY
-): void {
-  if (keywords.length === 0) return;
+): string[] {
+  if (keywords.length === 0) return [];
   const db = getDb();
   const stmt = db.prepare(
     `INSERT OR IGNORE INTO app_keywords (
@@ -87,13 +87,15 @@ export function createAppKeywords(
   );
   const now = new Date().toISOString();
   const tx = db.transaction(() => {
+    const inserted: string[] = [];
     for (const kw of keywords) {
       const norm = normalizeKeyword(kw);
       if (!norm) continue;
-      stmt.run(appId, norm, country, now);
+      if (stmt.run(appId, norm, country, now).changes) inserted.push(norm);
     }
+    return inserted;
   });
-  tx();
+  return tx();
 }
 
 export function setPreviousPosition(
