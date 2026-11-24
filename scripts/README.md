@@ -12,27 +12,28 @@ npm run dashboard:perf
 npm run dashboard:perf -- --sizes=1000 --samples=1
 ```
 
-Each sample builds on a fresh SQLite fixture with 1,000, 10,000, or 50,000 keywords associated with both a research app and an owned app. Each keyword has 200 ordered app IDs. The script runs the production UI build and dashboard server on an ephemeral loopback port. It deletes its temporary build and fixture data after the run. Apple and npm HTTP responses are simulated, browser requests outside the dashboard origin are blocked, and the server uses a temporary home and a simulated credential store.
+The default run builds a fresh SQLite database per sample with 50,000 keywords per app, two apps, and 200 ranked app IDs per keyword. Smaller sizes are available for smoke tests. The production UI and dashboard server run on an ephemeral loopback port with synthetic Apple metadata, a temporary home, and browser requests limited to the dashboard origin. Temporary files are removed after the run.
 
-The startup scenarios use fresh keywords, expired keyword rankings with the first refresh batch held open, and fresh keywords with a stale owned-app lookup held until the first usable view. The last scenario checks that the input and app selector work while Apple is still pending and that the metadata updates the selected app after release. The paging scenarios cover a browser Next click, first, middle, and last API pages in each app, and an owned-app rank filter and sort. The API timing cases request the dashboard table projection. The reauthentication scenario starts from an Add Keywords action. It checks auth status, a cached page read, and duplicate-start rejection during a held Keychain lookup. It then holds Apple's proof challenge until the input and app selector have been exercised and runs the real SIRP and proof computation against synthetic data. It checks that the add resumes once against the original app. Live Apple, Keychain, and keyword enrichment timing are outside the fixture. A contention scenario holds a write lock from the benchmark process while the dashboard reads a page and serves status requests. It then releases the lock and confirms the pending note lands on the intended app.
+- **Startup.** The fixture holds the Apple lookup behind `GET /api/apps/metadata`. The browser opens cached rows, accepts input, and loads a different app's keywords before the lookup is released. The updated metadata then appears on the selected app.
+- **Paging.** The browser clicks Next. API measurements cover the first, middle, and last pages in both apps, plus an owned-app rank filter and sort. The requests use the dashboard's table response.
+- **SQLite write contention.** A separate connection holds a write lock. A cached keyword read sees the committed snapshot and a status read completes while a note save waits. When the lock is released, the note commits to the intended app.
 
-The JSON lines include sample counts, p50, p95, and max. Compare runs on the same machine with the same browser, Node version, fixture size, and sample count. The default is three samples per size, so increase `--samples` for more reliable tail percentiles. Use `npm run --silent dashboard:perf` to capture the JSON lines without the npm header.
+The JSON lines report sample counts, p50, p95, and maximum. The default is three samples. Use more samples for tail latency and compare on the same machine with the same Node version, browser version, fixture size, and sample count. Use `npm run --silent dashboard:perf` for JSON lines without the npm header.
 
 | Field | Measurement |
 | --- | --- |
-| `durationMs` | Navigation until the first visible keyword row, selected app, and enabled input. For paging it is click to replacement rows or HTTP request to full body. For reauth it is challenge release to successful auth status. The control scenarios time input and app selection while a simulated upstream response is held. |
-| `listeningToUsableMs` | Server bind announcement until the browser can use the first view, including startup refresh work ahead of the first HTTP response. |
-| `discoveryMs` | Server bind announcement until refresh reports the eligible count, or completes with zero candidates. The fixture polls refresh status while the browser loads its first page. |
-| `healthMs` | Lightweight `/health` round trips during each operation, with one probe at a time and a 20 ms gap. |
-| `serverLoopPerRun` | How late a 10 ms server timer fires, with p95 and maximum reported per run. Short samples may have few readings. |
-| `browserLongTasksMs` | Browser main-thread tasks of at least 50 ms observed during each browser measurement. An `n` of zero means no long tasks were recorded. |
+| `durationMs` | Time to usable startup, app switch while Apple is pending, new page rows, completion of an API response, or note save under contention. |
+| `listeningToUsableMs` | Time from server bind to the first visible keyword row, selected app, and enabled keyword input. |
+| `healthMs` | Lightweight `/health` round trips during the operation, with one probe at a time and a 20 ms gap. |
+| `serverLoopPerRun` | How late a 10 ms server timer fires, with p95 and maximum per run. Short samples may have few readings. |
+| `browserLongTasksMs` | Browser main-thread tasks of at least 50 ms during browser measurements. An `n` of zero means no long tasks were recorded. |
 | `responseBytes` | Keyword page response size in bytes. |
-| `proofAttemptsPerRun` | Hash attempts per 18-bit challenge. The production proof includes the current UTC timestamp, so attempts vary between runs. Use this count when comparing auth wall time. |
+| `cachedReadMs`, `statusReadMs` | Page and status response times while the external writer holds its lock. The note save duration includes the deliberate lock hold. |
 
-The dashboard behavior tests hold requests open to verify view ownership. They cover a favorite save after switching apps, an old poll returning after a save, superseded page and search reads, and dialog requests that finish out of order.
+Focused dashboard tests use deferred responses for ordering checks, including sign-in resumption, stale refresh commands, and saves during app switches.
 
 ```bash
-npm test -- --watchman=false --runInBand -t "keeps the new app's rows"
+npm test -- --watchman=false --runInBand --runTestsByPath cli/dashboard-ui/app.auth.test.tsx cli/dashboard-ui/app.behaviors.test.tsx cli/dashboard-server/server.routes.test.ts
 ```
 
 ## Bugsnag Export

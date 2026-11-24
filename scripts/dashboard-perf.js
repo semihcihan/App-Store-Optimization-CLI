@@ -12,12 +12,11 @@ const { chromium } = require("playwright");
 
 const root = resolve(__dirname, "..");
 const ownedId = "888888888";
-const reauthTerm = "fixture reauth";
 const pageSize = 100;
 const timeoutMs = 30_000;
 const { values } = parseArgs({
   options: {
-    sizes: { type: "string", default: "1000,10000,50000" },
+    sizes: { type: "string", default: "50000" },
     samples: { type: "string", default: "3" },
   },
 });
@@ -49,10 +48,6 @@ async function buildFixture(directory) {
     entryPoints: {
       server: join(__dirname, "dashboard-perf-server.js"),
       "dashboard-db-worker": join(root, "cli/dashboard-server/dashboard-db-worker.ts"),
-      "aso-auth-proof-worker": join(
-        root,
-        "cli/services/auth/aso-auth-proof-worker.js"
-      ),
     },
     platform: "node",
     target: "node18",
@@ -64,10 +59,10 @@ async function buildFixture(directory) {
   return join(directory, "server.js");
 }
 
-function startFixture(entry, home, size, scenario, trial) {
+function startFixture(entry, home, size) {
   const child = fork(
     entry,
-    [String(size), scenario, String(trial), reauthTerm],
+    [String(size)],
     {
       cwd: home,
       execArgv: ["--enable-source-maps"],
@@ -83,8 +78,6 @@ function startFixture(entry, home, size, scenario, trial) {
         ASO_PRIMARY_APP_ID: ownedId,
         ASO_DASHBOARD_HOST: "127.0.0.1",
         ASO_DASHBOARD_PORT: "0",
-        ASO_AUTH_MODE: "sirp",
-        ASO_APPLE_WIDGET_KEY: "fixture",
       },
     }
   );
@@ -118,7 +111,7 @@ function startFixture(entry, home, size, scenario, trial) {
         await delay(5);
       }
       throw new Error(
-        `Timed out waiting for ${type} in ${scenario} (${size} keywords)`
+        `Timed out waiting for ${type} (${size} keywords)`
       );
     },
     send: (command) => child.send(command),
@@ -224,6 +217,7 @@ async function firstUsableView(page, origin, listeningAt) {
       document.querySelector('[role="tab"][aria-selected="true"]')
     );
   });
+  const listeningToUsableMs = Date.now() - listeningAt;
   const sample = await browserSample(page, 0);
   assert.match(
     await page
@@ -232,7 +226,7 @@ async function firstUsableView(page, origin, listeningAt) {
       .getAttribute("data-keyword"),
     /^fixture-/
   );
-  return { ...sample, listeningToUsableMs: Date.now() - listeningAt };
+  return { ...sample, listeningToUsableMs };
 }
 
 async function clickNextPage(page, origin) {
@@ -263,14 +257,28 @@ async function clickNextPage(page, origin) {
   return browserSample(page, "page-click");
 }
 
-async function exerciseControls(page) {
+async function selectFixtureApp(page, origin, appId) {
+  const app = page.locator(`[role="tab"][data-app-id="${appId}"]`);
+  const response = page.waitForResponse((res) => {
+    const url = new URL(res.url());
+    return (
+      url.origin === origin &&
+      url.pathname === "/api/aso/keywords" &&
+      url.searchParams.get("appId") === appId
+    );
+  });
+  const [appPage] = await Promise.all([response, app.click()]);
+  assert(appPage.ok());
+  assert.equal(await app.getAttribute("aria-selected"), "true");
+  await page.locator("#keywords-tbody tr[data-keyword]").first().waitFor();
+}
+
+async function exerciseControls(page, origin) {
   const since = await page.evaluate(() => performance.now());
   const input = page.locator("#add-keywords");
   await input.fill("fixture input");
   assert.equal(await input.inputValue(), "fixture input");
-  const app = page.locator(`[role="tab"][data-app-id="${ownedId}"]`);
-  await app.click();
-  assert.equal(await app.getAttribute("aria-selected"), "true");
+  await selectFixtureApp(page, origin, ownedId);
   return browserSample(page, since);
 }
 
@@ -308,11 +316,11 @@ async function editDuringExternalWrite(origin, dbPath) {
     // Observe early failures immediately, then await the request after unlocking.
     void write.catch(() => {});
     await delay(50);
-    const [{ data }] = await Promise.all([
-      request(origin, `/api/aso/keywords?appId=${ownedId}&country=US&keyword=${keyword}`),
+    const [cached, status] = await Promise.all([
+      request(origin, `/api/aso/keywords?appId=${ownedId}&country=US&view=table&keyword=${keyword}`),
       request(origin, "/api/aso/auth/status"),
     ]);
-    assert.equal(data.items[0].notes, "", "Page should see the committed snapshot");
+    assert.equal(cached.data.items[0].notes, "", "Page should see the committed snapshot");
     assert.equal(saved, false, "Dashboard write must wait for the external writer");
     db.exec("COMMIT");
     const response = await write;
@@ -320,7 +328,11 @@ async function editDuringExternalWrite(origin, dbPath) {
     const readNote = db.prepare("SELECT notes FROM app_keywords WHERE app_id = ? AND country = 'US' AND keyword = ?");
     assert.equal(readNote.get(ownedId, keyword).notes, "external writer");
     assert.equal(readNote.get("research", keyword).notes, notes);
-    return { durationMs: response.ms };
+    return {
+      durationMs: response.ms,
+      cachedReadMs: cached.ms,
+      statusReadMs: status.ms,
+    };
   } finally {
     if (db.inTransaction) db.exec("ROLLBACK");
     db.close();
@@ -343,7 +355,7 @@ async function waitForStatus(origin, route, test) {
   throw new Error(`Timed out waiting for ${route} to reach the expected state`);
 }
 
-async function runFixture(browser, entry, size, scenario, trial, record) {
+async function runFixture(browser, entry, size, record) {
   const home = mkdtempSync(join(tmpdir(), "aso-dashboard-fixture-"));
   const context = await browser.newContext({
     viewport: { width: 1280, height: 900 },
@@ -356,59 +368,37 @@ async function runFixture(browser, entry, size, scenario, trial, record) {
       ? route.continue()
       : route.abort()
   );
-  const fixture = startFixture(entry, home, size, scenario, trial);
+  const fixture = startFixture(entry, home, size);
   try {
     const listening = await fixture.waitFor("listening");
     origin = listening.origin;
-    const [startup, discoveryMs] = await Promise.all([
-      measure(
+    record(
+      "startup/stale-metadata",
+      await measure(
         fixture,
         origin,
         () => firstUsableView(page, origin, listening.at),
         { startup: true }
-      ),
-      waitForStatus(origin, "/api/aso/refresh-status", (data) =>
-        data.status === "completed" || data.counters.eligibleKeywordCount > 0
-      ).then(() => Date.now() - listening.at),
-    ]);
-    record(`startup/${scenario}`, { ...startup, discoveryMs });
+      )
+    );
 
-    if (scenario === "eligible") {
-      await fixture.waitFor("refresh-waiting");
-      const refresh = await waitForStatus(
-        origin,
-        "/api/aso/refresh-status",
-        (data) => data.counters.eligibleKeywordCount === size
-      );
-      assert.equal(typeof refresh.runId, "string");
-      record(
-        "controls/during-refresh",
-        await measure(fixture, origin, () => exerciseControls(page))
-      );
-      await request(origin, "/api/aso/refresh/stop", "POST", { runId: refresh.runId });
-      fixture.send("refresh");
-      return;
-    }
+    await fixture.waitFor("metadata-waiting");
+    record(
+      "controls/during-app-metadata",
+      await measure(fixture, origin, () => exerciseControls(page, origin))
+    );
+    fixture.send("metadata");
+    await page.getByRole("tab", { name: /Fixture Owned Updated/, selected: true }).waitFor();
+    assert.equal(await page.locator("#add-keywords").inputValue(), "fixture input");
+
     const refresh = await waitForStatus(
       origin,
       "/api/aso/refresh-status",
       (data) => data.status === "completed"
     );
     assert.equal(refresh.counters.eligibleKeywordCount, 0);
-    if (scenario === "stale-metadata") {
-      await fixture.waitFor("metadata-waiting");
-      record(
-        "controls/during-app-metadata",
-        await measure(fixture, origin, () => exerciseControls(page))
-      );
-      await page.locator(`[role="tab"][data-app-id="${ownedId}"][aria-selected="true"]`).waitFor();
-      await page.locator("#keywords-tbody tr[data-keyword]").first().waitFor();
-      fixture.send("metadata");
-      await page.getByRole("tab", { name: /Fixture Owned Updated/, selected: true }).waitFor();
-      assert.equal(await page.locator("#add-keywords").inputValue(), "fixture input");
-      return;
-    }
 
+    await selectFixtureApp(page, origin, "research");
     record(
       "browser/next-page",
       await measure(fixture, origin, () => clickNextPage(page, origin))
@@ -445,111 +435,6 @@ async function runFixture(browser, entry, size, scenario, trial, record) {
     record(
       "api/during-external-write",
       await measure(fixture, origin, () => editDuringExternalWrite(origin, join(home, "fixture.sqlite")))
-    );
-    const { data: apps } = await request(origin, "/api/apps");
-    const researchInstanceId = apps.find((app) => app.id === "research")?.instanceId;
-    assert(researchInstanceId, "Research app should have an instance ID");
-    const addRequests = [];
-    page.on("request", (req) => {
-      if (
-        req.method() === "POST" &&
-        req.url() === origin + "/api/aso/keywords"
-      ) {
-        addRequests.push(req.postDataJSON());
-      }
-    });
-    await page.locator("#add-keywords").fill(reauthTerm);
-    await page.locator("#add-submit").click();
-    await fixture.waitFor("keychain-waiting");
-    record(
-      "api/during-keychain",
-      await measure(fixture, origin, async () => {
-        const [status, cached] = await Promise.all([
-          request(origin, "/api/aso/auth/status"),
-          request(
-            origin,
-            "/api/aso/keywords?appId=research&country=US&pageSize=1"
-          ),
-        ]);
-        assert.equal(status.data.status, "in_progress");
-        assert.equal(cached.data.items.length, 1);
-        return { durationMs: cached.ms };
-      })
-    );
-    const duplicate = await fetch(origin + "/api/aso/auth/start", {
-      method: "POST",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    assert.equal(duplicate.status, 409);
-    assert.equal((await duplicate.json()).errorCode, "AUTH_IN_PROGRESS");
-    fixture.send("keychain");
-    await fixture.waitFor("auth-waiting");
-    await page.getByText("Checking Apple session for 1 keyword...").waitFor();
-    assert(await page.locator("#add-submit").isDisabled());
-    const [appPage, controls] = await Promise.all([
-      page.waitForResponse((res) => {
-        const url = new URL(res.url());
-        return (
-          url.origin === origin &&
-          url.pathname === "/api/aso/keywords" &&
-          url.searchParams.get("appId") === ownedId
-        );
-      }),
-      measure(fixture, origin, () => exerciseControls(page)),
-    ]);
-    assert(appPage.ok());
-    await appPage.finished();
-    record("controls/during-reauth", controls);
-    const [resumed, auth] = await Promise.all([
-      page.waitForResponse(
-        (res) =>
-          res.url() === origin + "/api/aso/keywords" &&
-          res.request().method() === "POST"
-      ),
-      measure(fixture, origin, async () => {
-        const since = await page.evaluate(() => performance.now());
-        const started = performance.now();
-        fixture.send("auth");
-        await waitForStatus(
-          origin,
-          "/api/aso/auth/status",
-          (data) => data.status === "succeeded"
-        );
-        const durationMs = performance.now() - started;
-        return { ...(await browserSample(page, since)), durationMs };
-      }),
-    ]);
-    record("auth/challenge-to-success", {
-      ...auth,
-      proofAttempts: await fixture.waitFor("proof-attempts"),
-    });
-    assert.equal(resumed.status(), 201);
-    for (const [appId, count] of [
-      ["research", 1],
-      [ownedId, 0],
-    ]) {
-      const query = new URLSearchParams({
-        appId,
-        country: "US",
-        keyword: reauthTerm,
-      });
-      const { data } = await request(origin, `/api/aso/keywords?${query}`);
-      assert.equal(
-        data.totalCount,
-        count,
-        "The resumed add should affect the original app"
-      );
-    }
-    const original = {
-      appId: "research",
-      instanceId: researchInstanceId,
-      country: "US",
-      keywords: [reauthTerm],
-    };
-    assert.deepEqual(
-      addRequests,
-      [original, { ...original, removalIds: { [reauthTerm]: null } }],
-      "Reauthentication should resume the original add once"
     );
   } finally {
     await fixture.close();
@@ -593,12 +478,10 @@ async function main() {
           results.get(name).push(sample);
         };
         for (let trial = 1; trial <= samples; trial += 1) {
-          for (const scenario of ["fresh", "eligible", "stale-metadata"]) {
-            console.error(
-              `Measuring ${scenario} with ${size} keywords (sample ${trial}/${samples})`
-            );
-            await runFixture(browser, server, size, scenario, trial, record);
-          }
+          console.error(
+            `Measuring ${size} keywords per app (sample ${trial}/${samples})`
+          );
+          await runFixture(browser, server, size, record);
         }
         for (const [scenario, runs] of results) {
           console.log(
@@ -613,9 +496,6 @@ async function main() {
                   runs.map((run) => run.listeningToUsableMs)
                 ),
               }),
-              ...(runs[0].discoveryMs !== undefined && {
-                discoveryMs: percentiles(runs.map((run) => run.discoveryMs)),
-              }),
               ...(runs[0].browserLongTasksMs && {
                 browserLongTasksMs: percentiles(
                   runs.flatMap((run) => run.browserLongTasksMs)
@@ -624,8 +504,9 @@ async function main() {
               ...(runs[0].bytes && {
                 responseBytes: percentiles(runs.map((run) => run.bytes)),
               }),
-              ...(runs[0].proofAttempts && {
-                proofAttemptsPerRun: runs.map((run) => run.proofAttempts),
+              ...(runs[0].cachedReadMs !== undefined && {
+                cachedReadMs: percentiles(runs.map((run) => run.cachedReadMs)),
+                statusReadMs: percentiles(runs.map((run) => run.statusReadMs)),
               }),
             })
           );
