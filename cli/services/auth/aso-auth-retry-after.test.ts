@@ -80,6 +80,40 @@ describe("Apple auth Retry-After", () => {
     expect(save).not.toHaveBeenCalled();
   });
 
+  it("renews the saved App Ads cookie once for concurrent popularity checks", async () => {
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue([
+      {
+        name: "session",
+        value: "original",
+        domain: "app-ads.apple.com",
+        path: "/",
+        expires: -1,
+        httpOnly: true,
+        secure: true,
+      },
+    ]);
+    const save = jest.spyOn(asoCookieStoreService, "saveCookies").mockImplementation(() => {});
+    request
+      .mockResolvedValueOnce({ status: 200, headers: {} })
+      .mockResolvedValueOnce({
+        status: 200,
+        headers: { "set-cookie": ["session=renewed; Path=/; Secure; HttpOnly"] },
+      });
+    const service = new AsoAuthService();
+    const url = "https://app-ads.apple.com/cm/api/v2/keywords/popularities";
+
+    await expect(Promise.all([
+      service.refreshSavedAppAdsSession(url, "session=original"),
+      service.refreshSavedAppAdsSession(url, "session=original"),
+    ])).resolves.toEqual(["session=renewed", "session=renewed"]);
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledWith([
+      expect.objectContaining({ name: "session", value: "renewed" }),
+    ]);
+  });
+
   it("surfaces a SIRP init deadline on the first sign-in attempt", async () => {
     jest.spyOn(asoCookieStoreService, "loadCookies").mockReturnValue([]);
     request

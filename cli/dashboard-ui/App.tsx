@@ -46,7 +46,7 @@ import {
   DASHBOARD_RANK_OPEN_ENDED_LABEL,
 } from "./filter-constants";
 
-const SEARCH_ADS_UNAVAILABLE_MESSAGE = "Apple Search Ads is temporarily unavailable.";
+const SEARCH_ADS_503_MESSAGE = "Apple Search Ads returned HTTP 503.";
 
 type AppKind = "owned" | "research";
 
@@ -1372,7 +1372,7 @@ export function App() {
           const failureSummary = `Force refreshed ${result.succeededCount} of ${result.requestedCount} keywords. ${result.failedCount} failed.`;
           setErrorText(
             result.searchAdsUnavailable
-              ? `${failureSummary} ${SEARCH_ADS_UNAVAILABLE_MESSAGE} Try again later.`
+              ? `${failureSummary} ${SEARCH_ADS_503_MESSAGE} Try again later.`
               : failureSummary
           );
         }
@@ -1624,7 +1624,7 @@ export function App() {
         });
         setSuccessText("");
         if (result?.searchAdsUnavailable) {
-          setErrorText(`${SEARCH_ADS_UNAVAILABLE_MESSAGE} Try again later with Refresh failed keywords.`);
+          setErrorText(`${SEARCH_ADS_503_MESSAGE} Try again later with Refresh failed keywords.`);
         }
         setPendingAddContext(null);
         await loadApps();
@@ -1726,11 +1726,13 @@ export function App() {
           await loadKeywords(context.appId, keywordPage);
         }
         const retriedLabel = `Retried ${result.retriedCount} failed keyword${result.retriedCount === 1 ? "" : "s"}`;
-        if (result.failedCount === 0) {
+        if (result.retriedCount === 0) {
+          setErrorText("No failed keywords were retried. The keyword list has been refreshed.");
+        } else if (result.failedCount === 0) {
           setSuccessText(`${retriedLabel}: ${result.succeededCount} succeeded.`);
         } else if (result.searchAdsUnavailable) {
           setErrorText(
-            `${retriedLabel}: ${result.succeededCount} succeeded, ${result.failedCount} still failed. ${SEARCH_ADS_UNAVAILABLE_MESSAGE} Try again later.`
+            `${retriedLabel}: ${result.succeededCount} succeeded, ${result.failedCount} still failed. ${SEARCH_ADS_503_MESSAGE} Try again later.`
           );
         } else if (result.succeededCount === 0) {
           setErrorText(`${retriedLabel}: none succeeded, ${result.failedCount} still failed.`);

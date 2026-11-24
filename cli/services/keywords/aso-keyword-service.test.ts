@@ -778,29 +778,27 @@ describe("keyword-pipeline-service", () => {
     expect(listKeywordFailures("US")).toHaveLength(0);
   });
 
-  it("reports every retried keyword from its final persisted failure state", async () => {
+  it("retries failed metrics even when the previous complete keyword data is fresh", async () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date("2026-04-13T00:00:00.000Z"));
-    const keywords = ["popularity failure", "order refresh failure"];
+    const keywords = ["popularity failure", "enrichment failure", "recovered"];
     createAppKeywords("research", keywords, "US");
-    upsertKeywords("US", [
-      {
-        keyword: "order refresh failure",
+    upsertKeywords("US", keywords.map((keyword) => ({
+        keyword,
         popularity: 42,
         difficultyScore: 19,
         minDifficultyScore: 12,
         appCount: 241,
         keywordMatch: "titleAllWords",
         orderedAppIds: ["app-1"],
-        orderExpiresAt: "2000-01-01T00:00:00.000Z",
+        orderExpiresAt: "2099-01-01T00:00:00.000Z",
         popularityExpiresAt: "2099-01-01T00:00:00.000Z",
-      },
-    ]);
+    })));
     upsertKeywordFailures(
       "US",
       keywords.map((keyword) => ({
         keyword,
-        stage: "enrichment",
+        stage: keyword === "popularity failure" ? "popularity" : "enrichment",
         reasonCode: "UPSTREAM_ERROR",
         message: "error",
         statusCode: 500,
@@ -808,7 +806,6 @@ describe("keyword-pipeline-service", () => {
         attempts: 1,
       }))
     );
-    mockLookupAsoCacheLocal.mockResolvedValue({ hits: [], misses: keywords });
     mockFetchKeywordPopularitiesWithFailures.mockResolvedValue({
       popularities: {},
       failedKeywords: [
@@ -823,18 +820,37 @@ describe("keyword-pipeline-service", () => {
         },
       ],
     });
-    mockRefreshAsoKeywordOrderLocal.mockRejectedValue(new Error("refresh failed"));
+    mockEnrichAsoKeywordsLocal.mockImplementation(async (country, [{ keyword }]) => {
+      if (keyword === "enrichment failure") throw new Error("upstream enrichment failed");
+      const existing = getKeyword(country, keyword)!;
+      const refreshed = { ...existing, difficultyScore: 26, minDifficultyScore: 12, appCount: 241, keywordMatch: "titleAllWords" as const };
+      upsertKeywords(country, [refreshed]);
+      return { items: [refreshed], failedKeywords: [] };
+    });
 
     await expect(
       keywordPipelineService.retryFailed("research", "US")
     ).resolves.toEqual({
-      retriedCount: 2,
-      succeededCount: 0,
+      retriedCount: 3,
+      succeededCount: 1,
       failedCount: 2,
     });
+    expect(mockFetchKeywordPopularitiesWithFailures).toHaveBeenCalledWith(
+      ["popularity failure"], { allowInteractiveAuthRecovery: false }
+    );
+    expect(mockEnrichAsoKeywordsLocal).toHaveBeenCalledWith(
+      "US", [{ keyword: "enrichment failure", popularity: 42 }]
+    );
+    expect(mockEnrichAsoKeywordsLocal).toHaveBeenCalledWith(
+      "US", [{ keyword: "recovered", popularity: 42 }]
+    );
+    expect(mockLookupAsoCacheLocal).not.toHaveBeenCalled();
+    expect(mockRefreshAsoKeywordOrderLocal).not.toHaveBeenCalled();
     expect(
       new Set(listKeywordFailures("US").map((failure) => failure.keyword))
-    ).toEqual(new Set(keywords));
+    ).toEqual(new Set(["popularity failure", "enrichment failure"]));
+    expect(getKeyword("US", "popularity failure")?.difficultyScore).toBe(19);
+    expect(getKeyword("US", "recovered")?.difficultyScore).toBe(26);
   });
 
   it("persists each enriched keyword as soon as that keyword finishes", async () => {

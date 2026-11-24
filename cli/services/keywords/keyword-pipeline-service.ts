@@ -21,7 +21,7 @@ import {
   normalizeKeyword,
 } from "../../shared/aso-keyword-utils";
 import { getKeywords } from "../../db/aso-keywords";
-import { listKeywordFailuresForApp } from "../../db/aso-keyword-failures";
+import { getKeywordFailures, listKeywordFailuresForApp } from "../../db/aso-keyword-failures";
 import {
   isCompleteStoredAsoKeyword,
   isStoredKeywordOrderFresh,
@@ -896,9 +896,8 @@ export class KeywordPipelineService {
     failedCount: number;
     searchAdsUnavailable?: boolean;
   }> {
-    const failures = listKeywordFailuresForApp(appId, country);
-    const keywordsToRetry = Array.from(
-      new Set(failures.map((failure) => failure.keyword))
+    const keywordsToRetry = this.normalizeKeywords(
+      listKeywordFailuresForApp(appId, country).map(({ keyword }) => keyword)
     );
     if (keywordsToRetry.length === 0) {
       return {
@@ -909,28 +908,31 @@ export class KeywordPipelineService {
     }
 
     let searchAdsUnavailable = false;
+    const retriedKeywords = new Set<string>();
     for (const keywordBatch of chunkKeywords(keywordsToRetry)) {
-      const stageResult = await this.runPopularityStage(country, keywordBatch, {
+      const nowMs = Date.now();
+      const storedByKeyword = new Map(
+        getKeywords(country, keywordBatch).map((item) => [item.normalizedKeyword, item])
+      );
+      const popularityRetries: string[] = [];
+      const enrichmentRetries: PendingKeywordPopularityItem[] = [];
+      for (const { normalizedKeyword: keyword, stage } of getKeywordFailures(country, keywordBatch)) {
+        retriedKeywords.add(keyword);
+        const stored = storedByKeyword.get(keyword);
+        if (stage === "enrichment" && stored && isStoredKeywordPopularityFresh(stored, nowMs)) {
+          enrichmentRetries.push({ keyword, popularity: stored.popularity });
+        } else {
+          popularityRetries.push(keyword);
+        }
+      }
+
+      const refreshed = await this.forceRefresh(country, popularityRetries, {
         allowInteractiveAuthRecovery: false,
       });
-      searchAdsUnavailable ||= hasSearchAdsUnavailableFailure(stageResult.failedKeywords);
-      const [enrichedResult, orderRefreshedItems] = await Promise.all([
-        this.enrichAndPersist(country, stageResult.pendingItems),
-        this.refreshOrder(country, stageResult.orderRefreshKeywords),
-      ]);
-      const succeededKeywords = Array.from(
-        new Set([
-          ...stageResult.hits.map((item) => item.keyword),
-          ...orderRefreshedItems.map((item) => item.keyword),
-          ...enrichedResult.items.map((item) => item.keyword),
-        ])
-      );
-      if (succeededKeywords.length > 0) {
-        keywordWriteRepository.clearFailures(country, succeededKeywords);
-      }
+      searchAdsUnavailable ||= hasSearchAdsUnavailableFailure(refreshed.failedKeywords);
+      await this.enrichAndPersist(country, enrichmentRetries);
     }
 
-    const retriedKeywords = new Set(keywordsToRetry.map(normalizeKeyword));
     const failedCount = new Set(
       listKeywordFailuresForApp(appId, country)
         .map((failure) => normalizeKeyword(failure.keyword))
@@ -938,8 +940,8 @@ export class KeywordPipelineService {
     ).size;
 
     return {
-      retriedCount: keywordsToRetry.length,
-      succeededCount: keywordsToRetry.length - failedCount,
+      retriedCount: retriedKeywords.size,
+      succeededCount: retriedKeywords.size - failedCount,
       failedCount,
       ...(searchAdsUnavailable && { searchAdsUnavailable }),
     };

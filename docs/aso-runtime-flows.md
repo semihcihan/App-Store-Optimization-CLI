@@ -107,12 +107,12 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 
 ## Flow B2: Dashboard Retry Failed Keywords (`POST /api/aso/keywords/retry-failed`)
 1. Resolve failed keywords for selected `appId` + `country`.
-2. Rerun the same keyword pipeline in non-interactive auth mode, chunked into max `100` keyword batches.
+2. Retry the failed metric stage in batches of up to `100` keywords. Popularity failures fetch fresh popularity and rerun enrichment. Enrichment failures rerun enrichment with saved popularity when it is still fresh. The last complete metrics remain available until replacement metrics are ready.
 3. If auth is invalid, return `AUTH_REQUIRED` or `AUTH_IN_PROGRESS`; the dashboard enters the shared reauthentication flow and resumes the original retry-failed mutation once after auth succeeds.
 4. While retry-failed reauth is auto-starting or silently in progress, the dashboard keeps the retry action in a visible loading state until a prompt, failure, or success resolves the auth handoff.
 5. Return aggregate `{ retriedCount, succeededCount, failedCount }` from the final persisted failure state, with every retried keyword counted as either succeeded or still failed. `searchAdsUnavailable=true` identifies an HTTP `503` while fetching popularity.
 6. Clear failed status for keywords that succeeded.
-7. Dashboard UI shows the retry action only when current keyword rows include failed entries.
+7. Dashboard UI shows the retry action only when current keyword rows include failed entries. If no keywords were retried, the dashboard reloads the list and reports that outcome.
 
 ## Flow B3: Dashboard Keyword Favorites (`POST /api/aso/keywords/favorite`)
 1. UI toggles the row heart control in the dedicated `Favorite` column.

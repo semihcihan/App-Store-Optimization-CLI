@@ -203,6 +203,19 @@ export class AsoPopularityService {
       ) {
         checkedAppAdsSession = true;
         authRequired = await asoAuthService.isAppAdsSignInRequired();
+        if (!authRequired) {
+          // A reachable App Ads page does not establish that the popularity session is usable.
+          const refreshedHeader = await asoAuthService.refreshSavedAppAdsSession(
+            APPLE_POPULARITY_URL,
+            cookieHeader
+          );
+          if (refreshedHeader) {
+            cookieHeader = refreshedHeader;
+            response = await requestPopularitiesWithKwsRetry(terms, cookieHeader, adamId, { maxAttempts: 1 });
+            logPopularityResponse(`${stageLabel}-post-session-refresh`, response.statusCode, response.data);
+            authRequired = isAuthFailure(response.statusCode, response.data);
+          }
+        }
       }
 
       if (authRequired) {

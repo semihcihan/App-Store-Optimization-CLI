@@ -1877,7 +1877,7 @@ export class AsoAuthEngine {
     );
   }
 
-  private async followSingleRedirectHop(url: string): Promise<{
+  private async followSingleRedirectHop(url: string, signal?: AbortSignal): Promise<{
     status: number;
     nextUrl?: string;
     responseUrl: string;
@@ -1886,6 +1886,7 @@ export class AsoAuthEngine {
       method: "get",
       url,
       maxRedirects: 0,
+      ...(signal && { signal, httpsAgent: false }),
     });
     const locationHeader = response.headers.location;
     const nextUrl =
@@ -1994,12 +1995,14 @@ export class AsoAuthEngine {
   }
 
   async establishAppAdsSession(
-    sessionHeaders?: AppleAuthSessionHeaders
+    sessionHeaders?: AppleAuthSessionHeaders,
+    options: { maxAttempts?: number; signal?: AbortSignal } = {}
   ): Promise<void> {
     let lastFinalUrl = "";
     let latestSessionHeaders = sessionHeaders;
+    const { maxAttempts = 5, signal } = options;
 
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       let startUrl = APPLE_APP_ADS_URL;
       if (latestSessionHeaders) {
         const handoff = await this.performWebAuthHandoff(latestSessionHeaders);
@@ -2010,13 +2013,14 @@ export class AsoAuthEngine {
           method: "get",
           url: APPLE_IDMS_WEB_AUTH_SIGNIN_URL,
           maxRedirects: 10,
+          ...(signal && { signal, httpsAgent: false }),
         });
       }
 
       let currentUrl = startUrl;
       let resolved = false;
       for (let hop = 1; hop <= 6; hop += 1) {
-        const hopResult = await this.followSingleRedirectHop(currentUrl);
+        const hopResult = await this.followSingleRedirectHop(currentUrl, signal);
         logger.debug(
           `[aso-auth] App Ads hop ${hop}: status=${hopResult.status} url=${currentUrl} next=${hopResult.nextUrl || "none"}`
         );
@@ -2041,9 +2045,9 @@ export class AsoAuthEngine {
       }
 
       logger.debug(
-        `[aso-auth] App Ads session not ready yet (attempt ${attempt}/5). finalUrl=${lastFinalUrl || "unknown"}`
+        `[aso-auth] App Ads session not ready yet (attempt ${attempt}/${maxAttempts}). finalUrl=${lastFinalUrl || "unknown"}`
       );
-      await sleep(1000);
+      if (attempt < maxAttempts) await sleep(1000);
     }
 
     throw this.withAppleAuthTrace(
@@ -2059,6 +2063,8 @@ export class AsoAuthEngine {
 }
 
 export class AsoAuthService {
+  private savedSessionRefresh: Promise<CookieJar | null> | null = null;
+
   getCookieHeader(targetUrl = APPLE_SEARCH_ADS_URL): string {
     const jar = new CookieJar(asoCookieStoreService.loadCookies());
     return jar.toCookieHeaderFor(targetUrl);
@@ -2093,6 +2099,38 @@ export class AsoAuthService {
       // An inconclusive check leaves the original popularity failure in place.
       return false;
     }
+  }
+
+  private async reuseSavedAppAdsSession(spinner?: Ora, signal?: AbortSignal): Promise<CookieJar | null> {
+    const existingCookies = asoCookieStoreService.loadCookies();
+    if (existingCookies.length === 0) return null;
+
+    const jar = new CookieJar(existingCookies);
+    const engine = new AsoAuthEngine(new AsoAuthHttpClient(jar), ASO_ENV.authMode, spinner);
+    if (spinner) spinner.text = "Checking existing Apple session...";
+    try {
+      await engine.establishAppAdsSession(undefined, signal ? { maxAttempts: 1, signal } : undefined);
+      if (spinner) spinner.text = "Saving refreshed Apple session...";
+      const storedCookies = jar.toStoredCookies();
+      asoCookieStoreService.saveCookies(storedCookies);
+      logger.debug(`[aso-auth] Reused existing session with ${storedCookies.length} cookies`);
+      return jar;
+    } catch (error) {
+      if (error instanceof AppleRetryCooldownError && !signal) throw error;
+      logger.debug("[aso-auth] Existing session reuse failed.");
+      return null;
+    }
+  }
+
+  async refreshSavedAppAdsSession(targetUrl: string, rejectedCookieHeader: string): Promise<string | null> {
+    const currentCookieHeader = this.getCookieHeader(targetUrl);
+    if (currentCookieHeader && currentCookieHeader !== rejectedCookieHeader) {
+      return currentCookieHeader;
+    }
+    this.savedSessionRefresh ??= this.reuseSavedAppAdsSession(undefined, AbortSignal.timeout(5000))
+      .finally(() => { this.savedSessionRefresh = null; });
+    const jar = await this.savedSessionRefresh;
+    return jar?.toCookieHeaderFor(targetUrl) || null;
   }
 
   async reAuthenticate(options?: ReAuthenticateOptions): Promise<string> {
@@ -2130,37 +2168,6 @@ export class AsoAuthService {
         );
         spinner.succeed("Apple authentication successful.");
         return toCookieHeader(storedCookies);
-      };
-
-      const tryReuseExistingSession = async (): Promise<string | null> => {
-        if (options?.forcePromptCredentials || options?.resetStoredCredentials) {
-          return null;
-        }
-        const existingCookies = asoCookieStoreService.loadCookies();
-        if (existingCookies.length === 0) return null;
-
-        const jar = new CookieJar(existingCookies);
-        const client = new AsoAuthHttpClient(jar);
-        const mode: AsoAuthMode = authMode;
-        const engine = new AsoAuthEngine(client, mode, spinner);
-        spinner.text = "Checking existing Apple session...";
-        try {
-          await engine.establishAppAdsSession();
-          spinner.text = "Saving refreshed Apple session...";
-          const storedCookies = jar.toStoredCookies();
-          asoCookieStoreService.saveCookies(storedCookies);
-          logger.debug(
-            `[aso-auth] Reused existing session with ${storedCookies.length} cookies using mode=${mode}`
-          );
-          spinner.succeed("Apple authentication successful.");
-          return jar.toCookieHeaderFor(APPLE_SEARCH_ADS_URL);
-        } catch (error) {
-          if (error instanceof AppleRetryCooldownError) throw error;
-          logger.debug(
-            `[aso-auth] Existing session reuse failed; continuing with credential login. error=${String(error)}`
-          );
-          return null;
-        }
       };
 
       const promptForCredentials = async (): Promise<{
@@ -2209,8 +2216,14 @@ export class AsoAuthService {
         asoKeychainService.clearCredentials();
       }
 
-      const reusedSessionHeader = await tryReuseExistingSession();
-      if (reusedSessionHeader) return reusedSessionHeader;
+      if (!options?.forcePromptCredentials && !options?.resetStoredCredentials) {
+        const jar = await this.reuseSavedAppAdsSession(spinner);
+        const cookieHeader = jar?.toCookieHeaderFor(APPLE_SEARCH_ADS_URL);
+        if (cookieHeader) {
+          spinner.succeed("Apple authentication successful.");
+          return cookieHeader;
+        }
+      }
 
       const keychainCredentials = options?.forcePromptCredentials
         ? null

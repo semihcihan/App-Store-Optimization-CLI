@@ -9,6 +9,7 @@ jest.mock("../auth/aso-auth-service", () => ({
   asoAuthService: {
     getCookieHeader: jest.fn(),
     isAppAdsSignInRequired: jest.fn(),
+    refreshSavedAppAdsSession: jest.fn(),
     reAuthenticate: jest.fn(),
   },
 }));
@@ -35,6 +36,7 @@ describe("AsoPopularityService", () => {
     jest.clearAllMocks();
     jest.mocked(asoAuthService.getCookieHeader).mockReturnValue("cookie=value");
     jest.mocked(asoAuthService.isAppAdsSignInRequired).mockResolvedValue(false);
+    jest.mocked(asoAuthService.refreshSavedAppAdsSession).mockResolvedValue(null);
     jest.mocked(getConfiguredAsoAdamId).mockReturnValue("1234567890");
   });
 
@@ -373,6 +375,7 @@ describe("AsoPopularityService", () => {
         })
       ).rejects.toMatchObject({ code: "ASO_AUTH_REAUTH_REQUIRED" });
       expect(asoAuthService.isAppAdsSignInRequired).toHaveBeenCalledTimes(1);
+      expect(asoAuthService.refreshSavedAppAdsSession).not.toHaveBeenCalled();
       expect(asoAuthService.reAuthenticate).not.toHaveBeenCalled();
       expect(mockRequestPopularitiesWithKwsRetry).toHaveBeenCalledTimes(isolation ? 2 : 1);
     });
@@ -390,7 +393,41 @@ describe("AsoPopularityService", () => {
         expect.objectContaining({ keyword, statusCode: 503, retryable: true })
       ));
       expect(asoAuthService.isAppAdsSignInRequired).toHaveBeenCalledTimes(1);
+      expect(asoAuthService.refreshSavedAppAdsSession).toHaveBeenCalledTimes(1);
       expect(asoAuthService.reAuthenticate).not.toHaveBeenCalled();
+    });
+
+    it.each([200, 503, 401])("retries a 503 with the renewed saved session (HTTP %i)", async (statusCode) => {
+      const url = "https://app-ads.apple.com/cm/api/v2/keywords/popularities";
+      mockRequestPopularitiesWithKwsRetry
+        .mockResolvedValueOnce({ statusCode: 503, attempts: 2, data: {} })
+        .mockResolvedValueOnce({
+          statusCode,
+          attempts: 1,
+          data: { status: "success", data: [{ name: "term", popularity: 25 }] },
+        });
+      jest.mocked(asoAuthService.refreshSavedAppAdsSession).mockResolvedValue("cookie=renewed");
+
+      const result = asoPopularityService.fetchKeywordPopularitiesWithFailures(["term"], {
+        allowInteractiveAuthRecovery: false,
+      });
+      if (statusCode === 401) {
+        await expect(result).rejects.toMatchObject({ code: "ASO_AUTH_REAUTH_REQUIRED" });
+      } else if (statusCode === 503) {
+        await expect(result).resolves.toMatchObject({
+          popularities: {},
+          failedKeywords: [expect.objectContaining({ statusCode: 503 })],
+        });
+      } else {
+        await expect(result).resolves.toEqual({ popularities: { term: 25 }, failedKeywords: [] });
+      }
+
+      expect(asoAuthService.refreshSavedAppAdsSession).toHaveBeenCalledWith(url, "cookie=value");
+      expect(asoAuthService.reAuthenticate).not.toHaveBeenCalled();
+      expect(mockRequestPopularitiesWithKwsRetry).toHaveBeenCalledTimes(2);
+      expect(mockRequestPopularitiesWithKwsRetry).toHaveBeenLastCalledWith(
+        ["term"], "cookie=renewed", expect.any(String), { maxAttempts: 1 }
+      );
     });
 
     it("isolates failed keywords after terminal batch failure", async () => {
@@ -473,6 +510,7 @@ describe("AsoPopularityService", () => {
 
         expect(mockRequestPopularitiesWithKwsRetry).toHaveBeenCalledTimes(3);
         expect(asoAuthService.isAppAdsSignInRequired).not.toHaveBeenCalled();
+        expect(asoAuthService.refreshSavedAppAdsSession).not.toHaveBeenCalled();
         expect(result.popularities).toEqual({ good: 25 });
         expect(result.failedKeywords).toEqual(
           ["limited", "untouched"].map((keyword, index) =>
