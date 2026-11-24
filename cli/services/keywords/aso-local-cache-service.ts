@@ -20,7 +20,11 @@ export async function lookupAsoCacheLocal(
 
 export async function enrichAsoKeywordsLocal(
   country: string,
-  items: Array<{ keyword: string; popularity: number }>
+  items: Array<{
+    keyword: string;
+    popularity: number;
+    popularityExpiresAt?: string;
+  }>
 ): Promise<{ items: AsoKeywordItem[]; failedKeywords: FailedKeyword[] }> {
   return enrichAsoKeywords({ country, items }) as Promise<{
     items: AsoKeywordItem[];

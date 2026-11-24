@@ -1900,6 +1900,27 @@ export class AsoAuthEngine {
 
 export class AsoAuthService {
   private savedSessionRefresh: Promise<CookieJar | null> | null = null;
+  private sessionVersion = 0;
+  private sessionWrite = Promise.resolve();
+
+  private publishSession(
+    cookies: StoredCookie[],
+    expectedVersion?: number
+  ): Promise<boolean> {
+    const write = this.sessionWrite.then(async () => {
+      // The queue keeps the version check and cookie save together.
+      if (
+        expectedVersion !== undefined && expectedVersion !== this.sessionVersion
+      ) {
+        return false;
+      }
+      await asoCookieStoreService.saveCookies(cookies);
+      this.sessionVersion += 1;
+      return true;
+    });
+    this.sessionWrite = write.then(() => undefined, () => undefined);
+    return write;
+  }
 
   async getCookieHeader(targetUrl = APPLE_SEARCH_ADS_URL): Promise<string> {
     const jar = new CookieJar(await asoCookieStoreService.loadCookies());
@@ -1938,6 +1959,7 @@ export class AsoAuthService {
   }
 
   private async reuseSavedAppAdsSession(spinner?: Ora, signal?: AbortSignal): Promise<CookieJar | null> {
+    const sessionVersion = this.sessionVersion;
     const existingCookies = await asoCookieStoreService.loadCookies();
     if (existingCookies.length === 0) return null;
 
@@ -1948,7 +1970,9 @@ export class AsoAuthService {
       await engine.establishAppAdsSession(undefined, signal ? { maxAttempts: 1, signal } : undefined);
       if (spinner) spinner.text = "Saving refreshed Apple session...";
       const storedCookies = jar.toStoredCookies();
-      await asoCookieStoreService.saveCookies(storedCookies);
+      if (!(await this.publishSession(storedCookies, sessionVersion))) {
+        return new CookieJar(await asoCookieStoreService.loadCookies());
+      }
       logger.debug(`[aso-auth] Reused existing session with ${storedCookies.length} cookies`);
       return jar;
     } catch (error) {
@@ -1998,7 +2022,7 @@ export class AsoAuthService {
 
         spinner.text = "Saving refreshed Apple session...";
         const storedCookies = jar.toStoredCookies();
-        await asoCookieStoreService.saveCookies(storedCookies);
+        await this.publishSession(storedCookies);
         logger.debug(
           `[aso-auth] Saved ${storedCookies.length} cookies using mode=${mode}`
         );

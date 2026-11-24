@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closeDbForTests } from "../../db/store";
 import { getAppleRetryCooldown } from "../runtime/apple-retry-cooldown";
-import { asoCookieStoreService } from "./aso-cookie-store-service";
-import { AsoAuthService } from "./aso-auth-service";
+import { asoCookieStoreService, type StoredCookie } from "./aso-cookie-store-service";
+import { asoKeychainService } from "./aso-keychain-service";
+import { AsoAuthEngine, AsoAuthService } from "./aso-auth-service";
 
 jest.mock("axios", () => {
   const actual = jest.requireActual<typeof import("axios")>("axios");
@@ -112,6 +113,68 @@ describe("Apple auth Retry-After", () => {
     expect(save).toHaveBeenCalledWith([
       expect.objectContaining({ name: "session", value: "renewed" }),
     ]);
+  });
+
+  it("keeps a successful sign-in when an older session renewal finishes later", async () => {
+    let cookies: StoredCookie[] = [
+      {
+        name: "session",
+        value: "original",
+        domain: "app-ads.apple.com",
+        path: "/",
+        expires: -1,
+        httpOnly: true,
+        secure: true,
+      },
+    ];
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockImplementation(async () => cookies);
+    const save = jest.spyOn(asoCookieStoreService, "saveCookies").mockImplementation(async (next) => {
+      cookies = next;
+    });
+    jest.spyOn(asoKeychainService, "loadCredentials").mockResolvedValue({
+      appleId: "user@example.com",
+      password: "fixture",
+    });
+    jest.spyOn(AsoAuthEngine.prototype, "ensureAuthenticated").mockImplementation(
+      function (this: AsoAuthEngine) {
+        return this.establishAppAdsSession();
+      }
+    );
+
+    let markRenewalStarted!: () => void;
+    const renewalStarted = new Promise<void>((resolve) => { markRenewalStarted = resolve; });
+    let finishRenewal!: () => void;
+    const renewalResponse = new Promise<void>((resolve) => { finishRenewal = resolve; });
+    request
+      .mockResolvedValueOnce({ status: 200, headers: {} })
+      .mockImplementationOnce(async () => {
+        markRenewalStarted();
+        await renewalResponse;
+        return {
+          status: 200,
+          headers: { "set-cookie": ["session=renewed; Path=/; Secure; HttpOnly"] },
+        };
+      })
+      .mockRejectedValueOnce(new Error("Saved session needs sign-in"))
+      .mockResolvedValueOnce({ status: 200, headers: {} })
+      .mockResolvedValueOnce({
+        status: 200,
+        headers: { "set-cookie": ["session=signed-in; Path=/; Secure; HttpOnly"] },
+      });
+    const service = new AsoAuthService();
+    const url = "https://app-ads.apple.com/cm/api/v2/keywords/popularities";
+
+    const renewal = service.refreshSavedAppAdsSession(url, "session=original");
+    await renewalStarted;
+    try {
+      await expect(service.reAuthenticate()).resolves.toBe("session=signed-in");
+    } finally {
+      finishRenewal();
+    }
+
+    await expect(renewal).resolves.toBe("session=signed-in");
+    await expect(service.getCookieHeader(url)).resolves.toBe("session=signed-in");
+    expect(save).toHaveBeenCalledTimes(1);
   });
 
   it("surfaces a SIRP init deadline on the first sign-in attempt", async () => {

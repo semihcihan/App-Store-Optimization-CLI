@@ -124,7 +124,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 
 ## Flow B2: Dashboard Retry Failed Keywords (`POST /api/aso/keywords/retry-failed`)
 1. Capture failed keyword associations for the selected app and country.
-2. Retry the failed metric stage in batches of up to `100` keywords. Popularity failures fetch fresh popularity and rerun enrichment. Enrichment failures rerun enrichment with saved popularity when it is still fresh. The last complete metrics remain available until replacement metrics are ready.
+2. Retry the failed metric stage in batches of up to `100` keywords. Popularity failures fetch fresh popularity and rerun enrichment. Enrichment failures reuse saved popularity while it is fresh and fetch it again once it expires. A successful retry saves any newly fetched score with a fresh popularity expiry. The last complete metrics remain available until replacement metrics are ready.
 3. If auth is invalid, return `AUTH_REQUIRED` or `AUTH_IN_PROGRESS` with a `retryResumeId` for the original associations. After sign-in, the dashboard submits that ID with the original app and country. The server consumes the ID once and retries only captured associations that still match and are still failed.
 4. While retry-failed reauth is auto-starting or silently in progress, the dashboard keeps the retry action in a visible loading state until a prompt, failure, or success resolves the auth handoff.
 5. Recheck captured associations before committing metric and failure writes. Return aggregate `{ retriedCount, succeededCount, failedCount }` from the final persisted failure state for matching associations the pipeline retried. Report associations that changed or already recovered in `skippedCount`. `searchAdsUnavailable=true` identifies an HTTP `503` while fetching popularity.
@@ -148,7 +148,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 
 1. The keyword row context menu sends the selected keyword set to `POST /api/aso/keywords/force-refresh`.
 2. The pipeline bypasses keyword freshness/cache-hit classification and always requests popularity from Apple Search Ads.
-3. Every keyword with fresh popularity runs full enrichment, which fetches current result order and recomputes difficulty; the refreshed row is persisted only after enrichment succeeds, preserving the last complete row on failure.
+3. Every keyword with fresh popularity runs full enrichment, which fetches current result order and recomputes difficulty. Successful enrichment saves the refreshed row with a fresh popularity expiry. On failure, the last complete row remains available.
 4. The response waits for the pipeline so the dashboard can reload affected rows and report success, failure, and skipped counts. Each keyword write checks that the selected association still exists and matches the original ID.
 5. Auth-required responses use the shared dashboard reauthentication flow and resume the same selected-keyword request once after auth succeeds.
 6. If keyword popularity remains unavailable with HTTP `503`, the response includes `searchAdsUnavailable=true` so the dashboard can explain the failure alongside its counts.
@@ -168,7 +168,7 @@ The dashboard server runs one selected force-refresh request at a time. An overl
 3. Client calls `POST /api/aso/auth/start`.
 4. Server runs single-flight `asoAuthService.reAuthenticate()` with a dashboard prompt handler instead of a terminal-only prompt path.
    - SIRP and Hashcash computations run in workers with a 60-second deadline per computation. Password derivation, Keychain and optional Ruby subprocesses, and session-file I/O are asynchronous, so status and unrelated routes can respond while sign-in is working.
-   - Keychain and Ruby commands time out after 30 seconds. Refreshed cookies are published atomically before the server reports sign-in success.
+   - Keychain and Ruby commands time out after 30 seconds. Refreshed cookies are published atomically before the server reports sign-in success. Within the dashboard process, a renewal of an older saved session yields to cookies published by a successful sign-in.
 5. The client polls `GET /api/aso/auth/status` for the operation ID it started or joined. All three status polls wait for the previous read to settle. Starting, stopping, or submitting an answer invalidates earlier reads for that flow. Auth prompt answers include `promptId` and go to `POST /api/aso/auth/respond`. The server rejects an answer for an earlier prompt, even when it was the same kind.
 6. Shared auth service can request browser-collected credentials, Keychain-save confirmation, 2FA method choice, trusted phone choice, and verification code without duplicating auth logic.
    - The dashboard preselects **Save credentials in macOS Keychain** when Keychain is available. Clear the checkbox to sign in without saving the credentials.

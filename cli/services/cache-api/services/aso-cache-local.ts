@@ -75,6 +75,7 @@ export class LocalAsoCacheRepository implements AsoCacheRepository {
     items: Array<{
       keyword: string;
       popularity: number;
+      popularityExpiresAt?: string;
       difficultyScore: number;
       minDifficultyScore: number;
       isBrandKeyword?: boolean | null;
@@ -96,6 +97,7 @@ export class LocalAsoCacheRepository implements AsoCacheRepository {
         keyword: item.keyword,
         normalizedKeyword: item.normalizedKeyword,
         popularity: item.popularity,
+        popularityExpiresAt: item.popularityExpiresAt,
         difficultyScore: item.difficultyScore,
         minDifficultyScore: item.minDifficultyScore,
         isBrandKeyword: item.isBrandKeyword ?? null,
@@ -165,7 +167,8 @@ export class LocalAsoCacheRepository implements AsoCacheRepository {
         createdAt: now,
         updatedAt: now,
         orderExpiresAt: computeOrderExpiryIso(),
-        popularityExpiresAt: computePopularityExpiryIso(),
+        popularityExpiresAt:
+          fallback.popularityExpiresAt ?? computePopularityExpiryIso(),
       };
     });
   }

@@ -30,6 +30,7 @@ const EnrichRequestSchema = z.object({
       z.object({
         keyword: z.string().min(1),
         popularity: z.number().min(0).max(100),
+        popularityExpiresAt: z.iso.datetime().optional(),
       })
     )
     .min(1)
@@ -100,7 +101,11 @@ export async function lookupAsoCache(
 export async function enrichAsoKeywords(
   params: {
     country: string;
-    items: Array<{ keyword: string; popularity: number }>;
+    items: Array<{
+      keyword: string;
+      popularity: number;
+      popularityExpiresAt?: string;
+    }>;
   },
   dependencies: AsoDependencies = getDefaultDependencies()
 ): Promise<{
@@ -129,8 +134,13 @@ export async function enrichAsoKeywords(
       )
   );
 
-  const enriched = settled.flatMap((entry) =>
-    entry.status === "fulfilled" ? [entry.value] : []
+  const enriched = settled.flatMap((entry, index) =>
+    entry.status === "fulfilled"
+      ? [{
+          ...entry.value,
+          popularityExpiresAt: validated.items[index].popularityExpiresAt,
+        }]
+      : []
   );
   const failedKeywords = settled.flatMap((entry, index) => {
     if (entry.status !== "rejected") return [];
@@ -173,6 +183,7 @@ export async function enrichAsoKeywords(
           items: enriched.map((e) => ({
             keyword: e.keyword,
             popularity: e.popularity,
+            popularityExpiresAt: e.popularityExpiresAt,
             difficultyScore: e.difficultyScore,
             minDifficultyScore: e.minDifficultyScore,
             isBrandKeyword: e.isBrandKeyword ?? null,

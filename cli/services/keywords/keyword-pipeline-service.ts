@@ -17,6 +17,7 @@ import {
   refreshAsoKeywordOrderLocal,
 } from "./aso-local-cache-service";
 import {
+  computePopularityExpiryIso,
   hasSearchAdsUnavailableFailure,
   normalizeKeyword,
 } from "../../shared/aso-keyword-utils";
@@ -40,6 +41,7 @@ import { writeKeywordData } from "../../db/write-dispatch";
 export type PendingKeywordPopularityItem = {
   keyword: string;
   popularity: number;
+  popularityExpiresAt?: string;
 };
 
 export type KeywordPopularityStageResult = {
@@ -769,11 +771,13 @@ export class KeywordPipelineService {
         normalizeKeyword(failure.keyword)
       )
     );
+    const popularityExpiresAt = computePopularityExpiryIso();
     const pendingItems = normalizedKeywords
       .filter((keyword) => popularityResult.popularities[keyword] != null)
       .map((keyword) => ({
         keyword,
         popularity: popularityResult.popularities[keyword],
+        popularityExpiresAt,
       }));
     const missingPopularityFailures: FailedKeyword[] = normalizedKeywords
       .filter(

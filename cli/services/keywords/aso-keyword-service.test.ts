@@ -16,6 +16,8 @@ import {
 import { listAppKeywordPositionHistory } from "../../db/app-keyword-position-history";
 import { closeDbForTests } from "../../db/store";
 import { getErrorBugsnagMetadata } from "../telemetry/bugsnag-metadata";
+import { computePopularityExpiryIso } from "../../shared/aso-keyword-utils";
+import * as asoEnrichmentService from "../cache-api/services/aso-enrichment-service";
 import {
   refreshAsoKeywordOrderLocal,
   lookupAsoCacheLocal,
@@ -401,7 +403,11 @@ describe("keyword-pipeline-service", () => {
       { allowInteractiveAuthRecovery: false }
     );
     expect(mockEnrichAsoKeywordsLocal).toHaveBeenCalledWith("US", [
-      { keyword: "fresh term", popularity: 72 },
+      {
+        keyword: "fresh term",
+        popularity: 72,
+        popularityExpiresAt: expect.any(String),
+      },
     ]);
     expect(result.items).toEqual([
       expect.objectContaining({
@@ -463,6 +469,7 @@ describe("keyword-pipeline-service", () => {
         appCount: 120,
         keywordMatch: "titleExactPhrase",
         orderedAppIds: ["app-1", "app-2"],
+        popularityExpiresAt: "2099-01-01T00:00:00.000Z",
       })
     );
   });
@@ -851,6 +858,75 @@ describe("keyword-pipeline-service", () => {
     ).toEqual(new Set(["popularity failure", "enrichment failure"]));
     expect(getKeyword("US", "popularity failure")?.difficultyScore).toBe(19);
     expect(getKeyword("US", "recovered")?.difficultyScore).toBe(26);
+  });
+
+  it("resets popularity expiry only when retrying with a newly fetched score", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2026-04-13T00:00:00.000Z"));
+    const cachedExpiry = "2026-04-14T00:00:00.000Z";
+    const keywords = ["expired", "cached"];
+    createAppKeywords("research", keywords, "US");
+    upsertKeywords("US", keywords.map((keyword) => ({
+      keyword,
+      popularity: 42,
+      difficultyScore: 19,
+      minDifficultyScore: 12,
+      appCount: 10,
+      keywordMatch: "titleAllWords",
+      orderedAppIds: ["app-1"],
+      orderExpiresAt: cachedExpiry,
+      popularityExpiresAt: keyword === "expired" ? "2026-04-12T00:00:00.000Z" : cachedExpiry,
+    })));
+    upsertKeywordFailures("US", keywords.map((keyword) => ({
+      keyword,
+      stage: keyword === "expired" ? "popularity" : "enrichment",
+      reasonCode: "UPSTREAM_ERROR",
+      message: "error",
+      retryable: true,
+      attempts: 1,
+    })));
+    mockFetchKeywordPopularitiesWithFailures.mockResolvedValue({
+      popularities: { expired: 55 },
+      failedKeywords: [],
+    });
+    const actualLocalCache = jest.requireActual<typeof import("./aso-local-cache-service")>(
+      "./aso-local-cache-service"
+    );
+    mockEnrichAsoKeywordsLocal
+      .mockImplementationOnce(actualLocalCache.enrichAsoKeywordsLocal)
+      .mockImplementationOnce(actualLocalCache.enrichAsoKeywordsLocal);
+    const enrich = jest.spyOn(asoEnrichmentService, "enrichKeyword").mockImplementation(
+      async ({ keyword, popularity }) => ({
+        keyword,
+        normalizedKeyword: keyword,
+        popularity,
+        difficultyScore: 26,
+        minDifficultyScore: 15,
+        isBrandKeyword: false,
+        appCount: 10,
+        keywordMatch: "titleAllWords",
+        orderedAppIds: ["app-1"],
+        appDocs: [],
+      })
+    );
+
+    try {
+      await expect(keywordPipelineService.retryFailed("research", "US")).resolves.toEqual({
+        retriedCount: 2,
+        succeededCount: 2,
+        failedCount: 0,
+      });
+      expect(getKeyword("US", "expired")).toMatchObject({
+        popularity: 55,
+        popularityExpiresAt: computePopularityExpiryIso(),
+      });
+      expect(getKeyword("US", "cached")).toMatchObject({
+        popularity: 42,
+        popularityExpiresAt: cachedExpiry,
+      });
+    } finally {
+      enrich.mockRestore();
+    }
   });
 
   it("persists each enriched keyword as soon as that keyword finishes", async () => {

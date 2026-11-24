@@ -65,6 +65,7 @@ export interface AsoCacheRepository {
     items: Array<{
       keyword: string;
       popularity: number;
+      popularityExpiresAt?: string;
       difficultyScore: number;
       minDifficultyScore: number;
       isBrandKeyword?: boolean | null;
