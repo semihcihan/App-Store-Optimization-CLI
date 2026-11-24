@@ -1,7 +1,8 @@
 import * as http from "http";
 import { runDashboardDbTask } from "./dashboard-db";
 import { DEFAULT_RESEARCH_APP_ID } from "../shared/aso-research";
-import type { OwnedAppSnapshot } from "./owned-app-details";
+import type { StoredOwnedApp } from "../db/types";
+import { requireAppRecord, resolveAppTarget } from "./app-target";
 
 type ManualAppAddRequest =
   | {
@@ -29,15 +30,13 @@ type CreateAppsHandlersDeps = {
     error: unknown,
     metadata: Record<string, unknown>
   ) => void;
-  fetchOwnedAppSnapshotsFromApi: (
-    country: string,
-    appIds: string[]
-  ) => Promise<OwnedAppSnapshot[]>;
+  hydrateOwnedApp: (app: StoredOwnedApp) => Promise<StoredOwnedApp | undefined>;
   hydrationCountry: string;
 };
 
 type DeleteAppRequest = {
   appId?: string;
+  instanceId?: string;
 };
 
 function normalizeAppId(input: string | undefined): string {
@@ -86,17 +85,9 @@ export function createAppsHandlers(deps: CreateAppsHandlersDeps) {
       }
 
       const country = deps.hydrationCountry;
-      await runDashboardDbTask("upsertOwnedApps", [[{ id: appId, kind: "owned", name: appId }]]);
-      let hydratedName = appId;
+      const app = await runDashboardDbTask("createOwnedAppIfMissing", [appId, country]);
       try {
-        const snapshots = await deps.fetchOwnedAppSnapshotsFromApi(country, [appId]);
-        if (snapshots.length > 0) {
-          await runDashboardDbTask("upsertOwnedAppSnapshots", [country, snapshots]);
-          const first = snapshots[0];
-          if (first?.name?.trim()) {
-            hydratedName = first.name.trim();
-          }
-        }
+        await deps.hydrateOwnedApp(app);
       } catch (error) {
         deps.reportDashboardError(error, {
           method: "POST",
@@ -107,11 +98,12 @@ export function createAppsHandlers(deps: CreateAppsHandlersDeps) {
         });
       }
 
+      const current = requireAppRecord(appId, app.instanceId, country);
       deps.sendJson(res, 201, {
         success: true,
         data: {
           id: appId,
-          name: hydratedName,
+          name: current.name,
         },
       });
       return;
@@ -159,7 +151,8 @@ export function createAppsHandlers(deps: CreateAppsHandlersDeps) {
       return;
     }
 
-    const removedKeywordCount = await runDashboardDbTask("deleteApp", [appId, deps.hydrationCountry]);
+    const app = resolveAppTarget(appId, body.instanceId);
+    const removedKeywordCount = await runDashboardDbTask("deleteApp", [appId], { app });
     if (removedKeywordCount === null) {
       deps.sendApiError(res, 404, "NOT_FOUND", "App not found.");
       return;

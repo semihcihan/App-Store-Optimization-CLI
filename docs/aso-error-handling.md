@@ -25,6 +25,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - `REQUEST_TIMEOUT`
 - `NETWORK_ERROR`
 - `NOT_FOUND`
+- `APP_CHANGED` (409) when the dashboard action targets a deleted or replaced app record
 - `INTERNAL_ERROR`
 
 ## Retry Policy

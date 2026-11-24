@@ -7,6 +7,7 @@ import { Button } from "../ui-react";
 
 export type KeywordNotesTarget = {
   appId: string;
+  instanceId?: string;
   country: string;
   appName: string;
   keyword: string;
@@ -49,6 +50,7 @@ export function KeywordNotesDialog({
     try {
       await apiWrite("PATCH", "/api/aso/keywords/notes", {
         appId: target.appId,
+        instanceId: target.instanceId,
         country: target.country,
         keyword: target.keyword,
         notes,

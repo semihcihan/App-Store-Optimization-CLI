@@ -4,6 +4,7 @@ import { getDb } from "./store";
 
 type OwnedAppRow = {
   id: string;
+  instance_id: string;
   kind: string;
   name: string;
   icon_json: string | null;
@@ -44,6 +45,7 @@ function toOwnedAppKind(value: string): OwnedAppKind {
 function toStoredOwnedApp(row: OwnedAppRow): StoredOwnedApp {
   return {
     id: row.id,
+    instanceId: row.instance_id,
     kind: toOwnedAppKind(row.kind),
     name: row.name,
     averageUserRating: row.average_user_rating,
@@ -61,7 +63,7 @@ export function listOwnedApps(country: string = DEFAULT_ASO_COUNTRY): StoredOwne
   const normalizedCountry = normalizeCountry(country);
   const rows = db
     .prepare(
-      `SELECT app.id, app.kind, app.name, app.icon_json,
+      `SELECT app.id, app.instance_id, app.kind, app.name, app.icon_json,
               ratings.average_user_rating, ratings.user_rating_count,
               ratings.previous_average_user_rating, ratings.previous_user_rating_count,
               ratings.expires_at, ratings.last_fetched_at
@@ -95,7 +97,7 @@ export function getOwnedAppById(
   const normalizedCountry = normalizeCountry(country);
   const row = db
     .prepare(
-      `SELECT app.id, app.kind, app.name, app.icon_json,
+      `SELECT app.id, app.instance_id, app.kind, app.name, app.icon_json,
               ratings.average_user_rating, ratings.user_rating_count,
               ratings.previous_average_user_rating, ratings.previous_user_rating_count,
               ratings.expires_at, ratings.last_fetched_at
@@ -134,10 +136,22 @@ export function upsertOwnedApps(
   tx();
 }
 
-export function upsertOwnedAppSnapshots(
+export function createOwnedAppIfMissing(id: string, country: string): StoredOwnedApp {
+  const db = getDb();
+  return db.transaction(() => {
+    db.prepare(
+      `INSERT INTO owned_apps (id, kind, name) VALUES (?, 'owned', ?)
+       ON CONFLICT(id) DO NOTHING`
+    ).run(id, id);
+    return getOwnedAppById(id, country)!;
+  }).immediate();
+}
+
+export function updateOwnedAppSnapshots(
   country: string,
   apps: Array<{
     id: string;
+    instanceId: string;
     name?: string;
     averageUserRating?: number | null;
     userRatingCount?: number | null;
@@ -145,14 +159,14 @@ export function upsertOwnedAppSnapshots(
     expiresAt?: string | null;
     fetchedAt?: string;
   }>
-): void {
-  if (apps.length === 0) return;
+): StoredOwnedApp[] {
+  if (apps.length === 0) return [];
   const db = getDb();
   const normalizedCountry = normalizeCountry(country);
   const selectOwnedStmt = db.prepare(
-    `SELECT id, kind, name, icon_json
+    `SELECT name, icon_json
      FROM owned_apps
-     WHERE id = ?`
+     WHERE id = ? AND instance_id = ? AND kind = 'owned'`
   );
   const selectRatingStmt = db.prepare(
     `SELECT average_user_rating, user_rating_count,
@@ -161,13 +175,8 @@ export function upsertOwnedAppSnapshots(
      FROM owned_app_country_ratings
      WHERE app_id = ? AND country = ?`
   );
-  const upsertOwnedStmt = db.prepare(
-    `INSERT INTO owned_apps (id, kind, name, icon_json)
-     VALUES (@id, @kind, @name, @iconJson)
-     ON CONFLICT(id) DO UPDATE SET
-       kind = excluded.kind,
-       name = excluded.name,
-       icon_json = excluded.icon_json`
+  const updateOwnedStmt = db.prepare(
+    `UPDATE owned_apps SET name = @name, icon_json = @iconJson WHERE id = @id`
   );
   const upsertRatingsStmt = db.prepare(
     `INSERT INTO owned_app_country_ratings (
@@ -192,10 +201,12 @@ export function upsertOwnedAppSnapshots(
   );
 
   const tx = db.transaction(() => {
+    const updatedApps: StoredOwnedApp[] = [];
     for (const app of apps) {
-      const existingOwned = selectOwnedStmt.get(app.id) as
-        | { id: string; kind: string; name: string; icon_json: string | null }
+      const existingOwned = selectOwnedStmt.get(app.id, app.instanceId) as
+        | { name: string; icon_json: string | null }
         | undefined;
+      if (!existingOwned) continue;
       const existingRating = selectRatingStmt.get(
         app.id,
         normalizedCountry
@@ -220,16 +231,14 @@ export function upsertOwnedAppSnapshots(
           ? existingRating.user_rating_count
           : existingRating?.previous_user_rating_count ?? null;
 
-      const kind = toOwnedAppKind(existingOwned?.kind ?? "owned");
       const nextName =
-        app.name?.trim() || existingOwned?.name?.trim() || app.id;
+        app.name?.trim() || existingOwned.name.trim() || app.id;
 
       const icon =
-        app.icon ?? parseJsonObject(existingOwned?.icon_json ?? null) ?? undefined;
+        app.icon ?? parseJsonObject(existingOwned.icon_json);
 
-      upsertOwnedStmt.run({
+      updateOwnedStmt.run({
         id: app.id,
-        kind,
         name: nextName,
         iconJson: icon ? JSON.stringify(icon) : null,
       });
@@ -244,10 +253,12 @@ export function upsertOwnedAppSnapshots(
         expiresAt: app.expiresAt ?? existingRating?.expires_at ?? null,
         lastFetchedAt: now,
       });
+      updatedApps.push(getOwnedAppById(app.id, normalizedCountry)!);
     }
+    return updatedApps;
   });
 
-  tx();
+  return tx.immediate();
 }
 
 export function deleteOwnedAppById(id: string): number {

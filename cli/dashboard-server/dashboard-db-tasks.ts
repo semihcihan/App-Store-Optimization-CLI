@@ -13,10 +13,12 @@ import {
   type KeywordRefreshItem,
 } from "../db/keyword-refresh-candidates";
 import {
+  createOwnedAppIfMissing,
   deleteOwnedAppById,
   getOwnedAppById,
+  listOwnedApps,
   upsertOwnedApps,
-  upsertOwnedAppSnapshots,
+  updateOwnedAppSnapshots,
 } from "../db/owned-apps";
 import { upsertCompetitorAppDocs } from "../db/aso-apps";
 import { upsertSensorTowerAppMetrics } from "../db/sensor-tower-app-metrics";
@@ -29,6 +31,7 @@ import {
   DEFAULT_RESEARCH_APP_NAME,
 } from "../shared/aso-research";
 import { readKeywordPage } from "./keyword-page";
+import { requireAppRecord, type AppTarget } from "./app-target";
 
 // Keep the selection on the refresh worker. Batches share its snapshot without
 // keeping a SQLite read transaction open during network calls.
@@ -61,7 +64,15 @@ export const dashboardDbTasks = {
     );
     return keywords.filter((keyword) => !existing.has(keyword));
   },
-  lastKeywordAddedAt: getAppLastKeywordAddedAtMap,
+  sidebarApps: (hydrationCountry: string, keywordCountry: string) =>
+    getDb().transaction(() => {
+      const lastAddedAt = getAppLastKeywordAddedAtMap(keywordCountry);
+      return listOwnedApps(hydrationCountry).map((app) => ({
+        ...app,
+        lastKeywordAddedAt: lastAddedAt.get(app.id) ?? null,
+      }));
+    })(),
+  ownedAppsForMetadata: listOwnedApps,
   refreshCandidates: (
     country: string,
     includeResearch: boolean,
@@ -94,22 +105,27 @@ export const dashboardDbTasks = {
   setAppKeywordNotes,
   ensureDefaultResearchAppExists,
   createResearchApp: (slug: string, name: string) => {
-    ensureDefaultResearchAppExists();
-    const baseId = `research:${slug}`;
-    let id = baseId;
-    for (let suffix = 2; getOwnedAppById(id); suffix++) {
-      id = `${baseId}-${suffix}`;
-    }
-    upsertOwnedApps([{ id, kind: "research", name }]);
-    return id;
+    return getDb().transaction(() => {
+      ensureDefaultResearchAppExists();
+      const baseId = `research:${slug}`;
+      let id = baseId;
+      for (let suffix = 2; getOwnedAppById(id); suffix++) {
+        id = `${baseId}-${suffix}`;
+      }
+      upsertOwnedApps([{ id, kind: "research", name }]);
+      return id;
+    }).immediate();
   },
-  deleteApp: (appId: string, country: string) => {
-    if (!getOwnedAppById(appId, country)) return null;
-    const removedKeywordCount = deleteAppKeywordsByAppId(appId);
-    return deleteOwnedAppById(appId) > 0 ? removedKeywordCount : null;
+  deleteApp: (appId: string) => {
+    const db = getDb();
+    return db.transaction(() => {
+      if (!deleteOwnedAppById(appId)) return null;
+      db.prepare("DELETE FROM app_keyword_position_history WHERE app_id = ?").run(appId);
+      return deleteAppKeywordsByAppId(appId);
+    }).immediate();
   },
-  upsertOwnedApps,
-  upsertOwnedAppSnapshots,
+  createOwnedAppIfMissing,
+  updateOwnedAppSnapshots,
   clearFailures: keywordWriteRepository.clearFailures.bind(
     keywordWriteRepository
   ),
@@ -142,7 +158,7 @@ export type DashboardDbResult<K extends DashboardDbTaskName> = ReturnType<
 >;
 
 export type DashboardDbRequest = {
-  [K in DashboardDbTaskName]: { name: K; args: DashboardDbArgs<K> };
+  [K in DashboardDbTaskName]: { name: K; args: DashboardDbArgs<K>; app?: AppTarget };
 }[DashboardDbTaskName];
 
 export type DashboardDbResponse =
@@ -151,10 +167,19 @@ export type DashboardDbResponse =
 
 export function executeDashboardDbTask<K extends DashboardDbTaskName>(
   name: K,
-  args: DashboardDbArgs<K>
+  args: DashboardDbArgs<K>,
+  app?: AppTarget
 ): DashboardDbResult<K> {
   const task = dashboardDbTasks[name] as (
     ...input: DashboardDbArgs<K>
   ) => DashboardDbResult<K>;
-  return task(...args);
+  if (!app) return task(...args);
+  // The app check and mutation must share the same SQLite transaction.
+  const transaction = getDb().transaction(() => {
+    requireAppRecord(app.appId, app.instanceId);
+    return task(...args);
+  });
+  return name === "keywordPage" || name === "keywordsToAdd"
+    ? transaction()
+    : transaction.immediate();
 }

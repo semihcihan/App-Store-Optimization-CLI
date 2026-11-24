@@ -6,7 +6,7 @@ import { App } from "./App";
 import { DEFAULT_RESEARCH_APP_ID } from "../shared/aso-research";
 
 type AppKind = "owned" | "research";
-type AppRow = { id: string; name: string; kind?: AppKind };
+type AppRow = { id: string; name: string; kind?: AppKind; instanceId?: string };
 
 function jsonResponse(status: number, body: unknown): Response {
   return {
@@ -755,7 +755,7 @@ describe("dashboard app interactions", () => {
 
   it("resumes the same force refresh after automatic reauthentication", async () => {
     const baseFetch = buildFetchMock({
-      initialApps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
+      initialApps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research", instanceId: "research-instance" }],
       keywordsByAppId: {
         [DEFAULT_RESEARCH_APP_ID]: [{ keyword: "term", popularity: 50, difficultyScore: 40 }],
       },
@@ -785,7 +785,12 @@ describe("dashboard app interactions", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: "Force Refresh" }));
 
     expect(await screen.findByText("Force refreshed 1 keyword.")).toBeInTheDocument();
-    const request = { appId: DEFAULT_RESEARCH_APP_ID, country: "US", keywords: ["term"] };
+    const request = {
+      appId: DEFAULT_RESEARCH_APP_ID,
+      instanceId: "research-instance",
+      country: "US",
+      keywords: ["term"],
+    };
     expect(refreshBodies).toEqual([request, request]);
     expect(fetchMock.mock.calls.filter(([url]) => url === "/api/aso/auth/start")).toHaveLength(1);
   });

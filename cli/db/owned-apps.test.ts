@@ -1,12 +1,15 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import Database from "better-sqlite3";
 import {
+  createOwnedAppIfMissing,
+  deleteOwnedAppById,
   getOwnedAppById,
   listOwnedAppIdsByKind,
   listOwnedApps,
   upsertOwnedApps,
-  upsertOwnedAppSnapshots,
+  updateOwnedAppSnapshots,
 } from "./owned-apps";
 import { closeDbForTests } from "./store";
 
@@ -55,12 +58,47 @@ describe("owned-apps", () => {
     expect(listOwnedAppIdsByKind("research")).toEqual(["research:ideas"]);
   });
 
+  it("backfills app identities in older databases and assigns a new one on re-add", () => {
+    const legacy = new Database(TEST_DB_PATH);
+    legacy.exec(`
+      CREATE TABLE owned_apps (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, icon_json TEXT);
+      INSERT INTO owned_apps VALUES ('123', 'owned', 'Original name', NULL);
+    `);
+    legacy.close();
+
+    const original = getOwnedAppById("123")!;
+    expect(original.instanceId).toMatch(/^[0-9a-f]{32}$/);
+    closeDbForTests();
+    expect(createOwnedAppIfMissing("123", "US")).toMatchObject({
+      name: "Original name",
+      instanceId: original.instanceId,
+    });
+    deleteOwnedAppById("123");
+    const replacement = createOwnedAppIfMissing("123", "US");
+    expect(replacement.instanceId).toMatch(/^[0-9a-f]{32}$/);
+    expect(replacement.instanceId).not.toBe(original.instanceId);
+  });
+
+  it("discards old metadata snapshots after deletion or recreation", () => {
+    const { instanceId } = createOwnedAppIfMissing("123", "US");
+    const staleSnapshot = { id: "123", instanceId, name: "Old name", userRatingCount: 999 };
+    deleteOwnedAppById("123");
+    updateOwnedAppSnapshots("US", [staleSnapshot]);
+    expect(getOwnedAppById("123")).toBeNull();
+
+    const replacement = createOwnedAppIfMissing("123", "US");
+    updateOwnedAppSnapshots("US", [staleSnapshot]);
+    expect(getOwnedAppById("123")).toEqual(replacement);
+  });
+
   it("tracks previous rating/count and fetched timestamps on snapshot updates", () => {
     upsertOwnedApps([{ id: "123", kind: "owned", name: "App 123" }]);
+    const { instanceId } = getOwnedAppById("123")!;
 
-    upsertOwnedAppSnapshots("US", [
+    updateOwnedAppSnapshots("US", [
       {
         id: "123",
+        instanceId,
         name: "App 123",
         averageUserRating: 4.2,
         userRatingCount: 100,
@@ -68,9 +106,10 @@ describe("owned-apps", () => {
       },
     ]);
 
-    upsertOwnedAppSnapshots("US", [
+    updateOwnedAppSnapshots("US", [
       {
         id: "123",
+        instanceId,
         name: "App 123",
         averageUserRating: 4.5,
         userRatingCount: 180,
@@ -91,18 +130,21 @@ describe("owned-apps", () => {
 
   it("stores ratings per country while keeping owned app identity global", () => {
     upsertOwnedApps([{ id: "123", kind: "owned", name: "App 123" }]);
+    const { instanceId } = getOwnedAppById("123")!;
 
-    upsertOwnedAppSnapshots("US", [
+    updateOwnedAppSnapshots("US", [
       {
         id: "123",
+        instanceId,
         averageUserRating: 4.6,
         userRatingCount: 210,
         fetchedAt: "2026-01-02T00:00:00.000Z",
       },
     ]);
-    upsertOwnedAppSnapshots("TR", [
+    updateOwnedAppSnapshots("TR", [
       {
         id: "123",
+        instanceId,
         averageUserRating: 4.1,
         userRatingCount: 35,
         fetchedAt: "2026-01-03T00:00:00.000Z",

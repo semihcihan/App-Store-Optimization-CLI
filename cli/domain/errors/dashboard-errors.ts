@@ -12,6 +12,7 @@ export type DashboardErrorCode =
   | "REQUEST_TIMEOUT"
   | "NETWORK_ERROR"
   | "NOT_FOUND"
+  | "APP_CHANGED"
   | "INTERNAL_ERROR";
 
 export type DashboardUserSafeError = {
@@ -31,6 +32,9 @@ export function mapToDashboardUserSafeError(
   const rawMessage = error instanceof Error ? error.message : String(error ?? "");
   const lower = rawMessage.toLowerCase();
   const code = (error as { code?: unknown } | null)?.code;
+  if (code === "APP_CHANGED" || code === "NOT_FOUND") {
+    return { errorCode: code, message: rawMessage };
+  }
   if (code === "DASHBOARD_DB_BUSY" || (typeof code === "string" && code.startsWith("SQLITE_BUSY"))) {
     return {
       errorCode: "DASHBOARD_DB_BUSY",
@@ -114,7 +118,7 @@ export function statusForDashboardErrorCode(errorCode: DashboardErrorCode): numb
   if (errorCode === "PRIMARY_APP_ID_RECONFIGURE_REQUIRED") return 403;
   if (errorCode === "AUTHORIZATION_FAILED") return 403;
   if (errorCode === "NOT_FOUND") return 404;
-  if (errorCode === "AUTH_IN_PROGRESS") return 409;
+  if (errorCode === "AUTH_IN_PROGRESS" || errorCode === "APP_CHANGED") return 409;
   if (errorCode === "RATE_LIMITED") return 429;
   if (errorCode === "DASHBOARD_DB_BUSY") return 503;
   return 500;
@@ -168,6 +172,7 @@ export function toDashboardActionableErrorMessage(
   if (errorCode === "AUTH_REQUIRED") {
     return "Apple Search Ads session expired. Use Reauthenticate and retry.";
   }
+  if (errorCode === "APP_CHANGED") return message;
   if (errorCode === "AUTH_IN_PROGRESS") {
     return "Reauthentication is in progress. If prompted, complete it in terminal, then retry.";
   }

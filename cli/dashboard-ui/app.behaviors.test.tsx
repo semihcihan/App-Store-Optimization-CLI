@@ -487,6 +487,70 @@ describe("dashboard app behaviors", () => {
     }
   );
 
+  it.each([
+    { savedId: "111", first: "Owned App", firstKeyword: "owned-term", next: "Research", nextKeyword: "research-term", succeeds: true },
+    { savedId: "removed", first: "Research", firstKeyword: "research-term", next: "Owned App", nextKeyword: "owned-term", succeeds: false },
+  ])("opens the cached $first view when the saved app is $savedId", async ({
+    savedId, first, firstKeyword, next, nextKeyword, succeeds,
+  }) => {
+    localStorage.setItem("aso-dashboard:selected-app-id", savedId);
+    const metadata = deferredResponse();
+    const cachedReload = deferredResponse();
+    const owned = { id: "111", name: "Owned App", instanceId: "owned-instance" };
+    const fallbackFetch = buildFetchMock({
+      apps: [owned, { id: DEFAULT_RESEARCH_APP_ID, name: "Research", instanceId: "research-instance" }],
+      keywordsByAppId: {
+        [owned.id]: [{ keyword: "owned-term", popularity: 30, difficultyScore: 20 }],
+        [DEFAULT_RESEARCH_APP_ID]: [{ keyword: "research-term", popularity: 30, difficultyScore: 20 }],
+      },
+    });
+    let cachedReads = 0;
+    const fetchMock = jest.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/apps/metadata") return metadata.response;
+      if (url === "/api/apps" && ++cachedReads === 2) return cachedReload.response;
+      return fallbackFetch(input, init);
+    });
+    global.fetch = fetchMock as typeof fetch;
+
+    render(<App />);
+
+    expect(await screen.findByText(firstKeyword)).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: new RegExp(first), selected: true })).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith("/api/apps/metadata", expect.anything());
+    fireEvent.click(screen.getByRole("tab", { name: new RegExp(next) }));
+    expect(await screen.findByText(nextKeyword)).toBeInTheDocument();
+    expect(screen.getByPlaceholderText("Add keywords (comma-separated)")).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: `Favorite keyword ${nextKeyword}` }));
+    expect(await screen.findByRole("button", { name: `Unfavorite keyword ${nextKeyword}` })).toBeEnabled();
+
+    if (succeeds) {
+      fireEvent.change(screen.getByPlaceholderText("Add keywords (comma-separated)"), {
+        target: { value: "new keyword" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Add Keywords" }));
+      await waitFor(() => expect(cachedReads).toBe(2));
+    }
+
+    await act(async () => {
+      metadata.finish(succeeds ? jsonResponse(200, {
+        success: true,
+        data: [{ ...owned, kind: "owned", name: "Hydrated App", lastFetchedAt: "2026-04-13T00:00:00Z" }],
+      }) : jsonResponse(503, { success: false, error: "Metadata unavailable" }));
+    });
+
+    expect(screen.getByRole("tab", { name: new RegExp(next), selected: true })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: succeeds ? /Hydrated App/ : /Owned App/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: `Unfavorite keyword ${nextKeyword}` })).toBeEnabled();
+
+    if (succeeds) {
+      await act(async () => {
+        cachedReload.finish(await fallbackFetch("/api/apps"));
+      });
+      expect(screen.getByRole("tab", { name: /Hydrated App/ })).toBeInTheDocument();
+    }
+  });
+
   it("validates add-keyword input without calling API", async () => {
     let addKeywordCallCount = 0;
     const fetchMock = buildFetchMock({

@@ -396,6 +396,15 @@ async function runFixture(browser, entry, size, scenario, trial, record) {
     assert.equal(refresh.counters.eligibleKeywordCount, 0);
     if (scenario === "stale-metadata") {
       await fixture.waitFor("metadata-waiting");
+      record(
+        "controls/during-app-metadata",
+        await measure(fixture, origin, () => exerciseControls(page))
+      );
+      await page.locator(`[role="tab"][data-app-id="${ownedId}"][aria-selected="true"]`).waitFor();
+      await page.locator("#keywords-tbody tr[data-keyword]").first().waitFor();
+      fixture.send("metadata");
+      await page.getByRole("tab", { name: /Fixture Owned Updated/, selected: true }).waitFor();
+      assert.equal(await page.locator("#add-keywords").inputValue(), "fixture input");
       return;
     }
 
@@ -436,6 +445,9 @@ async function runFixture(browser, entry, size, scenario, trial, record) {
       "api/during-external-write",
       await measure(fixture, origin, () => editDuringExternalWrite(origin, join(home, "fixture.sqlite")))
     );
+    const { data: apps } = await request(origin, "/api/apps");
+    const researchInstanceId = apps.find((app) => app.id === "research")?.instanceId;
+    assert(researchInstanceId, "Research app should have an instance ID");
     const addRequests = [];
     page.on("request", (req) => {
       if (
@@ -529,6 +541,7 @@ async function runFixture(browser, entry, size, scenario, trial, record) {
     }
     const original = {
       appId: "research",
+      instanceId: researchInstanceId,
       country: "US",
       keywords: [reauthTerm],
     };

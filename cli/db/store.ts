@@ -36,6 +36,23 @@ function ensureAppKeywordNotesColumn(database: Database.Database): void {
   }
 }
 
+function ensureOwnedAppInstanceIds(database: Database.Database): void {
+  const columns = () => database.pragma("table_info(owned_apps)") as Array<{ name: string }>;
+  if (columns().some(({ name }) => name === "instance_id")) return;
+  database.transaction(() => {
+    if (columns().some(({ name }) => name === "instance_id")) return;
+    database.exec(`
+      ALTER TABLE owned_apps ADD COLUMN instance_id TEXT NOT NULL DEFAULT '';
+      UPDATE owned_apps SET instance_id = lower(hex(randomblob(16)));
+      CREATE TRIGGER owned_apps_assign_instance_id
+      AFTER INSERT ON owned_apps WHEN NEW.instance_id = ''
+      BEGIN
+        UPDATE owned_apps SET instance_id = lower(hex(randomblob(16))) WHERE id = NEW.id;
+      END;
+    `);
+  }).immediate();
+}
+
 function initializeDatabase(database: Database.Database): void {
   database.pragma("journal_mode = WAL");
   database.pragma("foreign_keys = ON");
@@ -44,7 +61,8 @@ function initializeDatabase(database: Database.Database): void {
       id TEXT PRIMARY KEY,
       kind TEXT NOT NULL CHECK (kind IN ('owned', 'research')),
       name TEXT NOT NULL,
-      icon_json TEXT
+      icon_json TEXT,
+      instance_id TEXT NOT NULL DEFAULT (lower(hex(randomblob(16))))
     );
     CREATE INDEX IF NOT EXISTS idx_owned_apps_kind
       ON owned_apps(kind);
@@ -166,6 +184,7 @@ function initializeDatabase(database: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_aso_keyword_failures_country_stage
       ON aso_keyword_failures(country, stage);
   `);
+  ensureOwnedAppInstanceIds(database);
   const columns = database.prepare("PRAGMA table_info(app_keywords)").all() as Array<{ name: string }>;
   const names = new Set(columns.map((column) => column.name));
   if (!names.has("is_favorite") || !names.has("notes")) {

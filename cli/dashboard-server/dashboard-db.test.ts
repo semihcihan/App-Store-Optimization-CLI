@@ -2,14 +2,18 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAppKeywords } from "../db/app-keywords";
+import { createAppKeywords, listByApp } from "../db/app-keywords";
+import { insertAppKeywordPositionHistoryPoints, listAppKeywordPositionHistory } from "../db/app-keyword-position-history";
 import { listKeywordFailuresForApp } from "../db/aso-keyword-failures";
+import { getKeyword } from "../db/aso-keywords";
+import { getOwnedAppById, upsertOwnedApps, updateOwnedAppSnapshots } from "../db/owned-apps";
 import { closeDbForTests, getDb } from "../db/store";
 import { keywordPipelineService } from "../services/keywords/keyword-pipeline-service";
 import { keywordWriteRepository } from "../services/keywords/keyword-write-repository";
 import { runDashboardDbTask, withDashboardDbWrites } from "./dashboard-db";
 import { executeDashboardDbTask, type DashboardDbRequest } from "./dashboard-db-tasks";
 import { readKeywordPage } from "./keyword-page";
+import { resolveAppTarget } from "./app-target";
 
 const postedWrites: Array<{ worker: EventEmitter; request: DashboardDbRequest }> = [];
 
@@ -22,6 +26,70 @@ jest.mock("node:worker_threads", () => ({
     unref(): void {}
   },
 }));
+
+describe("app-scoped database writes", () => {
+  let directory: string;
+  const previousPath = process.env.ASO_DB_PATH;
+
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), "aso-app-lifetime-"));
+    process.env.ASO_DB_PATH = join(directory, "keywords.sqlite");
+  });
+
+  afterEach(() => {
+    closeDbForTests();
+    if (previousPath === undefined) delete process.env.ASO_DB_PATH;
+    else process.env.ASO_DB_PATH = previousPath;
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  it.each([
+    { id: "123", kind: "owned" },
+    { id: "research:ideas", kind: "research" },
+  ] as const)("rejects old writes to a deleted or replaced $kind app", ({ id, kind }) => {
+    upsertOwnedApps([{ id, kind, name: "Original" }]);
+    const oldApp = resolveAppTarget(id);
+    createAppKeywords(id, ["same"], "US");
+    createAppKeywords(id, ["same"], "CA");
+    insertAppKeywordPositionHistoryPoints([{ appId: id, keyword: "same", position: 3 }]);
+    expect(executeDashboardDbTask("deleteApp", [id], oldApp)).toBe(2);
+    expect(listByApp(id, "US")).toEqual([]);
+    expect(listByApp(id, "CA")).toEqual([]);
+    expect(listAppKeywordPositionHistory(id, "same")).toEqual([]);
+    expect(() => executeDashboardDbTask("createAppKeywords", [id, ["new"], "US"], oldApp))
+      .toThrow(expect.objectContaining({ code: "APP_CHANGED" }));
+    expect(getOwnedAppById(id)).toBeNull();
+
+    upsertOwnedApps([{ id, kind, name: "Replacement" }]);
+    createAppKeywords(id, ["same"], "US");
+    expect(() => executeDashboardDbTask("setAppKeywordNotes", [id, "same", "Old note", "US"], oldApp))
+      .toThrow(expect.objectContaining({ code: "APP_CHANGED" }));
+    expect(() => executeDashboardDbTask("upsertPopularityOnly", ["US", [{ keyword: "same", popularity: 42 }]], oldApp))
+      .toThrow(expect.objectContaining({ code: "APP_CHANGED" }));
+    expect(() => executeDashboardDbTask("deleteApp", [id], oldApp))
+      .toThrow(expect.objectContaining({ code: "APP_CHANGED" }));
+    expect(listByApp(id, "US")).toMatchObject([{ keyword: "same", notes: "" }]);
+    expect(getKeyword("US", "same")).toBeNull();
+    expect(getOwnedAppById(id)?.name).toBe("Replacement");
+  });
+
+  it("rolls back app and rating deletion if association cleanup fails", () => {
+    upsertOwnedApps([{ id: "123", kind: "owned", name: "Original" }]);
+    const app = resolveAppTarget("123");
+    updateOwnedAppSnapshots("US", [{ id: "123", instanceId: app.instanceId, userRatingCount: 42 }]);
+    createAppKeywords("123", ["same"], "US");
+    insertAppKeywordPositionHistoryPoints([{ appId: "123", keyword: "same", position: 3 }]);
+    getDb().exec(`
+      CREATE TRIGGER fail_association_cleanup BEFORE DELETE ON app_keywords
+      BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;
+    `);
+
+    expect(() => executeDashboardDbTask("deleteApp", ["123"], app)).toThrow("fixture failure");
+    expect(getOwnedAppById("123")).toMatchObject({ instanceId: app.instanceId, userRatingCount: 42 });
+    expect(listByApp("123")).toHaveLength(1);
+    expect(listAppKeywordPositionHistory("123", "same")).toHaveLength(1);
+  });
+});
 
 it("records failures for accepted keywords after the saturated write queue drains", async () => {
   const directory = mkdtempSync(join(tmpdir(), "aso-write-queue-"));
@@ -67,7 +135,7 @@ it("records failures for accepted keywords after the saturated write queue drain
 
     for (let write = postedWrites.shift(); write; write = postedWrites.shift()) {
       const { worker, request } = write;
-      const result = executeDashboardDbTask(request.name, request.args);
+      const result = executeDashboardDbTask(request.name, request.args, request.app);
       worker.emit("message", { ok: true, result });
       await Promise.resolve();
     }

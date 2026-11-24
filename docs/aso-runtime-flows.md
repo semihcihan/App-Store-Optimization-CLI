@@ -93,7 +93,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
    - Requests over `100` normalized keywords fail immediately before app-association lookups.
 2. Remove already-associated keywords for selected app.
 3. Run stage-1 popularity pipeline with interactive auth recovery disabled.
-4. Create new app-keyword associations.
+4. Create new app-keyword associations only if the app record captured at submission still exists. The write worker checks the app instance and writes inside one SQLite transaction.
 5. Return `201` immediately with `{ cachedCount, pendingCount, failedCount }`. A popularity failure with HTTP `503` adds `searchAdsUnavailable=true` and tells the user to retry the failed keywords later.
 6. Persist any popularity-stage failures in `aso_keyword_failures`.
 7. `GET /api/aso/keywords` (app-scoped) keeps app-associated failed keywords visible with `keywordStatus="failed"` even when no `aso_keywords` row exists yet (for example, popularity-stage failures).
@@ -111,6 +111,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 - Table reads are scoped to app, country, filters, sort, and requested page. A replacement request supersedes earlier results, errors, and loading updates.
 - When paging under the same filters and sort, the table keeps the displayed rows and page label together until the next result arrives. Switching apps, filters, or sort clears the previous rows while the requested view loads. Row selection follows the displayed page.
 - A keyword save refreshes the current page if that page belongs to the affected app and country. If the user has moved to another app, the save keeps its original target and the current page keeps its rows and selection.
+- The sidebar supplies an `instanceId` for each app record. The dashboard includes it in keyword reads and mutations, including retries after reauthentication. If the app was removed or re-added, the server returns `409 APP_CHANGED`. Requests without an instance ID capture the current record when the mutation starts. Delayed pipeline writes recheck that record at commit.
 - Top Apps and rank history use the request for the open dialog. Closing the dialog, opening a different one, or switching apps cancels the earlier read.
 
 ## Flow B2: Dashboard Retry Failed Keywords (`POST /api/aso/keywords/retry-failed`)
@@ -199,8 +200,12 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
 ## Flow E: App Doc Hydration
 - `GET /api/apps` (owned app list):
   - ensure default research app exists.
-  - return `owned_apps` rows joined with `owned_app_country_ratings` for the hydration country (`kind`, rating snapshots, icons, fetch timestamps).
-  - refresh stale `kind=owned` rows when `owned_app_country_ratings.last_fetched_at` exceeds `ASO_OWNED_APP_DOC_REFRESH_MAX_AGE_HOURS` (default `24`) using localized app-page `serialized-server-data` JSON.
+  - return cached `owned_apps` rows, ratings for the hydration country, and app keyword timestamps from one SQLite snapshot.
+  - the dashboard validates the saved selection against that list and opens its cached keyword page. It selects Research when the saved app is missing.
+- `GET /api/apps/metadata` (background sidebar hydration):
+  - the dashboard requests stale owned-app metadata after accepting the cached sidebar. App switching and local edits stay available during the refresh.
+  - refresh owned rows when their ratings exceed `ASO_OWNED_APP_DOC_REFRESH_MAX_AGE_HOURS` (default `24`) using localized app-page `serialized-server-data` JSON. Overlapping sidebar refreshes share one batch and each app instance shares one lookup, including manual adds. At most four lookups run at once.
+  - apply each result only to the app record captured before the Apple lookup. Failed lookups keep their cached data. The browser merges successful updates into matching sidebar records and keeps the active selection.
 - `GET /api/aso/top-apps`: read ordered IDs from keyword; when keyword order TTL is stale, refresh order first without changing the keyword `updated_at`, then return competitor docs and hydrate missing/expired competitor docs.
 - `GET /api/aso/apps`: competitor-doc endpoint for requested IDs (`aso_apps` only), hydrate missing/expired competitor docs (or force with `refresh=true`).
 - `GET /api/aso/apps/search`: return primary search documents in resolved order; when order resolution fails, return retained documents in their source sequence, or an ordinary empty list if none remain.
@@ -218,13 +223,14 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
 2. UI debounces search requests and calls `GET /api/aso/apps/search`.
 3. UI always prepends a research candidate row (`Research: <typed text>`) so the typed value can be added as a research app even when Apple search has no app hits.
 4. UI allows multi-select across search results and submits one `POST /api/apps` per selected entry (`type="app"` or `type="research"`).
+   - Adding the same numeric App Store ID reuses the existing record. An Apple lookup updates only the record that started it, and an add returns `409 APP_CHANGED` if that record was removed during hydration.
 5. After submission, the UI refreshes the app list from `GET /api/apps`. It selects the latest successfully added app if the user kept the same selection while the request was pending.
 
 ## Flow E3: Dashboard Delete Apps
 1. User right-clicks a sidebar app row (owned apps + non-default research apps) and chooses `Delete`.
 2. UI asks for confirmation before sending `DELETE /api/apps` with `{ appId }`.
 3. Server rejects deletion for the default research app (`id="research"`).
-4. Server removes the app row from `owned_apps` and clears related `app_keywords` associations for that app id.
+4. Server checks the app instance and deletes the app, country ratings, keyword associations, and rank history across all countries in one transaction. Re-adding the same ID creates a new instance.
 5. UI refreshes app list + keyword list and falls back to an existing research app selection when the deleted app was selected.
 
 ## Rank Delta Contract

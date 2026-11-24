@@ -39,7 +39,7 @@ type KeywordPagePayload = {
   failedCount: number;
 };
 
-type KeywordScope = { appId: string; country: string };
+type KeywordScope = { appId: string; instanceId?: string; country: string };
 type KeywordQuery = KeywordScope & { key: string };
 type KeywordPage = Omit<KeywordPagePayload, "items"> &
   KeywordQuery & { rows: KeywordRow[] };
@@ -55,6 +55,7 @@ export function keywordRecordKey(scope: KeywordScope, keyword: string): string {
   return JSON.stringify([
     scope.country,
     scope.appId,
+    scope.instanceId,
     normalizeKeyword(keyword),
   ]);
 }
@@ -170,7 +171,9 @@ export function useKeywordPage(query: KeywordQuery, enabled: boolean) {
     (scope: KeywordScope, edit?: RowEdit): Promise<void> => {
       const request = active.current;
       const matches = (view: KeywordScope) =>
-        view.appId === scope.appId && view.country === scope.country;
+        view.appId === scope.appId &&
+        view.instanceId === scope.instanceId &&
+        view.country === scope.country;
       setResult((current) => {
         if (!current || !matches(current)) return current;
         if (current.key !== request?.query.key) return null;

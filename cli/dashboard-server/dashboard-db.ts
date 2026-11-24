@@ -3,6 +3,7 @@ import { Worker } from "node:worker_threads";
 import { getDbPath } from "../db/store";
 import { ASO_ENV } from "../shared/aso-env";
 import { withDbWriteDispatcher } from "../db/write-dispatch";
+import type { AppTarget } from "./app-target";
 import type {
   DashboardDbArgs,
   DashboardDbRequest,
@@ -153,7 +154,8 @@ const lanes: Record<DashboardDbTaskName, DashboardDbLane> = {
   initialize: writes,
   keywordPage: interactiveReads,
   keywordsToAdd: interactiveReads,
-  lastKeywordAddedAt: interactiveReads,
+  sidebarApps: interactiveReads,
+  ownedAppsForMetadata: refreshReads,
   refreshCandidates: refreshReads,
   refreshCandidateBatch: refreshReads,
   releaseRefreshCandidates: refreshReads,
@@ -164,8 +166,8 @@ const lanes: Record<DashboardDbTaskName, DashboardDbLane> = {
   ensureDefaultResearchAppExists: writes,
   createResearchApp: writes,
   deleteApp: writes,
-  upsertOwnedApps: writes,
-  upsertOwnedAppSnapshots: writes,
+  createOwnedAppIfMissing: writes,
+  updateOwnedAppSnapshots: writes,
   clearFailures: writes,
   persistFailures: writes,
   persistPendingEnrichmentFailures: writes,
@@ -190,11 +192,11 @@ export function initializeDashboardDatabase(): Promise<void> {
 export function runDashboardDbTask<K extends DashboardDbTaskName>(
   name: K,
   args: DashboardDbArgs<K>,
-  options: { signal?: AbortSignal; background?: boolean } = {}
+  options: { signal?: AbortSignal; background?: boolean; app?: AppTarget } = {}
 ): Promise<DashboardDbResult<K>> {
   return new Promise((resolve, reject) => {
     lanes[name].enqueue({
-      request: { name, args } as DashboardDbRequest,
+      request: { name, args, app: options.app } as DashboardDbRequest,
       resolve: (result) => resolve(result as DashboardDbResult<K>),
       reject,
       signal: options.signal,
@@ -205,10 +207,14 @@ export function runDashboardDbTask<K extends DashboardDbTaskName>(
 
 export function withDashboardDbWrites<T>(
   background: boolean,
-  operation: () => T
+  operation: () => T,
+  app?: AppTarget
 ): T {
   return withDbWriteDispatcher(
-    (name, args) => runDashboardDbTask(name, args, { background }),
+    (name, args) => {
+      const isSessionWrite = name === "persistAppleRetryCooldown" || name === "setMetadataValue";
+      return runDashboardDbTask(name, args, { background, app: isSessionWrite ? undefined : app });
+    },
     operation
   );
 }

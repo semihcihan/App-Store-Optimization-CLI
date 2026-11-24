@@ -1,23 +1,30 @@
 import { PassThrough } from "stream";
 import { jest } from "@jest/globals";
 import { createAppKeywords, listByApp } from "../db/app-keywords";
+import { getOwnedAppById } from "../db/owned-apps";
 import { keywordPipelineService } from "../services/keywords/keyword-pipeline-service";
 import { createServerRequestHandler } from "./server";
 import { logger } from "../utils/logger";
 
+jest.mock("../db/store", () => ({
+  getDb: () => ({
+    transaction: (operation: () => unknown) => Object.assign(operation, { immediate: operation }),
+  }),
+}));
+
 jest.mock("./dashboard-db", () => ({
   withDashboardDbWrites: (_background: boolean, operation: () => unknown) => operation(),
-  runDashboardDbTask: async (name: string, args: unknown[]) =>
+  runDashboardDbTask: async (name: string, args: unknown[], { app }: { app?: unknown } = {}) =>
     jest.requireActual<{
-      executeDashboardDbTask: (name: string, args: unknown[]) => unknown;
-    }>("./dashboard-db-tasks").executeDashboardDbTask(name, args),
+      executeDashboardDbTask: (name: string, args: unknown[], app?: unknown) => unknown;
+    }>("./dashboard-db-tasks").executeDashboardDbTask(name, args, app),
 }));
 
 jest.mock("../db/owned-apps", () => ({
-  getOwnedAppById: jest.fn(() => null),
+  getOwnedAppById: jest.fn((id: string) => ({ id, instanceId: "current" })),
   listOwnedApps: jest.fn(() => []),
   upsertOwnedApps: jest.fn(),
-  upsertOwnedAppSnapshots: jest.fn(),
+  updateOwnedAppSnapshots: jest.fn(),
 }));
 
 jest.mock("../db/aso-keywords", () => ({
@@ -157,6 +164,7 @@ describe("dashboard server keyword add flow", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    jest.mocked(getOwnedAppById).mockImplementation((id) => ({ id, instanceId: "current" }) as any);
     mockListByApp.mockReturnValue([]);
     mockFetchKeywordStage.mockResolvedValue({
       hits: [],
@@ -181,6 +189,45 @@ describe("dashboard server keyword add flow", () => {
       failedKeywords: [],
       filteredOut: [],
     });
+  });
+
+  it.each([false, true])("rejects a keyword add after deletion (re-added: %s)", async (readded) => {
+    let finishPopularity!: () => void;
+    let started!: () => void;
+    const popularityStarted = new Promise<void>((resolve) => { started = resolve; });
+    mockFetchKeywordStage.mockImplementationOnce(() => new Promise((resolve) => {
+      finishPopularity = () => resolve({
+        hits: [], pendingItems: [], orderRefreshKeywords: [], failedKeywords: [], filteredOut: [],
+      });
+      started();
+    }));
+
+    const pending = requestJson({
+      method: "POST",
+      path: "/api/aso/keywords",
+      body: { appId: "app-1", country: "US", keywords: ["term"] },
+    });
+    await popularityStarted;
+    jest.mocked(getOwnedAppById).mockReturnValue(readded
+      ? { id: "app-1", instanceId: "replacement" } as any
+      : null);
+    finishPopularity();
+
+    const response = await pending;
+    expect(response.statusCode).toBe(409);
+    expect(response.body.errorCode).toBe("APP_CHANGED");
+    expect(mockCreateAppKeywords).not.toHaveBeenCalled();
+  });
+
+  it("rejects an auth retry submitted with the deleted app's identity", async () => {
+    const response = await requestJson({
+      method: "POST",
+      path: "/api/aso/keywords",
+      body: { appId: "app-1", instanceId: "deleted", country: "US", keywords: ["term"] },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.body.errorCode).toBe("APP_CHANGED");
+    expect(mockFetchKeywordStage).not.toHaveBeenCalled();
   });
 
   it("rejects over-limit keyword requests before association lookup and stage calls", async () => {

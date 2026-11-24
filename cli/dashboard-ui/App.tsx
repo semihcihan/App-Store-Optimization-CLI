@@ -54,6 +54,7 @@ type AppKind = "owned" | "research";
 
 type AppItem = {
   id: string;
+  instanceId?: string;
   kind: AppKind;
   name: string;
   averageUserRating?: number | null;
@@ -65,6 +66,22 @@ type AppItem = {
   lastFetchedAt?: string | null;
   lastKeywordAddedAt?: string | null;
 };
+type AppMetadata = Omit<AppItem, "lastKeywordAddedAt">;
+
+function mergeAppMetadata(apps: AppItem[], updates: AppMetadata[]): AppItem[] {
+  const byId = new Map(updates.map((app) => [app.id, app]));
+  return apps.map((app) => {
+    const update = byId.get(app.id);
+    if (!app.instanceId || update?.instanceId !== app.instanceId) return app;
+    const previousFetch = Date.parse(app.lastFetchedAt ?? "");
+    const updateFetch = Date.parse(update.lastFetchedAt ?? "");
+    if (!Number.isFinite(updateFetch) || (Number.isFinite(previousFetch) && updateFetch <= previousFetch)) {
+      return app;
+    }
+    return { ...app, ...update, lastKeywordAddedAt: app.lastKeywordAddedAt };
+  });
+}
+
 type AppDoc = {
   appId: string;
   name: string;
@@ -112,6 +129,7 @@ type AppActionMenuState = {
   x: number;
   y: number;
   appId: string;
+  instanceId?: string;
   appName: string;
 };
 type DeleteConfirmMenuState =
@@ -120,6 +138,7 @@ type DeleteConfirmMenuState =
       x: number;
       y: number;
       appId: string;
+      instanceId?: string;
       appName: string;
       keywords: string[];
     }
@@ -128,22 +147,26 @@ type DeleteConfirmMenuState =
       x: number;
       y: number;
       appId: string;
+      instanceId?: string;
       appName: string;
     };
 
 type AddKeywordsRequestContext = {
   appId: string;
+  instanceId?: string;
   country: string;
   keywords: string[];
   inputKeywords: string[];
 };
 type RetryFailedRequestContext = {
   appId: string;
+  instanceId?: string;
   country: string;
   failedCount: number;
 };
 type ForceRefreshRequestContext = {
   appId: string;
+  instanceId?: string;
   country: string;
   keywords: string[];
 };
@@ -453,6 +476,7 @@ export function App() {
     [apps]
   );
   const selectedApp = appById.get(selectedAppId);
+  const selectedAppInstanceId = selectedApp?.instanceId;
   const selectedAppName =
     selectedApp?.name ??
     (selectedAppId === DEFAULT_RESEARCH_APP_ID ? "Research" : selectedAppId);
@@ -503,9 +527,10 @@ export function App() {
       maxRank: String(queryMaxRank),
     });
     if (keywordSearch) params.set("keyword", keywordSearch);
-    return { key: params.toString(), appId: selectedAppId, country };
+    if (selectedAppInstanceId) params.set("instanceId", selectedAppInstanceId);
+    return { key: params.toString(), appId: selectedAppId, instanceId: selectedAppInstanceId, country };
   }, [
-    selectedAppId, sortBy, sortDir, minPopularity, maxDifficulty,
+    selectedAppId, selectedAppInstanceId, sortBy, sortDir, minPopularity, maxDifficulty,
     brandFilter, favoriteFilter, queryMinRank, queryMaxRank, keywordSearch,
   ]);
   const keywordTable = useKeywordPage(keywordQuery, !isInitialLoad);
@@ -620,9 +645,10 @@ export function App() {
 
   const loadApps = useCallback(async (): Promise<AppItem[]> => {
     const requestId = ++appsRequestId.current;
-    const list = await apiGet<AppItem[]>("/api/apps");
+    const cached = await apiGet<AppItem[]>("/api/apps");
     const latest = latestAppsResult.current;
     if (latest && requestId < latest.requestId) return latest.list;
+    const list = latest ? mergeAppMetadata(cached, latest.list) : cached;
     latestAppsResult.current = { requestId, list };
     setApps(list);
     return list;
@@ -755,6 +781,24 @@ export function App() {
     })();
     return () => { active = false; };
   }, [loadApps]);
+
+  const hasOwnedApps = apps.some((app) => app.kind === "owned" && app.instanceId);
+  useEffect(() => {
+    if (isInitialLoad || !hasOwnedApps) return;
+    const controller = new AbortController();
+    void apiGet<AppMetadata[]>("/api/apps/metadata", controller.signal)
+      .then((updates) => {
+        const latest = latestAppsResult.current;
+        if (controller.signal.aborted || !latest || updates.length === 0) return;
+        const list = mergeAppMetadata(latest.list, updates);
+        latestAppsResult.current = { ...latest, list };
+        setApps(list);
+      })
+      .catch(() => {
+        // Cached apps remain available if background metadata hydration fails.
+      });
+    return () => controller.abort();
+  }, [isInitialLoad, hasOwnedApps]);
 
   useLayoutEffect(() => {
     if (selectedAppIdRef.current !== selectedAppId) appSelectionVersion.current += 1;
@@ -1033,18 +1077,19 @@ export function App() {
   };
 
   const deleteKeywordsFromApp = useCallback(
-    async (appId: string, selected: string[]) => {
+    async (appId: string, selected: string[], instanceId?: string) => {
       try {
         setErrorText("");
         setSuccessText("");
         setLoadingText(`Deleting ${selected.length} keyword${selected.length === 1 ? "" : "s"}...`);
         await apiWrite("DELETE", "/api/aso/keywords", {
           appId,
+          instanceId,
           keywords: selected,
           country: DEFAULT_ASO_COUNTRY,
         });
         setSuccessText(`Deleted ${selected.length} keyword${selected.length === 1 ? "" : "s"}.`);
-        await refreshAffectedKeywords({ appId, country: DEFAULT_ASO_COUNTRY });
+        await refreshAffectedKeywords({ appId, instanceId, country: DEFAULT_ASO_COUNTRY });
         await loadApps();
       } catch (error) {
         setErrorText(toActionableErrorMessage(error, "Failed to delete keywords"));
@@ -1059,14 +1104,14 @@ export function App() {
     async (selected: string[]) => {
       const label = formatKeywordDeleteLabel(selected);
       if (!window.confirm(`Delete ${label} from ${selectedAppName}?`)) return;
-      await deleteKeywordsFromApp(selectedAppId, selected);
+      await deleteKeywordsFromApp(selectedAppId, selected, selectedAppInstanceId);
     },
-    [deleteKeywordsFromApp, selectedAppId, selectedAppName]
+    [deleteKeywordsFromApp, selectedAppId, selectedAppInstanceId, selectedAppName]
   );
 
   const onToggleKeywordFavorite = useCallback(
     async (rowKeyword: string, nextIsFavorite: boolean) => {
-      const target = { appId: selectedAppId, country: DEFAULT_ASO_COUNTRY };
+      const target = { appId: selectedAppId, instanceId: selectedAppInstanceId, country: DEFAULT_ASO_COUNTRY };
       const key = keywordRecordKey(target, rowKeyword);
       setErrorText("");
       setFavoriteMutationKeywords((prev) => new Set(prev).add(key));
@@ -1092,21 +1137,23 @@ export function App() {
         });
       }
     },
-    [refreshAffectedKeywords, selectedAppId]
+    [refreshAffectedKeywords, selectedAppId, selectedAppInstanceId]
   );
 
   const deleteSidebarApp = useCallback(
-    async (appId: string, appName: string) => {
+    async (appId: string, appName: string, instanceId?: string) => {
       try {
         setErrorText("");
         setSuccessText("");
         setLoadingText(`Deleting "${appName}"...`);
-        await apiWrite("DELETE", "/api/apps", { appId });
-        setAppActionMenu((current) => current?.appId === appId ? null : current);
+        await apiWrite("DELETE", "/api/apps", { appId, instanceId });
+        setAppActionMenu((current) =>
+          current?.appId === appId && current.instanceId === instanceId ? null : current
+        );
 
         const list = await loadApps();
         setSelectedAppId((current) => {
-          if (current !== appId) return current;
+          if (current !== appId || list.some((app) => app.id === appId)) return current;
           const fallback =
             list.find((app) => app.id === DEFAULT_RESEARCH_APP_ID) ??
             list.find((app) => app.kind === "research") ??
@@ -1144,6 +1191,7 @@ export function App() {
         x,
         y,
         appId: app.id,
+        instanceId: app.instanceId,
         appName: app.name,
       });
     },
@@ -1187,6 +1235,7 @@ export function App() {
           searchAdsUnavailable?: boolean;
         }>("POST", "/api/aso/keywords/force-refresh", {
           appId: context.appId,
+          instanceId: context.instanceId,
           keywords: context.keywords,
           country: context.country,
         });
@@ -1361,6 +1410,7 @@ export function App() {
       if (action === "force-refresh") {
         await forceRefreshKeywords({
           appId: selectedAppId,
+          instanceId: selectedAppInstanceId,
           country: DEFAULT_ASO_COUNTRY,
           keywords: selected,
         });
@@ -1381,6 +1431,7 @@ export function App() {
         x,
         y,
         appId: selectedAppId,
+        instanceId: selectedAppInstanceId,
         appName: selectedAppName,
         keywords: selected,
       });
@@ -1390,6 +1441,7 @@ export function App() {
       keywordActionMenu,
       onContextCopy,
       selectedAppId,
+      selectedAppInstanceId,
       selectedAppName,
     ]
   );
@@ -1408,6 +1460,7 @@ export function App() {
       x,
       y,
       appId: appActionMenu.appId,
+      instanceId: appActionMenu.instanceId,
       appName: appActionMenu.appName,
     });
   }, [appActionMenu]);
@@ -1417,10 +1470,10 @@ export function App() {
     const pendingDelete = deleteConfirmMenu;
     setDeleteConfirmMenu(null);
     if (pendingDelete.kind === "keywords") {
-      void deleteKeywordsFromApp(pendingDelete.appId, pendingDelete.keywords);
+      void deleteKeywordsFromApp(pendingDelete.appId, pendingDelete.keywords, pendingDelete.instanceId);
       return;
     }
-    void deleteSidebarApp(pendingDelete.appId, pendingDelete.appName);
+    void deleteSidebarApp(pendingDelete.appId, pendingDelete.appName, pendingDelete.instanceId);
   }, [deleteConfirmMenu, deleteKeywordsFromApp, deleteSidebarApp]);
 
   const submitKeywords = useCallback(
@@ -1442,7 +1495,7 @@ export function App() {
         const result = await apiWrite<{ searchAdsUnavailable?: boolean }>(
           "POST",
           "/api/aso/keywords",
-          { appId: context.appId, keywords: context.keywords, country: context.country }
+          { appId: context.appId, instanceId: context.instanceId, keywords: context.keywords, country: context.country }
         );
         setAddInput((current) => {
           const currentKeywords = sanitizeKeywords(current.split(","));
@@ -1460,10 +1513,7 @@ export function App() {
         if (options.allowAuthResume && openAuthModalForPendingAdd(error, context.keywords)) {
           pendingKeywordAuthResumeRef.current = {
             kind: "add-keywords",
-            appId: context.appId,
-            country: context.country,
-            keywords: context.keywords,
-            inputKeywords: context.inputKeywords,
+            ...context,
           };
           return false;
         }
@@ -1509,6 +1559,7 @@ export function App() {
 
     await submitKeywords({
       appId: selectedAppId,
+      instanceId: selectedAppInstanceId,
       country: DEFAULT_ASO_COUNTRY,
       keywords: kwsToAdd,
       inputKeywords: normalizedKeywords,
@@ -1539,6 +1590,7 @@ export function App() {
           searchAdsUnavailable?: boolean;
         }>("POST", "/api/aso/keywords/retry-failed", {
           appId: context.appId,
+          instanceId: context.instanceId,
           country: context.country,
         });
         await refreshAffectedKeywords(context);
@@ -1561,9 +1613,7 @@ export function App() {
         if (options.allowAuthResume && openAuthModalForRetryFailed(error, context.failedCount)) {
           pendingKeywordAuthResumeRef.current = {
             kind: "retry-failed",
-            appId: context.appId,
-            country: context.country,
-            failedCount: context.failedCount,
+            ...context,
           };
           return false;
         }
@@ -1586,10 +1636,11 @@ export function App() {
   const onRetryFailedKeywords = useCallback(async () => {
     await retryFailedKeywords({
       appId: selectedAppId,
+      instanceId: selectedAppInstanceId,
       country: DEFAULT_ASO_COUNTRY,
       failedCount: failedKeywordCount,
     });
-  }, [failedKeywordCount, retryFailedKeywords, selectedAppId]);
+  }, [failedKeywordCount, retryFailedKeywords, selectedAppId, selectedAppInstanceId]);
 
   useEffect(() => {
     if (authStatus !== "succeeded") return;
@@ -1601,36 +1652,14 @@ export function App() {
     void (async () => {
       try {
         if (pendingResume.kind === "add-keywords") {
-          await submitKeywords(
-            {
-              appId: pendingResume.appId,
-              country: pendingResume.country,
-              keywords: pendingResume.keywords,
-              inputKeywords: pendingResume.inputKeywords,
-            },
-            { allowAuthResume: false }
-          );
+          await submitKeywords(pendingResume, { allowAuthResume: false });
           return;
         }
         if (pendingResume.kind === "retry-failed") {
-          await retryFailedKeywords(
-            {
-              appId: pendingResume.appId,
-              country: pendingResume.country,
-              failedCount: pendingResume.failedCount,
-            },
-            { allowAuthResume: false }
-          );
+          await retryFailedKeywords(pendingResume, { allowAuthResume: false });
           return;
         }
-        await forceRefreshKeywords(
-          {
-            appId: pendingResume.appId,
-            country: pendingResume.country,
-            keywords: pendingResume.keywords,
-          },
-          { allowAuthResume: false }
-        );
+        await forceRefreshKeywords(pendingResume, { allowAuthResume: false });
       } finally {
         if (pendingKeywordAuthResumeRef.current === pendingResume) {
           pendingKeywordAuthResumeRef.current = null;
@@ -2958,6 +2987,7 @@ export function App() {
                             event.stopPropagation();
                             setNotesEditor({
                               appId: selectedAppId,
+                              instanceId: selectedAppInstanceId,
                               country: DEFAULT_ASO_COUNTRY,
                               appName: selectedApp?.name ?? selectedAppId,
                               keyword: row.keyword,

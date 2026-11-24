@@ -46,9 +46,13 @@ axios.defaults.adapter = async (config) => {
   }
   if (hostname === "apps.apple.com" && pathname === `/us/app/id${ownedId}`) {
     assert.equal(scenario, "stale-metadata");
-    notify("metadata-waiting");
-    await delay(250);
-    return response("", {}, 404);
+    await hold("metadata");
+    return response(JSON.stringify({
+      data: [{ data: {
+        lockup: { title: "Fixture Owned Updated" },
+        shelfMapping: { productRatings: { items: [{ ratingAverage: 4.5, totalNumberOfRatings: 120 }] } },
+      } }],
+    }));
   }
   if (hostname === "idmsa.apple.com") {
     switch (pathname) {
