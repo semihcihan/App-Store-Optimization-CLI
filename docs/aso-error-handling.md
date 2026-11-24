@@ -28,6 +28,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - `APP_CHANGED` (409) when the dashboard action targets a deleted or replaced app record
 - `KEYWORD_CHANGED` (409) when a note or favorite save targets a deleted or replaced keyword association
 - `KEYWORD_BUSY` (409) when an add, retry, or selected refresh overlaps a keyword already being updated by one of those operations in the same dashboard process
+- `FORCE_REFRESH_BUSY` (409) when another selected force refresh is already running in the dashboard process
 - `PROMPT_CHANGED` (409) when an auth or setup answer targets an earlier prompt
 - `REFRESH_CHANGED` (409) when a stop or auth resume targets a refresh run that has changed
 - `RETRY_CHANGED` (409) when a retry ID was consumed, expired, or belongs to a different app or country

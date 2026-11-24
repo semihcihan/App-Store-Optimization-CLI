@@ -151,7 +151,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 5. Auth-required responses use the shared dashboard reauthentication flow and resume the same selected-keyword request once after auth succeeds.
 6. If keyword popularity remains unavailable with HTTP `503`, the response includes `searchAdsUnavailable=true` so the dashboard can explain the failure alongside its counts.
 
-Known issue to fix: If a user starts a force refresh for a set of `x` keywords, then starts another for `y` different keywords before the first finishes, the dashboard shows `x+y` keywords in progress but appears to refresh only the first `x`. When that request finishes, it reports `x` keywords refreshed. Reproduce by starting the second force refresh while the first is active. Both sets should be processed as one combined refresh, with the final result accounting for all `x+y` keywords and any failures.
+The dashboard server runs one selected force-refresh request at a time. An overlapping request returns `409 FORCE_REFRESH_BUSY`, including when it targets different keywords or apps. The browser disables Force Refresh until the current selection finishes, including while it waits for sign-in and resumes. Copy and Delete remain available from the same menu. The per-keyword guard still handles conflicts with adds and retries.
 
 ## Flow C0: Dashboard Primary App Setup
 1. Plain `aso` starts the dashboard immediately; it does not block startup on a terminal-only Primary App ID prompt.

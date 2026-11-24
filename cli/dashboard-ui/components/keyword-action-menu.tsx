@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 type KeywordActionMenuProps = {
   x: number;
   y: number;
+  forceRefreshDisabled: boolean;
   onForceRefresh: () => void;
   onCopy: () => void;
   onDelete: () => void;
@@ -20,6 +21,7 @@ export function KeywordActionMenu(props: KeywordActionMenuProps) {
         type="button"
         className="keyword-action-item"
         role="menuitem"
+        disabled={props.forceRefreshDisabled}
         onClick={props.onForceRefresh}
       >
         Force Refresh

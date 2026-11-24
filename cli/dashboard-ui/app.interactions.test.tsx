@@ -783,46 +783,68 @@ describe("dashboard app interactions", () => {
     expect(await screen.findByText("Force refreshed 2 keywords.")).toBeInTheDocument();
   });
 
-  it("resumes the same force refresh after automatic reauthentication", async () => {
+  it("disables repeat force refresh during the request and sign-in, then resumes the original selection", async () => {
     const baseFetch = buildFetchMock({
       initialApps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research", instanceId: "research-instance" }],
       keywordsByAppId: {
-        [DEFAULT_RESEARCH_APP_ID]: [{ keyword: "term", popularity: 50, difficultyScore: 40 }],
+        [DEFAULT_RESEARCH_APP_ID]: [
+          { keyword: "first", associationId: "first-row", popularity: 50, difficultyScore: 40 },
+          { keyword: "second", associationId: "second-row", popularity: 52, difficultyScore: 41 },
+        ],
       },
     });
     const refreshBodies: unknown[] = [];
+    let completeFirst!: (response: Response) => void;
+    let completeAuth!: (response: Response) => void;
+    const first = new Promise<Response>((resolve) => { completeFirst = resolve; });
+    const auth = new Promise<Response>((resolve) => { completeAuth = resolve; });
     const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/api/aso/keywords/force-refresh") {
         refreshBodies.push(JSON.parse(String(init?.body)));
-        if (refreshBodies.length === 1) {
-          return jsonResponse(401, { success: false, errorCode: "AUTH_REQUIRED" });
-        }
+        if (refreshBodies.length === 1) return first;
       }
-      if (url === "/api/aso/auth/start") {
-        return jsonResponse(202, {
-          success: true,
-          data: { status: "succeeded", canPrompt: true, pendingPrompt: null },
-        });
-      }
+      if (url === "/api/aso/auth/start") return auth;
       return baseFetch(input, init);
     });
     global.fetch = fetchMock as typeof fetch;
 
     render(<App />);
 
-    fireEvent.contextMenu(await screen.findByText("term"), { clientX: 60, clientY: 60 });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Force Refresh" }));
+    const openFor = async (keyword: string) => {
+      fireEvent.contextMenu(await screen.findByText(keyword), { clientX: 60, clientY: 60 });
+      return screen.findByRole("menuitem", { name: "Force Refresh" });
+    };
 
+    fireEvent.click(await openFor("first"));
+    const duringRequest = await openFor("second");
+    expect(duringRequest).toBeDisabled();
+    expect(screen.getByRole("menuitem", { name: "Delete" })).toBeEnabled();
+    fireEvent.click(duringRequest);
+    expect(refreshBodies).toHaveLength(1);
+    expect(screen.getByText("Force refreshing popularity and difficulty for 1 keyword...")).toBeInTheDocument();
+
+    completeFirst(jsonResponse(401, { success: false, errorCode: "AUTH_REQUIRED" }));
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url === "/api/aso/auth/start")).toHaveLength(1));
+    const duringAuth = screen.getByRole("menuitem", { name: "Force Refresh" });
+    expect(duringAuth).toBeDisabled();
+    fireEvent.click(duringAuth);
+    expect(refreshBodies).toHaveLength(1);
+
+    completeAuth(jsonResponse(202, {
+      success: true,
+      data: { status: "succeeded", canPrompt: true, pendingPrompt: null },
+    }));
     expect(await screen.findByText("Force refreshed 1 keyword.")).toBeInTheDocument();
     const request = {
       appId: DEFAULT_RESEARCH_APP_ID,
       instanceId: "research-instance",
       country: "US",
-      keywords: ["term"],
+      keywords: ["first"],
+      associationIds: { first: "first-row" },
     };
     expect(refreshBodies).toEqual([request, request]);
-    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/aso/auth/start")).toHaveLength(1);
+    expect(await openFor("second")).toBeEnabled();
   });
 
   it("opens settings and auto-saves refresh settings", async () => {

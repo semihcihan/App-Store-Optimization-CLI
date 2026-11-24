@@ -20,6 +20,7 @@ import type { KeywordTargets } from "../keyword-targets";
 
 export function createKeywordHandlers(deps: AsoRouteDeps) {
   const metricWork = new Map<string, AppTarget>();
+  let forceRefreshInProgress = false;
   // Keep large retry selections server-side so a resume request stays small.
   const pendingRetries = new Map<string, { app: AppTarget; scope: KeywordTargets }>();
 
@@ -561,6 +562,10 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       );
       return;
     }
+    if (forceRefreshInProgress) {
+      deps.sendApiError(res, 409, "FORCE_REFRESH_BUSY", "A force refresh is already running. Try again when it finishes.");
+      return;
+    }
     const operationId = deps.activeDashboardAuthId();
     if (operationId) {
       deps.sendJson(res, 409, {
@@ -573,6 +578,7 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
     }
 
     const app = resolveAppTarget(appId, body.instanceId);
+    forceRefreshInProgress = true;
     let release: (() => void) | undefined;
     try {
       const snapshot = await runDashboardDbTask("readKeywordTargets", [appId, country, keywords], { app });
@@ -632,6 +638,7 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       );
     } finally {
       release?.();
+      forceRefreshInProgress = false;
     }
   }
 

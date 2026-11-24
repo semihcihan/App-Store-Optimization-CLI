@@ -203,7 +203,7 @@ type ForceRefreshRequestContext = {
 type PendingKeywordAuthResume =
   | ({ kind: "add-keywords" } & AddKeywordsRequestContext)
   | ({ kind: "retry-failed" } & RetryFailedRequestContext)
-  | ({ kind: "force-refresh" } & ForceRefreshRequestContext);
+  | { kind: "force-refresh"; context: ForceRefreshRequestContext };
 
 type TopAppRow = AppDoc & {
   rank: number;
@@ -450,7 +450,9 @@ export function App() {
   const [isInitialLoad, setIsInitialLoad] = useState(true);
   const [isAddingKeywords, setIsAddingKeywords] = useState(false);
   const [isRetryingFailedKeywords, setIsRetryingFailedKeywords] = useState(false);
-  const [isForceRefreshingKeywords, setIsForceRefreshingKeywords] = useState(false);
+  const [forceRefreshPhase, setForceRefreshPhase] = useState<"request" | "sign-in" | null>(null);
+  const isForceRefreshingKeywords = forceRefreshPhase === "request";
+  const forceRefreshOwner = useRef<ForceRefreshRequestContext | null>(null);
   const [isRestartingStartupRefresh, setIsRestartingStartupRefresh] =
     useState(false);
   const [isStoppingStartupRefresh, setIsStoppingStartupRefresh] =
@@ -1201,12 +1203,16 @@ export function App() {
       options: { allowAuthResume: boolean } = { allowAuthResume: true }
     ): Promise<boolean> => {
       if (context.keywords.length === 0) return false;
+      const owner = forceRefreshOwner.current;
+      if (options.allowAuthResume ? owner !== null : owner !== context) return false;
       if (options.allowAuthResume && isKeywordMutationBlockedByStartupReauth) {
         setErrorText("Finish Apple reauthentication before refreshing keywords.");
         return false;
       }
+      forceRefreshOwner.current = context;
+      let awaitingAuth = false;
       try {
-        setIsForceRefreshingKeywords(true);
+        setForceRefreshPhase("request");
         setErrorText("");
         setSuccessText("");
         setLoadingText(
@@ -1244,10 +1250,8 @@ export function App() {
           options.allowAuthResume &&
           openAuthModalForForceRefresh(error, context.keywords.length)
         ) {
-          pendingKeywordAuthResumes.current.push({
-            kind: "force-refresh",
-            ...context,
-          });
+          awaitingAuth = true;
+          pendingKeywordAuthResumes.current.push({ kind: "force-refresh", context });
           return false;
         }
         if (openSetupModalForPrimaryAppAccessError(error)) return false;
@@ -1256,7 +1260,8 @@ export function App() {
         );
         return false;
       } finally {
-        setIsForceRefreshingKeywords(false);
+        if (!awaitingAuth) forceRefreshOwner.current = null;
+        setForceRefreshPhase(awaitingAuth ? "sign-in" : null);
         setLoadingText("");
       }
     },
@@ -1647,7 +1652,7 @@ export function App() {
         } else if (resume.kind === "retry-failed") {
           await retryFailedKeywords(resume, { allowAuthResume: false });
         } else {
-          await forceRefreshKeywords(resume, { allowAuthResume: false });
+          await forceRefreshKeywords(resume.context, { allowAuthResume: false });
         }
       }
     })();
@@ -3020,6 +3025,7 @@ export function App() {
         <KeywordActionMenu
           x={keywordActionMenu.x}
           y={keywordActionMenu.y}
+          forceRefreshDisabled={forceRefreshPhase !== null}
           onForceRefresh={() => {
             void onContextAction("force-refresh");
           }}

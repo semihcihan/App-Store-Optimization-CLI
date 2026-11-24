@@ -1080,7 +1080,12 @@ th.sortable.active {
   cursor: pointer;
 }
 
-.keyword-action-item:hover {
+.keyword-action-item:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.keyword-action-item:enabled:hover {
   background: color-mix(in oklab, var(--primary) 16%, transparent);
 }
 
@@ -2335,7 +2340,7 @@ th.sortable.active,
   color: var(--foreground);
 }
 
-.keyword-action-item:hover {
+.keyword-action-item:enabled:hover {
   background: rgba(112, 172, 231, 0.14);
   border-color: rgba(112, 172, 231, 0.34);
 }

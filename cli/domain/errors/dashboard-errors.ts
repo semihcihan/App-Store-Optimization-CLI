@@ -15,6 +15,7 @@ export type DashboardErrorCode =
   | "APP_CHANGED"
   | "KEYWORD_CHANGED"
   | "KEYWORD_BUSY"
+  | "FORCE_REFRESH_BUSY"
   | "INTERNAL_ERROR";
 
 export type DashboardUserSafeError = {
@@ -120,7 +121,7 @@ export function statusForDashboardErrorCode(errorCode: DashboardErrorCode): numb
   if (errorCode === "PRIMARY_APP_ID_RECONFIGURE_REQUIRED") return 403;
   if (errorCode === "AUTHORIZATION_FAILED") return 403;
   if (errorCode === "NOT_FOUND") return 404;
-  if (["AUTH_IN_PROGRESS", "APP_CHANGED", "KEYWORD_CHANGED", "KEYWORD_BUSY"].includes(errorCode)) return 409;
+  if (["AUTH_IN_PROGRESS", "APP_CHANGED", "KEYWORD_CHANGED", "KEYWORD_BUSY", "FORCE_REFRESH_BUSY"].includes(errorCode)) return 409;
   if (errorCode === "RATE_LIMITED") return 429;
   if (errorCode === "DASHBOARD_DB_BUSY") return 503;
   return 500;
@@ -174,7 +175,7 @@ export function toDashboardActionableErrorMessage(
   if (errorCode === "AUTH_REQUIRED") {
     return "Apple Search Ads session expired. Use Reauthenticate and retry.";
   }
-  if (["APP_CHANGED", "KEYWORD_CHANGED", "KEYWORD_BUSY", "PROMPT_CHANGED", "REFRESH_CHANGED", "RETRY_CHANGED"].includes(errorCode ?? "")) return message;
+  if (["APP_CHANGED", "KEYWORD_CHANGED", "KEYWORD_BUSY", "FORCE_REFRESH_BUSY", "PROMPT_CHANGED", "REFRESH_CHANGED", "RETRY_CHANGED"].includes(errorCode ?? "")) return message;
   if (errorCode === "AUTH_IN_PROGRESS") {
     return "Reauthentication is in progress. If prompted, complete it in terminal, then retry.";
   }

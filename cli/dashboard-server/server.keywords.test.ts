@@ -493,6 +493,49 @@ describe("dashboard server keyword add flow", () => {
     expect(mockRetryFailed).toHaveBeenCalledWith("US", ["failed term"]);
   });
 
+  it.each(["success", "failure"] as const)("releases the force-refresh slot after %s", async (outcome) => {
+    createAppKeywords("app-1", ["first"]);
+    upsertOwnedApps([{ id: "app-2", kind: "owned", name: "Other app" }]);
+    createAppKeywords("app-2", ["second"], "CA");
+    let finish!: () => void;
+    let signalStarted!: () => void;
+    const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+    mockForceRefresh.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => {
+        if (outcome === "failure") reject(new Error("Network unavailable"));
+        else resolve({
+          items: [], filteredOut: [],
+          failedKeywords: [{
+            keyword: "first", stage: "popularity", reasonCode: "FIXTURE",
+            message: "Fixture failure", retryable: true, attempts: 1,
+          }],
+        });
+      };
+      signalStarted();
+    }));
+    const refresh = (appId: string, country: string, keywords: string[]) => requestJson({
+      method: "POST", path: "/api/aso/keywords/force-refresh", body: { appId, country, keywords },
+    });
+
+    const first = refresh("app-1", "US", ["first"]);
+    await started;
+    try {
+      const second = await refresh("app-2", "CA", ["second"]);
+      expect(second.statusCode).toBe(409);
+      expect(second.body.errorCode).toBe("FORCE_REFRESH_BUSY");
+      expect(mockForceRefresh).toHaveBeenCalledTimes(1);
+    } finally {
+      finish();
+    }
+    const completed = await first;
+    if (outcome === "success") {
+      expect(completed.body.data).toEqual({ requestedCount: 1, succeededCount: 0, failedCount: 1 });
+    } else {
+      expect(completed.body.errorCode).toBe("NETWORK_ERROR");
+    }
+    expect((await refresh("app-2", "CA", ["second"])).statusCode).toBe(200);
+  });
+
   it("force refreshes selected keywords through the cache-bypassing pipeline", async () => {
     createAppKeywords("app-1", ["fresh term"]);
     mockForceRefresh.mockResolvedValue({
