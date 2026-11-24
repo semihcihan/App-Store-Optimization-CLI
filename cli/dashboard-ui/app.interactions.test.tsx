@@ -6,7 +6,7 @@ import { App } from "./App";
 import { DEFAULT_RESEARCH_APP_ID } from "../shared/aso-research";
 
 type AppKind = "owned" | "research";
-type AppRow = { id: string; name: string; kind?: AppKind };
+type AppRow = { id: string; name: string; kind?: AppKind; instanceId?: string };
 
 function jsonResponse(status: number, body: unknown): Response {
   return {
@@ -90,6 +90,7 @@ function buildFetchMock(params: {
   onPostApps?: (payload: any) => void;
   onDeleteApps?: (payload: any) => void;
   onDeleteKeywords?: (payload: any) => void;
+  deleteKeywordsResult?: { removedCount: number; skippedCount?: number };
   onRetryFailed?: (payload: any) => void;
   retryFailedResult?: {
     retriedCount: number;
@@ -279,7 +280,7 @@ function buildFetchMock(params: {
 
     if (method === "DELETE" && url === "/api/aso/keywords") {
       params.onDeleteKeywords?.(body);
-      return jsonResponse(200, { success: true, data: { removedCount: 1 } });
+      return jsonResponse(200, { success: true, data: params.deleteKeywordsResult ?? { removedCount: 1 } });
     }
 
     if (method === "POST" && url === "/api/aso/keywords/retry-failed") {
@@ -652,6 +653,35 @@ describe("dashboard app interactions", () => {
     );
   });
 
+  it("sends the selected association and reports the committed delete count", async () => {
+    const onDeleteKeywords = jest.fn();
+    global.fetch = buildFetchMock({
+      initialApps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
+      keywordsByAppId: {
+        [DEFAULT_RESEARCH_APP_ID]: [
+          { keyword: "Guided Meditation", normalizedKeyword: "meditation", associationId: "original-row" },
+        ],
+      },
+      onDeleteKeywords,
+      deleteKeywordsResult: { removedCount: 0, skippedCount: 1 },
+    }) as typeof fetch;
+    render(<App />);
+
+    const keyword = await screen.findByText("Guided Meditation");
+    fireEvent.contextMenu(keyword.closest("tr")!);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    const dialog = await screen.findByRole("dialog", { name: "Delete keywords?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+
+    await screen.findByText("Deleted 0 keywords. Skipped 1 keyword whose association changed.");
+    expect(onDeleteKeywords).toHaveBeenCalledWith({
+      appId: DEFAULT_RESEARCH_APP_ID,
+      country: "US",
+      keywords: ["meditation"],
+      associationIds: { meditation: "original-row" },
+    });
+  });
+
   it("deletes an app from sidebar using right-click action", async () => {
     let deleteAppBody: any = null;
     const fetchMock = buildFetchMock({
@@ -755,7 +785,7 @@ describe("dashboard app interactions", () => {
 
   it("resumes the same force refresh after automatic reauthentication", async () => {
     const baseFetch = buildFetchMock({
-      initialApps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
+      initialApps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research", instanceId: "research-instance" }],
       keywordsByAppId: {
         [DEFAULT_RESEARCH_APP_ID]: [{ keyword: "term", popularity: 50, difficultyScore: 40 }],
       },
@@ -785,7 +815,12 @@ describe("dashboard app interactions", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: "Force Refresh" }));
 
     expect(await screen.findByText("Force refreshed 1 keyword.")).toBeInTheDocument();
-    const request = { appId: DEFAULT_RESEARCH_APP_ID, country: "US", keywords: ["term"] };
+    const request = {
+      appId: DEFAULT_RESEARCH_APP_ID,
+      instanceId: "research-instance",
+      country: "US",
+      keywords: ["term"],
+    };
     expect(refreshBodies).toEqual([request, request]);
     expect(fetchMock.mock.calls.filter(([url]) => url === "/api/aso/auth/start")).toHaveLength(1);
   });

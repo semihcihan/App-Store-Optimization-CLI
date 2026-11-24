@@ -1,7 +1,7 @@
 import * as http from "http";
 import * as path from "path";
 import { logger } from "../utils/logger";
-import { getOwnedAppById, listOwnedApps } from "../db/owned-apps";
+import { getOwnedAppById } from "../db/owned-apps";
 import { useInitializedDatabase } from "../db/store";
 import {
   initializeDashboardDatabase,
@@ -49,7 +49,7 @@ import {
 import { createDashboardAuthStateManager } from "./auth-state";
 import { createDashboardSetupStateManager } from "./setup-state";
 import { createAppsHandlers } from "./apps-handler";
-import { fetchOwnedAppSnapshotsFromApi } from "./owned-app-details";
+import { createOwnedAppMetadataHydrator } from "./owned-app-metadata";
 import { DEFAULT_RESEARCH_APP_ID } from "../shared/aso-research";
 import { ASO_ENV } from "../shared/aso-env";
 import { getPackageUpdateStatus } from "../services/runtime/version-check-service";
@@ -302,12 +302,19 @@ function getPendingPromptResponse(
   }
 }
 
+const ownedAppMetadata = createOwnedAppMetadataHydrator({
+  country: DEFAULT_APP_DOCS_HYDRATION_COUNTRY,
+  maxAgeMs: ASO_ENV.ownedAppDocRefreshMaxAgeMs,
+  onRefreshError: (error, appId) =>
+    reportDashboardError(error, { method: "GET", path: "/api/apps/metadata", appId }),
+});
+
 const appsHandlers = createAppsHandlers({
   parseJsonBody,
   sendJson,
   sendApiError,
   reportDashboardError,
-  fetchOwnedAppSnapshotsFromApi,
+  hydrateOwnedApp: (app) => ownedAppMetadata.hydrate(app, false),
   hydrationCountry: DEFAULT_APP_DOCS_HYDRATION_COUNTRY,
 });
 
@@ -532,7 +539,7 @@ export function createServerRequestHandler(
       }
 
       if (prepareDatabase && (
-        pathname === "/api/apps" ||
+        pathname === "/api/apps" || pathname === "/api/apps/metadata" ||
         (pathname.startsWith("/api/aso/") &&
           pathname !== "/api/aso/auth/status" &&
           !(req.method === "GET" && pathname === "/api/aso/keywords") &&
@@ -546,67 +553,25 @@ export function createServerRequestHandler(
         if (!getOwnedAppById(DEFAULT_RESEARCH_APP_ID)) {
           await runDashboardDbTask("ensureDefaultResearchAppExists", []);
         }
-        let apps = listOwnedApps(DEFAULT_APP_DOCS_HYDRATION_COUNTRY);
-        const nowMs = Date.now();
-        const refreshMaxAgeMs = ASO_ENV.ownedAppDocRefreshMaxAgeMs;
-        const staleOwnedAppIds = apps
-          .filter((app) => app.kind === "owned")
-          .map((app) => {
-            const fetchedAtMs = Date.parse(app.lastFetchedAt ?? "");
-            if (!Number.isFinite(fetchedAtMs) || nowMs - fetchedAtMs >= refreshMaxAgeMs) {
-              return app.id;
-            }
-            return null;
-          })
-          .filter((id): id is string => id != null);
-
-        if (staleOwnedAppIds.length > 0) {
-          try {
-            const snapshots = await fetchOwnedAppSnapshotsFromApi(
-              DEFAULT_APP_DOCS_HYDRATION_COUNTRY,
-              staleOwnedAppIds
-            );
-            if (snapshots.length > 0) {
-              await runDashboardDbTask(
-                "upsertOwnedAppSnapshots",
-                [DEFAULT_APP_DOCS_HYDRATION_COUNTRY, snapshots],
-                { background: true }
-              );
-            }
-            apps = listOwnedApps(DEFAULT_APP_DOCS_HYDRATION_COUNTRY);
-          } catch (error) {
-            reportDashboardError(error, {
-              method: "GET",
-              path: "/api/apps",
-              phase: "owned-app-refresh",
-              staleOwnedAppCount: staleOwnedAppIds.length,
-            });
-          }
-        }
-        const appLastAddedAt = await runDashboardDbTask("lastKeywordAddedAt", [DEFAULT_ASO_COUNTRY]);
-        const payload = apps
-          .map((app) => ({
-            id: app.id,
-            kind: app.kind,
-            name: app.name,
-            averageUserRating: app.averageUserRating,
-            userRatingCount: app.userRatingCount,
-            previousAverageUserRating: app.previousAverageUserRating,
-            previousUserRatingCount: app.previousUserRatingCount,
-            icon: app.icon,
-            expiresAt: app.expiresAt,
-            lastFetchedAt: app.lastFetchedAt,
-            lastKeywordAddedAt: appLastAddedAt.get(app.id) ?? null,
-          }))
-          .sort((a, b) => {
-            const ad = a.lastKeywordAddedAt ?? "";
-            const bd = b.lastKeywordAddedAt ?? "";
-            if (ad && bd && ad !== bd) return bd.localeCompare(ad);
-            if (ad && !bd) return -1;
-            if (!ad && bd) return 1;
-            return a.name.localeCompare(b.name);
-          });
+        const payload = await runDashboardDbTask("sidebarApps", [
+          DEFAULT_APP_DOCS_HYDRATION_COUNTRY,
+          DEFAULT_ASO_COUNTRY,
+        ]);
+        payload.sort((a, b) => {
+          const ad = a.lastKeywordAddedAt ?? "";
+          const bd = b.lastKeywordAddedAt ?? "";
+          if (ad && bd && ad !== bd) return bd.localeCompare(ad);
+          if (ad && !bd) return -1;
+          if (!ad && bd) return 1;
+          return a.name.localeCompare(b.name);
+        });
         sendJson(res, 200, { success: true, data: payload });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/apps/metadata") {
+        const data = await ownedAppMetadata.refreshSidebar();
+        if (!res.destroyed) sendJson(res, 200, { success: true, data });
         return;
       }
 
@@ -780,8 +745,13 @@ export function createServerRequestHandler(
       if (res.writableEnded || res.destroyed) return;
       if (pathname.startsWith("/api/")) {
         const publicError = toUserSafeError(error, "Internal server error.");
-        if (publicError.errorCode === "DASHBOARD_DB_BUSY") {
-          sendApiError(res, 503, publicError.errorCode, publicError.message);
+        if (["DASHBOARD_DB_BUSY", "APP_CHANGED", "KEYWORD_CHANGED", "KEYWORD_BUSY", "NOT_FOUND"].includes(publicError.errorCode)) {
+          sendApiError(
+            res,
+            statusForDashboardErrorCode(publicError.errorCode),
+            publicError.errorCode,
+            publicError.message
+          );
         } else {
           sendApiError(res, 500, "INTERNAL_ERROR", "Internal server error.");
         }

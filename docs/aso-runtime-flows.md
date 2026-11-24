@@ -91,10 +91,10 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 ## Flow B: Dashboard Add Keywords (`POST /api/aso/keywords`)
 1. Validate and normalize input.
    - Requests over `100` normalized keywords fail immediately before app-association lookups.
-2. Remove already-associated keywords for selected app.
+2. Capture the selected app, country, and last deletion ID for each keyword without an existing association.
 3. Run stage-1 popularity pipeline with interactive auth recovery disabled.
-4. Create new app-keyword associations.
-5. Return `201` immediately with `{ cachedCount, pendingCount, failedCount }`. A popularity failure with HTTP `503` adds `searchAdsUnavailable=true` and tells the user to retry the failed keywords later.
+4. Create each association only if it is still absent and its last deletion ID matches the original request. The write worker checks these conditions and the app instance in one SQLite transaction. A delete during popularity fetch or reauthentication cancels that keyword in the pending batch.
+5. Return `201` with `{ cachedCount, pendingCount, failedCount }` for newly created associations and `skippedCount` when the original target changed. A popularity failure with HTTP `503` adds `searchAdsUnavailable=true` and tells the user to retry the failed keywords later.
 6. Persist any popularity-stage failures in `aso_keyword_failures`.
 7. `GET /api/aso/keywords` (app-scoped) keeps app-associated failed keywords visible with `keywordStatus="failed"` even when no `aso_keywords` row exists yet (for example, popularity-stage failures).
    - App-scoped keyword reads are always paginated and require `appId`, with server-side search/filter/sort (`keyword`, `minPopularity`, `maxDifficulty`, `brand`, `favorite`, `minRank`, `maxRank`, `sortBy`, `sortDir`, `page`, `pageSize`); `sortBy=addedAt` uses the app-specific association timestamp.
@@ -111,25 +111,32 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 - Table reads are scoped to app, country, filters, sort, and requested page. A replacement request supersedes earlier results, errors, and loading updates.
 - When paging under the same filters and sort, the table keeps the displayed rows and page label together until the next result arrives. Switching apps, filters, or sort clears the previous rows while the requested view loads. Row selection follows the displayed page.
 - A keyword save refreshes the current page if that page belongs to the affected app and country. If the user has moved to another app, the save keeps its original target and the current page keeps its rows and selection.
+- The sidebar supplies an `instanceId` for each app record. The dashboard includes it in keyword reads and mutations, including retries after reauthentication. If the app was removed or re-added, the server returns `409 APP_CHANGED`. Requests without an instance ID capture the current record when the mutation starts. Delayed pipeline writes recheck that record at commit.
+- Keyword pages supply an `associationId` for each row. Re-adding a keyword creates a new ID. Notes, favorites, delete confirmations, and selected refreshes use the displayed ID so delayed actions cannot affect the replacement row.
 - Top Apps and rank history use the request for the open dialog. Closing the dialog, opening a different one, or switching apps cancels the earlier read.
 
+### Dashboard Keyword Delete (`DELETE /api/aso/keywords`)
+
+- The worker removes matching associations and records their deletion IDs in the same transaction. A deletion without a row ID can cancel a pending add for a keyword that has no association yet.
+- The response returns the committed `removedCount` and reports stale row selections in `skippedCount`.
+
 ## Flow B2: Dashboard Retry Failed Keywords (`POST /api/aso/keywords/retry-failed`)
-1. Resolve failed keywords for selected `appId` + `country`.
+1. Capture failed keyword associations for the selected app and country.
 2. Rerun the same keyword pipeline in non-interactive auth mode, chunked into max `100` keyword batches.
 3. If auth is invalid, return `AUTH_REQUIRED` or `AUTH_IN_PROGRESS`; the dashboard enters the shared reauthentication flow and resumes the original retry-failed mutation once after auth succeeds.
 4. While retry-failed reauth is auto-starting or silently in progress, the dashboard keeps the retry action in a visible loading state until a prompt, failure, or success resolves the auth handoff.
-5. Return aggregate `{ retriedCount, succeededCount, failedCount }` from the final persisted failure state, with every retried keyword counted as either succeeded or still failed. `searchAdsUnavailable=true` identifies an HTTP `503` while fetching popularity.
+5. Recheck captured associations before committing metric and failure writes. Return aggregate `{ retriedCount, succeededCount, failedCount }` from the final persisted failure state for matching associations, and report removed or replaced associations in `skippedCount`. `searchAdsUnavailable=true` identifies an HTTP `503` while fetching popularity.
 6. Clear failed status for keywords that succeeded.
 7. Dashboard UI shows the retry action only when current keyword rows include failed entries.
 
 ## Flow B3: Dashboard Keyword Favorites (`POST /api/aso/keywords/favorite`)
 1. UI toggles the row heart control in the dedicated `Favorite` column.
-2. Client sends `{ appId, country, keyword, isFavorite }`.
+2. Client sends `{ appId, country, keyword, associationId, isFavorite }`.
 3. Server updates `app_keywords.is_favorite` for the exact `(appId, keyword, country)` association.
 4. Favorite state is app-scoped: the same keyword associated to a different app keeps its own favorite state.
 
 ### Dashboard Keyword Notes (`PATCH /api/aso/keywords/notes`)
-- Accepts `{ appId, country, keyword, notes }`; `notes` must be a string, including empty text to clear it. Missing associations return `404`.
+- Accepts `{ appId, country, keyword, associationId, notes }`. `notes` must be a string, including empty text to clear it. Notes and favorites return `409 KEYWORD_CHANGED` for a replaced or removed target and `404` for a missing association requested without a row ID.
 - Stores text verbatim in `app_keywords.notes` for the exact app, normalized keyword, and country, including default and custom research apps.
 - App-scoped paginated keyword reads return the complete `notes` value for every association, including pending and failed keywords.
 - Keyword refresh and repeated association preserve notes; deleting the association removes them.
@@ -140,7 +147,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 1. The keyword row context menu sends the selected keyword set to `POST /api/aso/keywords/force-refresh`.
 2. The pipeline bypasses keyword freshness/cache-hit classification and always requests popularity from Apple Search Ads.
 3. Every keyword with fresh popularity runs full enrichment, which fetches current result order and recomputes difficulty; the refreshed row is persisted only after enrichment succeeds, preserving the last complete row on failure.
-4. The request is foreground/synchronous so the dashboard can reload the affected rows and report aggregate success/failure counts.
+4. The response waits for the pipeline so the dashboard can reload affected rows and report success, failure, and skipped counts. Each keyword write checks that the selected association still exists and matches the original ID.
 5. Auth-required responses use the shared dashboard reauthentication flow and resume the same selected-keyword request once after auth succeeds.
 6. If keyword popularity remains unavailable with HTTP `503`, the response includes `searchAdsUnavailable=true` so the dashboard can explain the failure alongside its counts.
 
@@ -175,6 +182,7 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
 - Numbered pages use offsets over the ordered keys, with a deterministic tie-breaker. The dashboard prepares the response JSON after releasing the read snapshot.
 - Startup candidate discovery uses its own read connection. The query returns only the keyword and popularity of eligible rows. The worker holds that selection and hands the server one batch at a time. Page reads can complete during discovery, and both readers can see committed data while a writer waits for a shared SQLite file.
 - Dashboard writes use a bounded queue that gives waiting user actions priority over background work. Writes keep their original app, country, and keyword arguments. Database-backed API requests can return a retryable busy response when the queue is full or a lock times out.
+- Within a dashboard process, a pending add, retry, or selected refresh claims each country and normalized keyword it updates. Another such operation on any claimed key returns `409 KEYWORD_BUSY`. Independent keywords and local edits can proceed while Apple requests are pending.
 - Keyword metrics, previous positions, and new history points commit together. The CLI and dashboard continue to share the same database in WAL mode.
 
 ## Flow D: Startup Background Refresh
@@ -199,8 +207,12 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
 ## Flow E: App Doc Hydration
 - `GET /api/apps` (owned app list):
   - ensure default research app exists.
-  - return `owned_apps` rows joined with `owned_app_country_ratings` for the hydration country (`kind`, rating snapshots, icons, fetch timestamps).
-  - refresh stale `kind=owned` rows when `owned_app_country_ratings.last_fetched_at` exceeds `ASO_OWNED_APP_DOC_REFRESH_MAX_AGE_HOURS` (default `24`) using localized app-page `serialized-server-data` JSON.
+  - return cached `owned_apps` rows, ratings for the hydration country, and app keyword timestamps from one SQLite snapshot.
+  - the dashboard validates the saved selection against that list and opens its cached keyword page. It selects Research when the saved app is missing.
+- `GET /api/apps/metadata` (background sidebar hydration):
+  - the dashboard requests stale owned-app metadata after accepting the cached sidebar. App switching and local edits stay available during the refresh.
+  - refresh owned rows when their ratings exceed `ASO_OWNED_APP_DOC_REFRESH_MAX_AGE_HOURS` (default `24`) using localized app-page `serialized-server-data` JSON. Overlapping sidebar refreshes share one batch and each app instance shares one lookup, including manual adds. At most four lookups run at once.
+  - apply each result only to the app record captured before the Apple lookup. Failed lookups keep their cached data. The browser merges successful updates into matching sidebar records and keeps the active selection.
 - `GET /api/aso/top-apps`: read ordered IDs from keyword; when keyword order TTL is stale, refresh order first without changing the keyword `updated_at`, then return competitor docs and hydrate missing/expired competitor docs.
 - `GET /api/aso/apps`: competitor-doc endpoint for requested IDs (`aso_apps` only), hydrate missing/expired competitor docs (or force with `refresh=true`).
 - `GET /api/aso/apps/search`: return primary search documents in resolved order; when order resolution fails, return retained documents in their source sequence, or an ordinary empty list if none remain.
@@ -218,13 +230,14 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
 2. UI debounces search requests and calls `GET /api/aso/apps/search`.
 3. UI always prepends a research candidate row (`Research: <typed text>`) so the typed value can be added as a research app even when Apple search has no app hits.
 4. UI allows multi-select across search results and submits one `POST /api/apps` per selected entry (`type="app"` or `type="research"`).
+   - Adding the same numeric App Store ID reuses the existing record. An Apple lookup updates only the record that started it, and an add returns `409 APP_CHANGED` if that record was removed during hydration.
 5. After submission, the UI refreshes the app list from `GET /api/apps`. It selects the latest successfully added app if the user kept the same selection while the request was pending.
 
 ## Flow E3: Dashboard Delete Apps
 1. User right-clicks a sidebar app row (owned apps + non-default research apps) and chooses `Delete`.
 2. UI asks for confirmation before sending `DELETE /api/apps` with `{ appId }`.
 3. Server rejects deletion for the default research app (`id="research"`).
-4. Server removes the app row from `owned_apps` and clears related `app_keywords` associations for that app id.
+4. Server checks the app instance and deletes the app, country ratings, keyword associations, and rank history across all countries in one transaction. Re-adding the same ID creates a new instance.
 5. UI refreshes app list + keyword list and falls back to an existing research app selection when the deleted app was selected.
 
 ## Rank Delta Contract

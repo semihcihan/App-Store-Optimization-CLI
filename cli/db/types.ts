@@ -9,6 +9,7 @@ export type OwnedAppKind = "owned" | "research";
 
 export interface StoredOwnedApp {
   id: string;
+  instanceId: string;
   kind: OwnedAppKind;
   name: string;
   averageUserRating: number | null;

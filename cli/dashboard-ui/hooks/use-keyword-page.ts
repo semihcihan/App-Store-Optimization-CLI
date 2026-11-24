@@ -14,6 +14,8 @@ import { normalizeKeyword } from "../../domain/keywords/policy";
 import { useLatestRead } from "./use-latest-read";
 
 type KeywordRow = RankRow & {
+  normalizedKeyword: string;
+  associationId?: string;
   isBrandKeyword: boolean | null;
   isFavorite: boolean;
   notes: string;
@@ -22,7 +24,8 @@ type KeywordRow = RankRow & {
 
 type KeywordPagePayload = {
   items: Array<
-    Omit<KeywordRow, "previousPosition" | "currentPosition" | "popularity"> & {
+    Omit<KeywordRow, "previousPosition" | "currentPosition" | "popularity" | "normalizedKeyword"> & {
+      normalizedKeyword?: string;
       popularity: number | null;
       positions?: Array<{
         appId: string;
@@ -39,23 +42,26 @@ type KeywordPagePayload = {
   failedCount: number;
 };
 
-type KeywordScope = { appId: string; country: string };
+type KeywordScope = { appId: string; instanceId?: string; country: string };
 type KeywordQuery = KeywordScope & { key: string };
 type KeywordPage = Omit<KeywordPagePayload, "items"> &
   KeywordQuery & { rows: KeywordRow[] };
 type PageRequest = { query: KeywordQuery; page: number };
 type RowEdit = {
   keyword: string;
+  associationId?: string;
   changes: Partial<Pick<KeywordRow, "notes" | "isFavorite">>;
 };
 
 const EMPTY_ROWS: KeywordRow[] = [];
 
-export function keywordRecordKey(scope: KeywordScope, keyword: string): string {
+export function keywordRecordKey(scope: KeywordScope, keyword: string, associationId?: string): string {
   return JSON.stringify([
     scope.country,
     scope.appId,
+    scope.instanceId,
     normalizeKeyword(keyword),
+    associationId,
   ]);
 }
 
@@ -102,6 +108,8 @@ export function useKeywordPage(query: KeywordQuery, enabled: boolean) {
           );
           return {
             keyword: item.keyword,
+            normalizedKeyword: item.normalizedKeyword ?? normalizeKeyword(item.keyword),
+            associationId: item.associationId,
             popularity: item.popularity ?? 0,
             difficultyScore: item.difficultyScore,
             isBrandKeyword: item.isBrandKeyword ?? null,
@@ -170,7 +178,9 @@ export function useKeywordPage(query: KeywordQuery, enabled: boolean) {
     (scope: KeywordScope, edit?: RowEdit): Promise<void> => {
       const request = active.current;
       const matches = (view: KeywordScope) =>
-        view.appId === scope.appId && view.country === scope.country;
+        view.appId === scope.appId &&
+        view.instanceId === scope.instanceId &&
+        view.country === scope.country;
       setResult((current) => {
         if (!current || !matches(current)) return current;
         if (current.key !== request?.query.key) return null;
@@ -180,7 +190,7 @@ export function useKeywordPage(query: KeywordQuery, enabled: boolean) {
         return {
           ...current,
           rows: current.rows.map((row) =>
-            normalizeKeyword(row.keyword) === keyword
+            row.normalizedKeyword === keyword && row.associationId === edit.associationId
               ? { ...row, ...edit.changes }
               : row
           ),

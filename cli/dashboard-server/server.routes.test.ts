@@ -1,11 +1,12 @@
 import { PassThrough } from "stream";
 import { jest } from "@jest/globals";
 import {
+  createOwnedAppIfMissing,
   deleteOwnedAppById,
   getOwnedAppById,
   listOwnedApps,
   upsertOwnedApps,
-  upsertOwnedAppSnapshots,
+  updateOwnedAppSnapshots,
 } from "../db/owned-apps";
 import {
   deleteAppKeywords,
@@ -36,6 +37,7 @@ import { createServerRequestHandler } from "./server";
 import { getPackageUpdateStatus } from "../services/runtime/version-check-service";
 import { DEFAULT_RESEARCH_APP_ID } from "../shared/aso-research";
 import { logger } from "../utils/logger";
+import { readKeywordTargets, type KeywordTargets } from "./keyword-targets";
 import { fetchSensorTowerMetricsForApps } from "../services/sensortower/sensortower-app-service";
 import {
   getSensorTowerAppMetrics,
@@ -49,13 +51,25 @@ const mockReleaseRefresh = jest.fn();
 
 jest.mock("./dashboard-db", () => ({
   withDashboardDbWrites: (_background: boolean, operation: () => unknown) => operation(),
-  runDashboardDbTask: async (name: string, args: unknown[]) => {
+  runDashboardDbTask: async (name: string, args: unknown[], { app, keywords }: { app?: unknown; keywords?: unknown } = {}) => {
     if (name === "refreshCandidates") return mockDiscoverRefresh(...args);
     if (name === "releaseRefreshCandidates") return mockReleaseRefresh(...args);
     return jest.requireActual<{
-      executeDashboardDbTask: (name: string, args: unknown[]) => unknown;
-    }>("./dashboard-db-tasks").executeDashboardDbTask(name, args);
+      executeDashboardDbTask: (name: string, args: unknown[], app?: unknown, keywords?: unknown) => unknown;
+    }>("./dashboard-db-tasks").executeDashboardDbTask(name, args, app, keywords);
   },
+}));
+
+jest.mock("./keyword-targets", () => ({
+  ...jest.requireActual<object>("./keyword-targets"),
+  readKeywordTargets: jest.fn(),
+  readFailedKeywordTargets: jest.fn(() => []),
+  matchingKeywordTargets: (_appId: string, scope: KeywordTargets) => scope.targets,
+  commitKeywordRemoval: (appId: string, country: string, keywords: string[]) => ({
+    removedCount: jest.requireMock<typeof import("../db/app-keywords")>("../db/app-keywords")
+      .deleteAppKeywords(appId, keywords, country),
+    acceptedKeywords: keywords,
+  }),
 }));
 
 jest.mock("../services/runtime/version-check-service", () => ({
@@ -63,11 +77,12 @@ jest.mock("../services/runtime/version-check-service", () => ({
 }));
 
 jest.mock("../db/owned-apps", () => ({
+  createOwnedAppIfMissing: jest.fn(),
   deleteOwnedAppById: jest.fn(() => 0),
   getOwnedAppById: jest.fn(() => null),
   listOwnedApps: jest.fn(() => []),
   upsertOwnedApps: jest.fn(),
-  upsertOwnedAppSnapshots: jest.fn(),
+  updateOwnedAppSnapshots: jest.fn(),
 }));
 
 jest.mock("../db/app-keywords", () => ({
@@ -123,11 +138,7 @@ jest.mock("../services/keywords/keyword-pipeline-service", () => ({
     })),
     persistBackgroundEnrichmentCrashFailures: jest.fn(),
     refreshOrder: jest.fn(async () => []),
-    retryFailed: jest.fn(async () => ({
-      retriedCount: 0,
-      succeededCount: 0,
-      failedCount: 0,
-    })),
+    retryKeywordMetrics: jest.fn(async () => ({})),
     forceRefresh: jest.fn(async () => ({
       items: [],
       failedKeywords: [],
@@ -287,7 +298,7 @@ describe("dashboard server routes", () => {
   const mockDeleteOwnedAppById = jest.mocked(deleteOwnedAppById);
   const mockListOwnedApps = jest.mocked(listOwnedApps);
   const mockUpsertOwnedApps = jest.mocked(upsertOwnedApps);
-  const mockUpsertOwnedAppSnapshots = jest.mocked(upsertOwnedAppSnapshots);
+  const mockUpdateOwnedAppSnapshots = jest.mocked(updateOwnedAppSnapshots);
   const mockGetAppLastKeywordAddedAtMap = jest.mocked(getAppLastKeywordAddedAtMap);
   const mockListAppKeywordPositionHistory = jest.mocked(
     listAppKeywordPositionHistory
@@ -311,7 +322,7 @@ describe("dashboard server routes", () => {
     keywordPipelineService.runPopularityStage
   );
   const mockRefreshOrder = jest.mocked(keywordPipelineService.refreshOrder);
-  const mockRetryFailed = jest.mocked(keywordPipelineService.retryFailed);
+  const mockRetryFailed = jest.mocked(keywordPipelineService.retryKeywordMetrics);
   const mockForceRefresh = jest.mocked(keywordPipelineService.forceRefresh);
   const mockIsAsoAuthReauthRequiredError = jest.mocked(isAsoAuthReauthRequiredError);
 
@@ -319,13 +330,17 @@ describe("dashboard server routes", () => {
     jest.clearAllMocks();
     mockAsoConfig = {};
     mockGetDb.mockReturnValue({
-      transaction: (operation: () => unknown) => operation,
+      transaction: (operation: () => unknown) => Object.assign(operation, { immediate: operation }),
       prepare: jest.fn(() => ({
         get: jest.fn(() => undefined),
         all: jest.fn(() => []),
+        run: jest.fn(),
       })),
     } as any);
-    mockGetOwnedAppById.mockReturnValue(null);
+    mockGetOwnedAppById.mockImplementation((id) => ({ id, instanceId: "current", name: id }) as any);
+    jest.mocked(readKeywordTargets).mockImplementation((_appId, _country, keywords) =>
+      keywords.map((keyword) => ({ keyword, associationId: "fixture", removalId: null }))
+    );
     mockDeleteOwnedAppById.mockReturnValue(0);
     mockListOwnedApps.mockReturnValue([]);
     mockGetAppLastKeywordAddedAtMap.mockReturnValue(new Map());
@@ -339,7 +354,7 @@ describe("dashboard server routes", () => {
     mockGetSensorTowerAppMetrics.mockReturnValue([]);
     mockFetchSensorTowerMetricsForApps.mockResolvedValue(new Map());
     mockFetchOwnedAppSnapshotsFromApi.mockResolvedValue([]);
-    mockUpsertOwnedAppSnapshots.mockImplementation(() => {});
+    mockUpdateOwnedAppSnapshots.mockReturnValue([]);
     mockGetAsoAppDocsLocal.mockResolvedValue([]);
     mockRefreshAsoKeywordOrderLocal.mockResolvedValue({
       keyword: "",
@@ -356,11 +371,7 @@ describe("dashboard server routes", () => {
       filteredOut: [],
     });
     mockRefreshOrder.mockResolvedValue([]);
-    mockRetryFailed.mockResolvedValue({
-      retriedCount: 0,
-      succeededCount: 0,
-      failedCount: 0,
-    });
+    mockRetryFailed.mockResolvedValue({});
     mockForceRefresh.mockResolvedValue({
       items: [],
       failedKeywords: [],
@@ -496,6 +507,7 @@ describe("dashboard server routes", () => {
   });
 
   it("returns apps sorted and ensures default research app", async () => {
+    mockGetOwnedAppById.mockReturnValue(null);
     mockListOwnedApps.mockReturnValue([
       { id: "2", kind: "owned", name: "Beta", lastFetchedAt: null } as any,
       { id: "1", kind: "owned", name: "Alpha", lastFetchedAt: null } as any,
@@ -514,6 +526,7 @@ describe("dashboard server routes", () => {
       { id: DEFAULT_RESEARCH_APP_ID, kind: "research", name: "Research" },
     ]);
     expect(response.json?.data.map((item: any) => item.id)).toEqual(["2", "1"]);
+    expect(mockFetchOwnedAppSnapshotsFromApi).not.toHaveBeenCalled();
   });
 
   it("validates app-creation payloads", async () => {
@@ -629,6 +642,12 @@ describe("dashboard server routes", () => {
   });
 
   it("creates manual app and hydrates name from app docs", async () => {
+    jest.mocked(createOwnedAppIfMissing).mockReturnValue({
+      id: "123", instanceId: "current", name: "123",
+    } as any);
+    mockGetOwnedAppById.mockReturnValue({
+      id: "123", instanceId: "current", name: "Hydrated Name",
+    } as any);
     mockFetchOwnedAppSnapshotsFromApi.mockResolvedValue([
       {
         id: "123",
@@ -653,18 +672,101 @@ describe("dashboard server routes", () => {
         name: "Hydrated Name",
       },
     });
-    expect(mockUpsertOwnedApps).toHaveBeenCalledWith([
-      { id: "123", kind: "owned", name: "123" },
-    ]);
-    expect(mockUpsertOwnedAppSnapshots).toHaveBeenCalledWith("US", [
+    expect(createOwnedAppIfMissing).toHaveBeenCalledWith("123", "US");
+    expect(mockUpdateOwnedAppSnapshots).toHaveBeenCalledWith("US", [
       {
         id: "123",
+        instanceId: "current",
         name: "Hydrated Name",
         averageUserRating: 4.4,
         userRatingCount: 100,
         expiresAt: "2099-01-01T00:00:00.000Z",
       },
     ]);
+  });
+
+  it("serves cached apps during hydration and keeps late metadata scoped to the original record", async () => {
+    mockListOwnedApps.mockReturnValue([
+      { id: "123", name: "Original", kind: "owned", instanceId: "original" } as any,
+    ]);
+    let releaseLookup!: (docs: Awaited<ReturnType<typeof fetchOwnedAppSnapshotsFromApi>>) => void;
+    let started!: () => void;
+    const lookupStarted = new Promise<void>((resolve) => { started = resolve; });
+    mockFetchOwnedAppSnapshotsFromApi.mockImplementationOnce(() => new Promise((resolve) => {
+      releaseLookup = resolve;
+      started();
+    }));
+
+    const pending = request({ method: "GET", path: "/api/apps/metadata" });
+    await lookupStarted;
+    const cached = await request({ method: "GET", path: "/api/apps" });
+    expect(cached.json?.data).toMatchObject([{ id: "123", name: "Original" }]);
+    mockListOwnedApps.mockReturnValue([
+      { id: "123", name: "Replacement", kind: "owned", instanceId: "replacement" } as any,
+    ]);
+    const staleSnapshot = {
+      id: "123", name: "Late name", averageUserRating: 4, userRatingCount: 3, expiresAt: "2099-01-01T00:00:00Z",
+    };
+    releaseLookup([staleSnapshot]);
+
+    const response = await pending;
+    expect(mockUpdateOwnedAppSnapshots).toHaveBeenCalledWith("US", [
+      { ...staleSnapshot, instanceId: "original" },
+    ]);
+    expect(response.statusCode).toBe(200);
+    expect(response.json?.data).toEqual([]);
+    const current = await request({ method: "GET", path: "/api/apps" });
+    expect(current.json?.data).toMatchObject([
+      { id: "123", name: "Replacement", instanceId: "replacement" },
+    ]);
+  });
+
+  it("shares and limits background metadata lookups, and returns successful updates after a failure", async () => {
+    const staleApps = Array.from({ length: 6 }, (_, index) => ({
+      id: String(index + 1), name: "Cached", kind: "owned", instanceId: `app-${index + 1}`,
+    }));
+    mockListOwnedApps.mockReturnValue([
+      ...staleApps,
+      { id: "100", kind: "owned", instanceId: "fresh", lastFetchedAt: new Date().toISOString() },
+      { id: "research", kind: "research", instanceId: "research" },
+    ] as any);
+
+    let started!: () => void;
+    const firstWaveStarted = new Promise<void>((resolve) => { started = resolve; });
+    let release!: () => void;
+    const firstWave = new Promise<void>((resolve) => { release = resolve; });
+    let active = 0;
+    let peak = 0;
+    mockFetchOwnedAppSnapshotsFromApi.mockImplementation(async (_country, [id]) => {
+      active++;
+      peak = Math.max(active, peak);
+      if (active === 4) started();
+      try {
+        await firstWave;
+        if (id === "1") throw new Error("Fixture Apple lookup failed");
+        return [{ id, name: "Hydrated", averageUserRating: 4, userRatingCount: 3, expiresAt: "2099-01-01T00:00:00Z" }];
+      } finally {
+        active--;
+      }
+    });
+    mockUpdateOwnedAppSnapshots.mockImplementation((_country, updates) =>
+      updates.map((app) => ({ ...app, lastFetchedAt: new Date().toISOString() })) as any
+    );
+
+    const first = request({ method: "GET", path: "/api/apps/metadata" });
+    await firstWaveStarted;
+    const second = request({ method: "GET", path: "/api/apps/metadata" });
+    expect(mockFetchOwnedAppSnapshotsFromApi).toHaveBeenCalledTimes(4);
+    release();
+
+    const [firstResponse, secondResponse] = await Promise.all([first, second]);
+    expect(firstResponse.statusCode).toBe(200);
+    expect(firstResponse.json.data.map(({ id }: { id: string }) => id)).toEqual(["2", "3", "4", "5", "6"]);
+    expect(secondResponse.json).toEqual(firstResponse.json);
+    expect(peak).toBe(4);
+    expect(mockFetchOwnedAppSnapshotsFromApi.mock.calls.map(([, ids]) => ids)).toEqual(
+      staleApps.map(({ id }) => [id])
+    );
   });
 
   it("returns auth status and starts dashboard auth without requiring a tty", async () => {
@@ -1908,6 +2010,9 @@ describe("dashboard server routes", () => {
   });
 
   it("maps add-keywords errors to public API error codes", async () => {
+    jest.mocked(readKeywordTargets).mockImplementation((_appId, _country, keywords) =>
+      keywords.map((keyword) => ({ keyword, associationId: null, removalId: null }))
+    );
     mockFetchKeywordStage.mockRejectedValueOnce(new Error("Too many requests"));
     const rateLimited = await request({
       method: "POST",
@@ -1936,6 +2041,7 @@ describe("dashboard server routes", () => {
   });
 
   it("maps inaccessible Primary App ID errors to the reconfigure error code", async () => {
+    jest.mocked(readKeywordTargets).mockReturnValueOnce([{ keyword: "term", associationId: null, removalId: null }]);
     mockFetchKeywordStage.mockRejectedValueOnce(
       new Error(
         "Primary App ID 345345 is not accessible for this Apple Ads account. (messageCode=NO_USER_OWNED_APPS_FOUND_CODE)"
@@ -1957,6 +2063,7 @@ describe("dashboard server routes", () => {
   });
 
   it("returns auth-required for keyword routes when reauth is required", async () => {
+    jest.mocked(readKeywordTargets).mockReturnValueOnce([{ keyword: "failed-term", associationId: null, removalId: null }]);
     mockIsAsoAuthReauthRequiredError.mockReturnValue(true);
     mockFetchKeywordStage.mockRejectedValue(new Error("session expired"));
     mockRetryFailed.mockRejectedValue(new Error("session expired"));

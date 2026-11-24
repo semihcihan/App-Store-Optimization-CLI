@@ -53,6 +53,7 @@ type KeywordPagedRow = {
   popularity_expires_at: string;
   is_favorite: number;
   notes: string;
+  association_id: string;
   current_position: number | null;
   previous_position: number | null;
   failure_stage: string | null;
@@ -424,7 +425,7 @@ export function readKeywordPage(
                  COALESCE(k.keyword, ak.keyword) AS keyword,
                  k.popularity, k.difficulty_score, k.app_count, k.is_brand_keyword,
                  COALESCE(ak.is_favorite, 0) AS is_favorite,
-                 ak.notes, ak.added_at, ak.previous_position, ak.current_position,
+                 ak.notes, ak.association_id, ak.added_at, ak.previous_position, ak.current_position,
                  COALESCE(k.updated_at, f.updated_at, ak.added_at, '') AS updated_at,
                  f.stage AS failure_stage
                  ${details}
@@ -482,6 +483,7 @@ export function readKeywordPage(
       appCount: row.app_count,
       isFavorite: row.is_favorite === 1,
       notes: row.notes,
+      associationId: row.association_id,
       addedAt: row.added_at,
       updatedAt: row.updated_at,
       keywordStatus:
