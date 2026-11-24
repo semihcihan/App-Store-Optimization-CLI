@@ -104,7 +104,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
    - full enrichment for `pendingItems`
      - enrichment is persisted per keyword as each worker finishes (progressive visibility on regular keyword polling).
    - order-only refresh for `orderRefreshKeywords`
-   - if the background enrichment call throws before returning per-keyword results, unresolved `pendingItems` are persisted as `enrichment` failures so dashboard rows transition from `pending` to `failed` (retryable UX) instead of staying on `Calculating...`.
+   - if background enrichment throws, the failure write waits for capacity in the background write queue. It checks which `pendingItems` still need enrichment in the same transaction that records their failures. Those keywords become available under **Refresh failed keywords**.
 
 ### Dashboard keyword views
 
@@ -241,6 +241,7 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
 - Dashboard requests have no built-in network authentication. Non-loopback binding emits a startup warning and is supported only on trusted private networks or behind an authenticated reverse proxy; the dashboard port must not be published directly to the internet.
 - Dashboard JSON request payloads are capped at `1 MiB`.
 - Dashboard paginated keyword reads use app-scoped SQL joins so keyword rows are filtered/sorted in storage before page slicing.
+- The sidebar uses the most recent successful app-list request. If a reload after startup refresh fails, the initial app list can still populate the sidebar and restore the saved selection.
 - In dashboard research workspace, `Rank` and `Change` columns remain hidden; `Updated` stays visible.
 - Dashboard keyword sort is global (`localStorage`) across apps. On startup, restore the last valid sort; fallback to `Updated` descending (newest first) when missing/invalid or when the selected sort column is unavailable in the current workspace.
 - Dashboard filters (`minPopularity`, `maxDifficulty`, `brand`, `favorite`, `minRank`, `maxRank`) persist via `localStorage` across browser refresh and dashboard restarts; keyword text search always resets on startup.

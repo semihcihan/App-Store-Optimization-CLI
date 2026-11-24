@@ -14,6 +14,7 @@ import {
 } from "../../db/app-keyword-position-history";
 import { getDb } from "../../db/store";
 import { getMetadataValue, setMetadataValue } from "../../db/metadata";
+import { isCompleteStoredAsoKeyword } from "../../shared/aso-keyword-validity";
 import {
   computeOrderExpiryIso,
   computePopularityExpiryIso,
@@ -200,6 +201,21 @@ export class KeywordWriteRepository {
         requestId: failure.requestId,
       }))
     );
+  }
+
+  persistPendingEnrichmentFailures(country: string, failures: FailedKeyword[]): void {
+    if (failures.length === 0) return;
+    getDb().transaction(() => {
+      const completedKeywords = new Set(
+        getKeywords(country, failures.map(({ keyword }) => keyword))
+          .filter(isCompleteStoredAsoKeyword)
+          .map(({ normalizedKeyword }) => normalizedKeyword)
+      );
+      this.persistFailures(
+        country,
+        failures.filter(({ keyword }) => !completedKeywords.has(keyword))
+      );
+    }).immediate();
   }
 
   clearFailures(country: string, keywords: string[]): void {

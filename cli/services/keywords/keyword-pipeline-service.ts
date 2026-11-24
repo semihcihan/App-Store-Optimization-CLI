@@ -609,21 +609,10 @@ export class KeywordPipelineService {
     );
     if (normalizedPendingKeywords.length === 0) return;
 
-    const existingByKeyword = new Map(
-      getKeywords(country, normalizedPendingKeywords).map((keyword) => [
-        keyword.normalizedKeyword,
-        keyword,
-      ])
-    );
-    const unresolvedPendingKeywords = normalizedPendingKeywords.filter(
-      (keyword) => !isCompleteStoredAsoKeyword(existingByKeyword.get(keyword))
-    );
-    if (unresolvedPendingKeywords.length === 0) return;
-
     await writeKeywordData(
-      "persistFailures",
+      "persistPendingEnrichmentFailures",
       country,
-      unresolvedPendingKeywords.map((keyword) => ({
+      normalizedPendingKeywords.map((keyword) => ({
         keyword,
         stage: "enrichment",
         reasonCode: normalizedError.reasonCode,

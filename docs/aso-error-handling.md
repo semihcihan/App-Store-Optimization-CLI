@@ -58,7 +58,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - If stage-2 enrichment fails, stage-1 writes remain; caller can retry later.
 - Stage-2 enrichment writes are per-keyword progressive: successful keywords are visible in cache/UI polling as soon as that keyword finishes, while other keywords continue running.
 - For `appCount >= 5`, enrichment does not persist fallback `difficultyScore=1` when top-5 docs are incomplete; it records a retryable enrichment failure instead.
-- If dashboard background stage-2 enrichment throws before returning per-keyword results, pending keywords are marked as `enrichment` failures in `aso_keyword_failures` so UI does not stay indefinitely in `Calculating...` and retry-failed remains available.
+- If dashboard background stage-2 enrichment throws, the write that records `enrichment` failures in `aso_keyword_failures` waits for queue capacity. The write checks for completed enrichment before recording failures, so keywords still awaiting enrichment become available under **Refresh failed keywords**.
 - Dashboard retry-failed endpoint retries only failed keywords for selected app/country and returns `{ retriedCount, succeededCount, failedCount }`; success/failure counts come from the final persisted failure state, so `succeededCount + failedCount = retriedCount`.
 - Top-app and competitor app-doc hydration (`/api/aso/top-apps`, `/api/aso/apps`):
   - Missing/expired competitor docs trigger backend fetch.

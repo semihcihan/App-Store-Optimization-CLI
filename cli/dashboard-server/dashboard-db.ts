@@ -30,6 +30,8 @@ class DashboardDbLane {
   private worker?: Worker;
   private active?: PendingTask;
   private readonly queue: PendingTask[] = [];
+  private waitingForCapacity?: Promise<void>;
+  private notifyCapacity?: () => void;
 
   constructor(private readonly readOnly: boolean) {}
 
@@ -41,6 +43,14 @@ class DashboardDbLane {
     const queueLimit =
       MAX_PENDING_PER_LANE - (task.background ? RESERVED_FOREGROUND_SLOTS : 0);
     if (this.queue.length >= queueLimit) {
+      if (task.request.name === "persistPendingEnrichmentFailures") {
+        // The add already succeeded, so its failure record must wait for a slot.
+        this.waitingForCapacity ??= new Promise<void>((resolve) => {
+          this.notifyCapacity = resolve;
+        });
+        void this.waitingForCapacity.then(() => this.enqueue(task));
+        return;
+      }
       task.reject(
         Object.assign(new Error("Dashboard database queue is full."), {
           code: "DASHBOARD_DB_BUSY",
@@ -75,6 +85,9 @@ class DashboardDbLane {
     }
 
     this.active = task;
+    this.waitingForCapacity = undefined;
+    this.notifyCapacity?.();
+    this.notifyCapacity = undefined;
     if (task.onAbort) task.signal?.removeEventListener("abort", task.onAbort);
     try {
       if (this.readOnly) await initializeDashboardDatabase();
@@ -155,6 +168,7 @@ const lanes: Record<DashboardDbTaskName, DashboardDbLane> = {
   upsertOwnedAppSnapshots: writes,
   clearFailures: writes,
   persistFailures: writes,
+  persistPendingEnrichmentFailures: writes,
   upsertPopularityOnly: writes,
   upsertKeywordItems: writes,
   upsertCompetitorDocs: writes,

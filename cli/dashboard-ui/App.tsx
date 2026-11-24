@@ -438,6 +438,7 @@ export function App() {
   const [displayLocale] = useState(() => getBrowserLocale());
   const addKeywordsInputRef = useRef<HTMLInputElement | null>(null);
   const appsRequestId = useRef(0);
+  const latestAppsResult = useRef<{ requestId: number; list: AppItem[] } | null>(null);
   const appSelectionVersion = useRef(0);
   const selectedAppIdRef = useRef(selectedAppId);
   const startupAppSyncAtRef = useRef<string | null>(null);
@@ -620,7 +621,10 @@ export function App() {
   const loadApps = useCallback(async (): Promise<AppItem[]> => {
     const requestId = ++appsRequestId.current;
     const list = await apiGet<AppItem[]>("/api/apps");
-    if (requestId === appsRequestId.current) setApps(list);
+    const latest = latestAppsResult.current;
+    if (latest && requestId < latest.requestId) return latest.list;
+    latestAppsResult.current = { requestId, list };
+    setApps(list);
     return list;
   }, []);
 

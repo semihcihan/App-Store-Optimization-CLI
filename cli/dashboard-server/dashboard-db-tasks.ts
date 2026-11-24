@@ -116,6 +116,8 @@ export const dashboardDbTasks = {
   persistFailures: keywordWriteRepository.persistFailures.bind(
     keywordWriteRepository
   ),
+  persistPendingEnrichmentFailures:
+    keywordWriteRepository.persistPendingEnrichmentFailures.bind(keywordWriteRepository),
   upsertPopularityOnly: keywordWriteRepository.upsertPopularityOnly.bind(
     keywordWriteRepository
   ),

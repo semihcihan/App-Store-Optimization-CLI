@@ -436,6 +436,57 @@ describe("dashboard app behaviors", () => {
     localStorage.clear();
   });
 
+  it.each(["fails", "succeeds"])(
+    "keeps the saved app selected when the startup reload %s before the initial read finishes",
+    async (reloadOutcome) => {
+      localStorage.setItem("aso-dashboard:selected-app-id", "111");
+      const research = { id: DEFAULT_RESEARCH_APP_ID, name: "Research" };
+      const apps = [research, { id: "111", name: "Owned App" }];
+      const initialRead = deferredResponse();
+      const reload = deferredResponse();
+      const readApps = jest.fn()
+        .mockReturnValueOnce(initialRead.response)
+        .mockReturnValueOnce(reload.response);
+      const fallbackFetch = buildFetchMock({
+        apps,
+        keywordsByAppId: {
+          "111": [{ keyword: "owned-term", popularity: 30, difficultyScore: 20 }],
+        },
+      });
+      global.fetch = (async (input, init) => {
+        const url = String(input);
+        if (url === "/api/apps") return readApps();
+        if (url === "/api/aso/refresh-status") {
+          return jsonResponse(200, {
+            success: true,
+            data: {
+              status: "completed",
+              finishedAt: "2026-04-13T00:00:00.000Z",
+              counters: { eligibleKeywordCount: 0, refreshedKeywordCount: 0, failedKeywordCount: 0 },
+            },
+          });
+        }
+        return fallbackFetch(input, init);
+      }) satisfies typeof fetch;
+
+      render(<App />);
+      await waitFor(() => expect(readApps).toHaveBeenCalledTimes(2));
+
+      await act(async () => {
+        reload.finish(reloadOutcome === "fails"
+          ? jsonResponse(503, { success: false, error: "Database busy" })
+          : jsonResponse(200, { success: true, data: withAppKinds(apps) }));
+      });
+      await act(async () => {
+        const initialApps = reloadOutcome === "fails" ? apps : [research];
+        initialRead.finish(jsonResponse(200, { success: true, data: withAppKinds(initialApps) }));
+      });
+
+      expect(await screen.findByText("owned-term")).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: /Owned App/, selected: true })).toBeInTheDocument();
+    }
+  );
+
   it("validates add-keyword input without calling API", async () => {
     let addKeywordCallCount = 0;
     const fetchMock = buildFetchMock({
