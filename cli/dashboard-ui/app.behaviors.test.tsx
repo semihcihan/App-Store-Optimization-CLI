@@ -1248,7 +1248,7 @@ describe("dashboard app behaviors", () => {
     expect(submit).toBeEnabled();
   });
 
-  it("keeps the displayed page label and discards a superseded page error", async () => {
+  it("shows page activity and discards a superseded page error", async () => {
     const baseFetch = buildFetchMock({
       apps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
       keywordsByAppId: {},
@@ -1280,7 +1280,9 @@ describe("dashboard app behaviors", () => {
     fireEvent.click(next);
     fireEvent.click(next);
     expect(secondSignal?.aborted).toBe(true);
-    expect(screen.getByText("Page 1 of 3")).toBeInTheDocument();
+    const pagination = within(screen.getByLabelText("Keyword pagination"));
+    expect(pagination.getByText("Page 1 of 3")).toHaveAttribute("aria-hidden", "true");
+    expect(pagination.getByRole("status")).toHaveTextContent("Loading keyword page");
     expect(firstRow.closest("tr")).toHaveClass("selected");
 
     await act(async () => second.finish(jsonResponse(500, { success: false })));
@@ -1288,7 +1290,8 @@ describe("dashboard app behaviors", () => {
     expect(screen.getByRole("table").closest(".table-card")).toHaveAttribute("aria-busy", "true");
     await act(async () => third.finish(pageResponse(3)));
 
-    expect(screen.getByText("Page 3 of 3")).toBeInTheDocument();
+    expect(pagination.getByText("Page 3 of 3")).toBeVisible();
+    expect(pagination.queryByText("Loading keyword page")).not.toBeInTheDocument();
     expect(screen.getByText("page-3-row").closest("tr")).not.toHaveClass("selected");
     expect(firstRow).not.toBeInTheDocument();
   });

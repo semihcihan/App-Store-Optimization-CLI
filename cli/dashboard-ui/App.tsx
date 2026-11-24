@@ -1598,7 +1598,7 @@ export function App() {
           ? ` Skipped ${result.skippedCount} keyword${result.skippedCount === 1 ? "" : "s"} that changed or already recovered.`
           : "";
         if (result.retriedCount === 0) {
-          setErrorText(`No failed keywords were retried. The keyword list has been refreshed.${skipped}`);
+          setSuccessText("The keyword list has been refreshed.");
         } else if (result.failedCount === 0) {
           setSuccessText(`${retriedLabel}: ${result.succeededCount} succeeded.${skipped}`);
         } else if (result.searchAdsUnavailable) {
@@ -2699,10 +2699,16 @@ export function App() {
               >
                 Prev
               </Button>
-              <span className="keyword-pagination-label">
-                Page {keywordPageLabel} of {keywordTotalPages}
+              <span className="keyword-pagination-label" role="status">
+                <span className="keyword-pagination-text" aria-hidden={keywordTable.isChangingPage}>
+                  Page {keywordPageLabel} of {keywordTotalPages}
+                </span>
+                {keywordTable.isChangingPage ? (
+                  <span className="button-loading-spinner visible">
+                    <span className="keyword-pagination-status-text">Loading keyword page</span>
+                  </span>
+                ) : null}
               </span>
-              {keywordTable.isChangingPage ? <span role="status">Loading...</span> : null}
               <Button
                 id="keywords-page-next"
                 variant="outline"

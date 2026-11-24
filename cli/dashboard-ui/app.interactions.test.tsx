@@ -435,15 +435,17 @@ describe("dashboard app interactions", () => {
     {
       retriedCount: 2,
       failedCount: 2,
+      banner: "error",
       message: "Retried 2 failed keywords: none succeeded, 2 still failed.",
     },
     {
       retriedCount: 0,
       failedCount: 0,
-      message: "No failed keywords were retried. The keyword list has been refreshed.",
+      banner: "success",
+      message: "The keyword list has been refreshed.",
     },
-  ])("shows no success when $retriedCount keywords were retried and none succeeded", async ({
-    retriedCount, failedCount, message,
+  ])("shows $banner feedback when $retriedCount keywords were retried and none succeeded", async ({
+    retriedCount, failedCount, banner, message,
   }) => {
     const failedKeywords = ["failed-one", "failed-two"].map((keyword) => ({
       keyword,
@@ -474,7 +476,7 @@ describe("dashboard app interactions", () => {
       await screen.findByRole("button", { name: "Refresh failed keywords (2)" })
     );
 
-    expect(await screen.findByText(message)).toHaveClass("error", "visible");
+    expect(await screen.findByText(message)).toHaveClass(banner, "visible");
     expect(screen.getByRole("button", { name: "Refresh failed keywords (2)" })).toBeVisible();
   });
 

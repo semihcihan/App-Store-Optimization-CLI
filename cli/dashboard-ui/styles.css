@@ -3050,7 +3050,8 @@ dialog.keyword-notes-dialog-card:not([open]) {
   .app-shell,
   .sidebar,
   .main,
-  .dialog-card {
+  .dialog-card,
+  .keyword-pagination .button-loading-spinner.visible {
     animation: none !important;
   }
 
@@ -3104,8 +3105,22 @@ dialog.keyword-notes-dialog-card:not([open]) {
 }
 
 .keyword-pagination-label {
+  position: relative;
   min-width: 88px;
   text-align: center;
   font-size: 11px;
   color: color-mix(in oklab, var(--muted-foreground) 86%, var(--foreground));
+}
+
+.keyword-pagination-text[aria-hidden="true"] {
+  visibility: hidden;
+}
+
+.keyword-pagination-status-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
