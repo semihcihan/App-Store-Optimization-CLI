@@ -28,6 +28,9 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - `APP_CHANGED` (409) when the dashboard action targets a deleted or replaced app record
 - `KEYWORD_CHANGED` (409) when a note or favorite save targets a deleted or replaced keyword association
 - `KEYWORD_BUSY` (409) when an add, retry, or selected refresh overlaps a keyword already being updated by one of those operations in the same dashboard process
+- `PROMPT_CHANGED` (409) when an auth or setup answer targets an earlier prompt
+- `REFRESH_CHANGED` (409) when a stop or auth resume targets a refresh run that has changed
+- `RETRY_CHANGED` (409) when a retry ID was consumed, expired, or belongs to a different app or country
 - `INTERNAL_ERROR`
 
 ## Retry Policy
@@ -55,7 +58,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
   - After dashboard reauthentication succeeds, retry the original add once against the originally selected app and country, with the deletion IDs captured before sign-in.
   - If the configured Primary App ID is inaccessible for the current Apple Ads account, return `PRIMARY_APP_ID_RECONFIGURE_REQUIRED` so the dashboard can reopen the shared Primary App ID setup flow.
 - Dashboard retry-failed:
-  - If auth is invalid, return `AUTH_REQUIRED` or `AUTH_IN_PROGRESS` (no interactive prompt in request path); the browser starts the shared reauthentication flow and retries the original mutation once after auth succeeds.
+  - If auth is invalid, return `AUTH_REQUIRED` or `AUTH_IN_PROGRESS` with an ID for the original failed associations. After sign-in, the browser resumes that selection once. An expired ID prompts a fresh retry from the dashboard.
 - Dashboard startup-refresh auth recovery:
   - While refresh status reports `requiresReauthentication=true`, keyword mutations (`Add Keywords`, `Retry Failed`) are disabled until reauthentication succeeds.
 - If stage-2 enrichment fails, stage-1 writes remain; caller can retry later.

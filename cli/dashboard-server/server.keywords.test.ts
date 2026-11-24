@@ -274,6 +274,37 @@ describe("dashboard server keyword add flow", () => {
     expect(listByApp("app-1")).toEqual([]);
   });
 
+  it("resumes only the original failed associations and consumes the retry ID once", async () => {
+    const failure = (keyword: string) => ({
+      keyword, stage: "popularity" as const, reasonCode: "FIXTURE", message: "Fixture failure",
+      retryable: true, attempts: 1,
+    });
+    createAppKeywords("app-1", ["retained", "replaced"]);
+    upsertKeywordFailures("US", [failure("retained"), failure("replaced")]);
+    jest.mocked(isAsoAuthReauthRequiredError).mockReturnValueOnce(true);
+    mockRetryFailed.mockRejectedValueOnce(new Error("fixture auth required"));
+    const body = { appId: "app-1", country: "US" };
+    const initial = await requestJson({ method: "POST", path: "/api/aso/keywords/retry-failed", body });
+    expect(initial.statusCode).toBe(401);
+    const retryResumeId = initial.body.retryResumeId;
+    expect(retryResumeId).toEqual(expect.any(String));
+
+    await requestJson({ method: "DELETE", path: "/api/aso/keywords", body: { ...body, keywords: ["replaced"] } });
+    createAppKeywords("app-1", ["replaced", "new failure"]);
+    upsertKeywordFailures("US", [failure("new failure")]);
+    mockRetryFailed.mockImplementationOnce(async (_country, keywords) => {
+      deleteKeywordFailures("US", keywords);
+      return {};
+    });
+    const resume = () => requestJson({
+      method: "POST", path: "/api/aso/keywords/retry-failed", body: { ...body, retryResumeId },
+    });
+    expect((await resume()).body.data).toEqual({ retriedCount: 1, succeededCount: 1, failedCount: 0, skippedCount: 1 });
+    expect(mockRetryFailed).toHaveBeenLastCalledWith("US", ["retained"]);
+    expect((await resume()).body.errorCode).toBe("RETRY_CHANGED");
+    expect(mockRetryFailed).toHaveBeenCalledTimes(2);
+  });
+
   it("reports a deleted association as skipped when a retry finishes", async () => {
     createAppKeywords("app-1", ["term"]);
     upsertKeywordFailures("US", [{

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { KeywordRefreshItem } from "../db/keyword-refresh-candidates";
 import {
   isKnownTransientStatusCode,
@@ -19,6 +20,7 @@ export type StartupRefreshCounters = {
 
 export type StartupRefreshState = {
   status: StartupRefreshStatus;
+  runId: string | null;
   startedAt: string | null;
   finishedAt: string | null;
   lastError: string | null;
@@ -57,7 +59,7 @@ type StartupRefreshDeps = {
 
 export type StartupRefreshManager = {
   start: () => void;
-  stop: () => void;
+  stop: (runId: string) => boolean;
   getState: () => StartupRefreshState;
 };
 
@@ -72,6 +74,7 @@ function initialCounters(): StartupRefreshCounters {
 function initialState(): StartupRefreshState {
   return {
     status: "idle",
+    runId: null,
     startedAt: null,
     finishedAt: null,
     lastError: null,
@@ -208,6 +211,7 @@ export function createStartupRefreshManager(
   const run = async (): Promise<void> => {
     state = {
       status: "running",
+      runId: randomUUID(),
       startedAt: new Date(nowMs()).toISOString(),
       finishedAt: null,
       lastError: null,
@@ -252,13 +256,14 @@ export function createStartupRefreshManager(
           runPromise = null;
         });
     },
-    stop: () => {
-      if (!runPromise) return;
+    stop: (runId) => {
+      if (!runPromise || state.status !== "running" || state.runId !== runId) return false;
       stopRequested = true;
       state = {
         ...state,
         stopRequested: true,
       };
+      return true;
     },
     getState: () => ({
       ...state,

@@ -38,6 +38,6 @@ export type AsoRouteDeps = {
   ) => void;
   toUserSafeError: (error: unknown, fallback: string) => UserSafeError;
   statusForDashboardErrorCode: (errorCode: string) => number;
-  isDashboardAuthInProgress: () => boolean;
+  activeDashboardAuthId: () => string | null;
   isTruthyQueryParam: (value: string | undefined) => boolean;
 };

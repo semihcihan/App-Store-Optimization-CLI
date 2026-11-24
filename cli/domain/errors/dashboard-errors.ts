@@ -174,7 +174,7 @@ export function toDashboardActionableErrorMessage(
   if (errorCode === "AUTH_REQUIRED") {
     return "Apple Search Ads session expired. Use Reauthenticate and retry.";
   }
-  if (errorCode === "APP_CHANGED" || errorCode === "KEYWORD_CHANGED" || errorCode === "KEYWORD_BUSY") return message;
+  if (["APP_CHANGED", "KEYWORD_CHANGED", "KEYWORD_BUSY", "PROMPT_CHANGED", "REFRESH_CHANGED", "RETRY_CHANGED"].includes(errorCode ?? "")) return message;
   if (errorCode === "AUTH_IN_PROGRESS") {
     return "Reauthentication is in progress. If prompted, complete it in terminal, then retry.";
   }

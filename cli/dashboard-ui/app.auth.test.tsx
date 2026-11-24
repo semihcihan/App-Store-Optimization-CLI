@@ -516,6 +516,7 @@ describe("dashboard auth modal UI flow", () => {
               canPrompt: true,
               isRequired: true,
               pendingPrompt: {
+                id: "fixture-primary_app_id",
                 kind: "primary_app_id",
                 title: "Primary App ID Required",
                 message:
@@ -565,6 +566,7 @@ describe("dashboard auth modal UI flow", () => {
       )
     );
     expect(JSON.parse(submittedBody ?? "{}")).toEqual({
+      promptId: "fixture-primary_app_id",
       kind: "primary_app_id",
       adamId: "1234567890",
     });
@@ -580,6 +582,7 @@ describe("dashboard auth modal UI flow", () => {
       requiresTerminalAction: false,
       canPrompt: true,
       pendingPrompt: {
+        id: "fixture-apple_credentials",
         kind: "apple_credentials",
         title: "Apple Sign In",
         message: "Sign in to Apple Search Ads.",
@@ -792,16 +795,22 @@ describe("dashboard auth modal UI flow", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("auto-retries failed keywords once after auth succeeds", async () => {
+  it("resumes the original retry once even after switching apps during sign-in", async () => {
     let retryFailedCount = 0;
     let authStartCount = 0;
     let authStatusCount = 0;
+    let releaseAuth!: (response: Response) => void;
+    const pendingAuth = new Promise<Response>((resolve) => { releaseAuth = resolve; });
+    const retryBodies: unknown[] = [];
     const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = (init?.method ?? "GET").toUpperCase();
 
       if (method === "GET" && url === "/api/apps") {
-        return jsonResponse({ status: 200, body: { success: true, data: [] } });
+        return jsonResponse({ status: 200, body: { success: true, data: [
+          { id: "research", name: "Research", kind: "research", instanceId: "original-app" },
+          { id: "123", name: "Other App", kind: "owned", instanceId: "other-app" },
+        ] } });
       }
       if (method === "GET" && url.startsWith("/api/aso/keywords?")) {
         return jsonResponse({
@@ -837,12 +846,14 @@ describe("dashboard auth modal UI flow", () => {
       }
       if (method === "POST" && url === "/api/aso/keywords/retry-failed") {
         retryFailedCount += 1;
+        retryBodies.push(JSON.parse(String(init?.body)));
         if (retryFailedCount === 1) {
           return jsonResponse({
             status: 401,
             body: {
               success: false,
               errorCode: "AUTH_REQUIRED",
+              retryResumeId: "original-keywords",
               error: "Auth required",
             },
           });
@@ -867,6 +878,7 @@ describe("dashboard auth modal UI flow", () => {
             success: true,
             data: {
               status: "in_progress",
+              operationId: "auth-run",
               updatedAt: "2026-03-07T00:00:01.000Z",
               lastError: null,
               requiresTerminalAction: false,
@@ -878,20 +890,7 @@ describe("dashboard auth modal UI flow", () => {
       }
       if (method === "GET" && url === "/api/aso/auth/status") {
         authStatusCount += 1;
-        return jsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: {
-              status: "succeeded",
-              updatedAt: "2026-03-07T00:00:02.000Z",
-              lastError: null,
-              requiresTerminalAction: false,
-              canPrompt: true,
-              pendingPrompt: null,
-            },
-          },
-        });
+        return pendingAuth;
       }
 
       throw new Error(`Unhandled fetch: ${method} ${url}`);
@@ -906,7 +905,17 @@ describe("dashboard auth modal UI flow", () => {
       })
     );
 
+    await waitFor(() => expect(authStatusCount).toBe(1));
+    fireEvent.click(await screen.findByRole("tab", { name: /Other App/ }));
+    expect(screen.getByRole("tab", { name: /Other App/ })).toHaveAttribute("aria-selected", "true");
+    releaseAuth(jsonResponse({ status: 200, body: { success: true, data: {
+      status: "succeeded", operationId: "auth-run", canPrompt: true, pendingPrompt: null,
+    } } }));
     await waitFor(() => expect(retryFailedCount).toBe(2));
+    expect(retryBodies).toEqual([
+      { appId: "research", instanceId: "original-app", country: "US" },
+      { appId: "research", instanceId: "original-app", country: "US", retryResumeId: "original-keywords" },
+    ]);
     expect(authStartCount).toBe(1);
     expect(authStatusCount).toBe(1);
     expect(
@@ -1092,6 +1101,7 @@ describe("dashboard auth modal UI flow", () => {
               requiresTerminalAction: false,
               canPrompt: true,
               pendingPrompt: {
+                id: "fixture-apple_credentials",
                 kind: "apple_credentials",
                 title: "Apple Sign In",
                 message: "Enter your Apple ID and password to continue.",
@@ -1111,12 +1121,10 @@ describe("dashboard auth modal UI flow", () => {
     fireEvent.change(input, { target: { value: "term" } });
     fireEvent.click(screen.getByRole("button", { name: "Add Keywords" }));
 
-    await screen.findByRole("heading", { name: "Apple Sign In" });
-    expect(
-      screen.getByText("Enter your Apple ID and password to continue.")
-    ).toBeInTheDocument();
-    expect(screen.getByText("Apple ID")).toBeInTheDocument();
-    expect(screen.getByText("Password")).toBeInTheDocument();
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      "/api/aso/auth/start", expect.objectContaining({ method: "POST" })
+    ));
+    expect(fetchMock.mock.calls.some(([path]) => path === "/api/aso/auth/status")).toBe(false);
 
     resolveAuthStart(
       jsonResponse({
@@ -1133,6 +1141,13 @@ describe("dashboard auth modal UI flow", () => {
         },
       }) as Response
     );
+    await screen.findByRole("heading", { name: "Apple Sign In" });
+    expect(
+      screen.getByText("Enter your Apple ID and password to continue.")
+    ).toBeInTheDocument();
+    expect(screen.getByText("Apple ID")).toBeInTheDocument();
+    expect(screen.getByText("Password")).toBeInTheDocument();
+
   });
 
   it("keeps auth prompt submit errors visible while status polling continues", async () => {
@@ -1205,6 +1220,7 @@ describe("dashboard auth modal UI flow", () => {
               requiresTerminalAction: false,
               canPrompt: true,
               pendingPrompt: {
+                id: "fixture-apple_credentials",
                 kind: "apple_credentials",
                 title: "Apple Sign In",
                 message: "Enter your Apple ID and password to continue.",
@@ -1327,6 +1343,7 @@ describe("dashboard auth modal UI flow", () => {
               requiresTerminalAction: false,
               canPrompt: true,
               pendingPrompt: {
+                id: "fixture-verification_code",
                 kind: "verification_code",
                 title: "Verification Code Required",
                 message: "Enter the 6-digit code.",
@@ -1447,7 +1464,7 @@ describe("dashboard auth modal UI flow", () => {
       }
       if (method === "GET" && url === "/api/aso/auth/status") {
         authStatusCount += 1;
-        if (authStatusCount <= 2) {
+        if (authStatusCount === 1) {
           return jsonResponse({
             status: 200,
             body: {
@@ -1459,6 +1476,7 @@ describe("dashboard auth modal UI flow", () => {
                 requiresTerminalAction: false,
                 canPrompt: true,
                 pendingPrompt: {
+                  id: "fixture-two_factor_method",
                   kind: "two_factor_method",
                   title: "Choose Verification Method",
                   message: "Select how to receive your code.",
@@ -1482,6 +1500,7 @@ describe("dashboard auth modal UI flow", () => {
               requiresTerminalAction: false,
               canPrompt: true,
               pendingPrompt: {
+                id: "fixture-trusted_phone",
                 kind: "trusted_phone",
                 title: "Choose Phone Number",
                 message: "Select the phone number to receive the code.",
@@ -1509,9 +1528,10 @@ describe("dashboard auth modal UI flow", () => {
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
 
     const loadingButton = await screen.findByRole("button", {
-      name: "Sending Code...",
+      name: "Continuing...",
     });
     expect(loadingButton).toBeDisabled();
+    expect(authStatusCount).toBe(1);
     expect(document.querySelector(".aso-prompt-fieldset")).toBeDisabled();
 
     const resolveAuthRespond = releaseAuthRespond as ((value: Response) => void) | null;
@@ -1562,6 +1582,7 @@ describe("dashboard auth modal UI flow", () => {
               success: true,
               data: {
                 status: "failed",
+                runId: "fixture-refresh",
                 startedAt: "2026-03-07T00:00:00.000Z",
                 finishedAt: "2026-03-07T00:00:10.000Z",
                 lastError:
@@ -1626,7 +1647,7 @@ describe("dashboard auth modal UI flow", () => {
           },
         });
       }
-      if (method === "POST" && url === "/api/aso/refresh/start") {
+      if (method === "POST" && url === "/api/aso/refresh/start?resumeRunId=fixture-refresh") {
         refreshStartCount += 1;
         return jsonResponse({
           status: 202,
@@ -1698,6 +1719,7 @@ describe("dashboard auth modal UI flow", () => {
             success: true,
             data: {
               status: "failed",
+              runId: "fixture-refresh",
               startedAt: "2026-03-07T00:00:00.000Z",
               finishedAt: "2026-03-07T00:00:10.000Z",
               lastError:
@@ -1819,6 +1841,7 @@ describe("dashboard auth modal UI flow", () => {
               success: true,
               data: {
                 status: "failed",
+                runId: "fixture-refresh",
                 startedAt: "2026-03-07T00:00:00.000Z",
                 finishedAt: "2026-03-07T00:00:10.000Z",
                 lastError:
@@ -1883,7 +1906,7 @@ describe("dashboard auth modal UI flow", () => {
           },
         });
       }
-      if (method === "POST" && url === "/api/aso/refresh/start") {
+      if (method === "POST" && url === "/api/aso/refresh/start?resumeRunId=fixture-refresh") {
         refreshStartCount += 1;
         return refreshStartPromise;
       }
@@ -1957,6 +1980,7 @@ describe("dashboard auth modal UI flow", () => {
             success: true,
             data: {
               status: "failed",
+              runId: "fixture-refresh",
               startedAt: "2026-03-07T00:00:00.000Z",
               finishedAt: "2026-03-07T00:00:10.000Z",
               lastError:
@@ -2017,6 +2041,7 @@ describe("dashboard auth modal UI flow", () => {
               success: true,
               data: {
                 status: "failed",
+                runId: `fixture-refresh-${refreshStatusCount}`,
                 startedAt:
                   refreshStatusCount === 1
                     ? "2026-03-07T00:00:00.000Z"
@@ -2087,7 +2112,7 @@ describe("dashboard auth modal UI flow", () => {
           },
         });
       }
-      if (method === "POST" && url === "/api/aso/refresh/start") {
+      if (method === "POST" && url === `/api/aso/refresh/start?resumeRunId=fixture-refresh-${refreshStartCount + 1}`) {
         refreshStartCount += 1;
         return jsonResponse({
           status: 202,
@@ -2150,6 +2175,7 @@ describe("dashboard auth modal UI flow", () => {
             success: true,
             data: {
               status: "failed",
+              runId: "fixture-refresh",
               startedAt: "2026-03-07T00:00:00.000Z",
               finishedAt: "2026-03-07T00:00:10.000Z",
               lastError:
@@ -2192,6 +2218,7 @@ describe("dashboard auth modal UI flow", () => {
               requiresTerminalAction: false,
               canPrompt: true,
               pendingPrompt: {
+                id: "fixture-apple_credentials",
                 kind: "apple_credentials",
                 title: "Apple Sign In",
                 message: "Enter your Apple ID and password to continue.",
@@ -2301,6 +2328,7 @@ describe("dashboard auth modal UI flow", () => {
               canPrompt: true,
               isRequired: true,
               pendingPrompt: {
+                id: "fixture-primary_app_id",
                 kind: "primary_app_id",
                 title: "Primary App ID Required",
                 message:

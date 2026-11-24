@@ -140,7 +140,7 @@ describe("startup-refresh-manager", () => {
 
     manager.start();
     expect(manager.getState().status).toBe("running");
-    manager.stop();
+    expect(manager.stop(manager.getState().runId!)).toBe(true);
     const candidates = fixtureCandidates("term");
     const close = jest.spyOn(candidates, "close");
     const readBatch = jest.spyOn(candidates, "readBatch");
@@ -183,7 +183,7 @@ describe("startup-refresh-manager", () => {
 
     manager.start();
     await batchStarted;
-    manager.stop();
+    expect(manager.stop(manager.getState().runId!)).toBe(true);
     releaseBatch();
     await waitForManagerToFinish(manager);
 
@@ -224,7 +224,7 @@ describe("startup-refresh-manager", () => {
 
     manager.start();
     await batchStarted;
-    manager.stop();
+    expect(manager.stop(manager.getState().runId!)).toBe(true);
     rejectBatch(authError);
     await waitForManagerToFinish(manager);
 

@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import type {
-  AsoInteractivePrompt,
+  DashboardPrompt,
   AsoInteractivePromptResponse,
 } from "../shared/aso-interactive-prompts";
 import type { AsoPromptHandler } from "../services/prompts/aso-prompt-handler";
@@ -14,11 +15,12 @@ export type DashboardSetupStatus =
 
 export type DashboardSetupState = {
   status: DashboardSetupStatus;
+  operationId: string | null;
   updatedAt: string | null;
   lastError: string | null;
   canPrompt: boolean;
   isRequired: boolean;
-  pendingPrompt: AsoInteractivePrompt | null;
+  pendingPrompt: DashboardPrompt | null;
 };
 
 type CreateDashboardSetupStateParams = {
@@ -41,6 +43,7 @@ export function createDashboardSetupStateManager(
   const promptSession = createDashboardPromptSession();
   const state: Omit<DashboardSetupState, "canPrompt" | "isRequired" | "pendingPrompt"> = {
     status: "idle",
+    operationId: null,
     updatedAt: null,
     lastError: null,
   };
@@ -61,6 +64,7 @@ export function createDashboardSetupStateManager(
     getState(): DashboardSetupState {
       return {
         status: state.status,
+        operationId: state.operationId,
         updatedAt: state.updatedAt,
         lastError: state.lastError,
         canPrompt: true,
@@ -75,9 +79,9 @@ export function createDashboardSetupStateManager(
       return inFlight != null;
     },
 
-    submitPromptResponse(response: AsoInteractivePromptResponse): boolean {
+    submitPromptResponse(promptId: string, response: AsoInteractivePromptResponse): boolean {
       if (state.status !== "in_progress") return false;
-      const accepted = promptSession.submitPromptResponse(response);
+      const accepted = promptSession.submitPromptResponse(promptId, response);
       if (accepted) {
         state.updatedAt = nowIsoString();
       }
@@ -92,6 +96,7 @@ export function createDashboardSetupStateManager(
       }
 
       forcePromptActive = effectiveForcePrompt;
+      state.operationId = randomUUID();
       setState("in_progress", null);
       promptSession.reset();
       inFlight = params

@@ -45,6 +45,8 @@ export type AsoInteractivePrompt =
       errorMessage?: string;
     };
 
+export type DashboardPrompt = AsoInteractivePrompt & { id: string };
+
 export type AsoInteractivePromptResponse =
   | {
       kind: "primary_app_id";

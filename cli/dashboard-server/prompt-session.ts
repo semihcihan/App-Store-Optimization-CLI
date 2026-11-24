@@ -1,13 +1,14 @@
+import { randomUUID } from "node:crypto";
 import type {
-  AsoInteractivePrompt,
+  DashboardPrompt,
   AsoInteractivePromptResponse,
 } from "../shared/aso-interactive-prompts";
 import type { AsoPromptHandler } from "../services/prompts/aso-prompt-handler";
 
 export type DashboardPromptSession = {
   createPromptHandler: () => AsoPromptHandler;
-  getPendingPrompt: () => AsoInteractivePrompt | null;
-  submitPromptResponse: (response: AsoInteractivePromptResponse) => boolean;
+  getPendingPrompt: () => DashboardPrompt | null;
+  submitPromptResponse: (promptId: string, response: AsoInteractivePromptResponse) => boolean;
   failPendingPrompt: (error: unknown) => void;
   reset: () => void;
 };
@@ -15,7 +16,7 @@ export type DashboardPromptSession = {
 export function createDashboardPromptSession(): DashboardPromptSession {
   let pending:
     | {
-        prompt: AsoInteractivePrompt;
+        prompt: DashboardPrompt;
         resolve: (response: AsoInteractivePromptResponse) => void;
         reject: (error: Error) => void;
       }
@@ -36,15 +37,15 @@ export function createDashboardPromptSession(): DashboardPromptSession {
             return;
           }
           pending = {
-            prompt,
+            prompt: { ...prompt, id: randomUUID() },
             resolve,
             reject: (error) => reject(error),
           };
         }),
     }),
     getPendingPrompt: () => pending?.prompt ?? null,
-    submitPromptResponse: (response) => {
-      if (!pending) return false;
+    submitPromptResponse: (promptId, response) => {
+      if (!pending || pending.prompt.id !== promptId) return false;
       const current = pending;
       clearPending();
       current.resolve(response);

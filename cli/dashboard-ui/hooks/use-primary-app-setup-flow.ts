@@ -1,25 +1,27 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
-  AsoInteractivePrompt,
+  DashboardPrompt,
   AsoInteractivePromptResponse,
 } from "../../shared/aso-interactive-prompts";
 import {
-  apiGet,
+  DashboardApiError,
   apiWrite,
   getDashboardApiErrorCode,
   isPrimaryAppIdReconfigureErrorCode,
   toActionableErrorMessage,
 } from "../app-helpers";
+import { useStatusPoll } from "./use-status-poll";
 
 type DashboardSetupStatus = "idle" | "in_progress" | "failed" | "succeeded";
 
 type DashboardSetupStatusPayload = {
   status: DashboardSetupStatus;
+  operationId: string | null;
   updatedAt: string | null;
   lastError: string | null;
   canPrompt: boolean;
   isRequired: boolean;
-  pendingPrompt: AsoInteractivePrompt | null;
+  pendingPrompt: DashboardPrompt | null;
 };
 
 type StartSetupOptions = {
@@ -27,55 +29,68 @@ type StartSetupOptions = {
   initialError?: string;
 };
 
-function promptIdentity(prompt: AsoInteractivePrompt | null): string {
-  if (!prompt) return "none";
-  switch (prompt.kind) {
-    case "primary_app_id":
-      return `${prompt.kind}:${prompt.defaultValue ?? ""}:${prompt.placeholder ?? ""}:${
-        prompt.errorMessage ?? ""
-      }`;
-    default:
-      return prompt.kind;
-  }
-}
-
 export function usePrimaryAppSetupFlow() {
-  const [setupStatus, setSetupStatus] = useState<DashboardSetupStatus>("idle");
+  const [setupStatus, setSetupStatus] = useState<DashboardSetupStatus | null>(null);
   const [setupStatusError, setSetupStatusError] = useState("");
   const [setupPendingPrompt, setSetupPendingPrompt] =
-    useState<AsoInteractivePrompt | null>(null);
+    useState<DashboardPrompt | null>(null);
   const [isSetupRequired, setIsSetupRequired] = useState(false);
   const [isStartingSetup, setIsStartingSetup] = useState(false);
   const [isSubmittingSetupPromptRequest, setIsSubmittingSetupPromptRequest] =
     useState(false);
   const [isAwaitingSetupPromptAdvance, setIsAwaitingSetupPromptAdvance] =
     useState(false);
-  const [submittedSetupPromptIdentity, setSubmittedSetupPromptIdentity] =
-    useState<string | null>(null);
+  const shownPromptId = useRef<string | null>(null);
+  const expectedOperationId = useRef<string | null>(null);
   const isSubmittingSetupPrompt =
     isSubmittingSetupPromptRequest || isAwaitingSetupPromptAdvance;
 
   const applySetupState = useCallback((data: DashboardSetupStatusPayload) => {
+    expectedOperationId.current = data.status === "in_progress" ? data.operationId ?? null : null;
     setSetupStatus(data.status);
-    setSetupPendingPrompt((current) =>
-      data.pendingPrompt ?? (data.status === "in_progress" ? current : null)
-    );
     setIsSetupRequired(Boolean(data.isRequired));
-    if (data.status !== "in_progress") {
-      setIsAwaitingSetupPromptAdvance(false);
-      setSubmittedSetupPromptIdentity(null);
-    } else if (data.pendingPrompt) {
-      setIsAwaitingSetupPromptAdvance(false);
-      setSubmittedSetupPromptIdentity(null);
+    const prompt = data.pendingPrompt;
+    if (data.status !== "in_progress" || prompt) {
+      const nextId = prompt?.id ?? null;
+      if (shownPromptId.current !== nextId || data.status !== "in_progress") {
+        setSetupStatusError(data.status === "failed" ? data.lastError?.trim() || "Primary App ID setup failed." : "");
+        setIsAwaitingSetupPromptAdvance(false);
+      }
+      shownPromptId.current = nextId;
+      setSetupPendingPrompt(prompt ?? null);
+    } else {
+      setIsAwaitingSetupPromptAdvance(shownPromptId.current !== null);
     }
-    if (data.status === "failed") {
-      setSetupStatusError(data.lastError?.trim() || "Primary App ID setup failed.");
-      return;
-    }
-    setSetupStatusError("");
   }, []);
 
+  const applyPolledStatus = useCallback((data: DashboardSetupStatusPayload) => {
+    const expected = expectedOperationId.current;
+    if (expected && data.operationId !== expected) {
+      applySetupState({
+        ...data,
+        status: "failed",
+        pendingPrompt: null,
+        lastError: "This setup was superseded. Try again.",
+      });
+      return;
+    }
+    applySetupState(data);
+  }, [applySetupState]);
+
+  const beginStatusAction = useStatusPoll(
+    "/api/aso/setup/status",
+    setupStatus === null || setupStatus === "in_progress",
+    500,
+    applyPolledStatus
+  );
+
   const startSetup = useCallback(async (options?: StartSetupOptions) => {
+    const finish = beginStatusAction();
+    if (!finish) return;
+    expectedOperationId.current = null;
+    shownPromptId.current = null;
+    setSetupPendingPrompt(null);
+    setIsAwaitingSetupPromptAdvance(false);
     const forcePrompt = options?.forcePrompt === true;
     const initialError = options?.initialError?.trim() ?? "";
     if (initialError) {
@@ -93,58 +108,49 @@ export function usePrimaryAppSetupFlow() {
         setSetupStatusError(initialError);
       }
     } catch (error) {
-      setSetupStatusError(
-        toActionableErrorMessage(error, "Failed to start Primary App ID setup.")
-      );
+      const code = getDashboardApiErrorCode(error);
+      if (code === "SETUP_IN_PROGRESS") {
+        expectedOperationId.current = error instanceof DashboardApiError ? error.operationId ?? null : null;
+        setSetupStatus("in_progress");
+      } else if (code === "SETUP_NOT_REQUIRED") {
+        setSetupStatus(null);
+      } else {
+        setSetupStatus("failed");
+        setSetupStatusError(toActionableErrorMessage(error, "Failed to start Primary App ID setup."));
+      }
     } finally {
       setIsStartingSetup(false);
+      finish();
     }
-  }, [applySetupState]);
+  }, [applySetupState, beginStatusAction]);
 
   const submitSetupPromptResponse = useCallback(
     async (response: AsoInteractivePromptResponse) => {
-      const currentPromptIdentity = promptIdentity(setupPendingPrompt);
+      const prompt = setupPendingPrompt;
+      if (!prompt || isAwaitingSetupPromptAdvance) return;
+      const finish = beginStatusAction();
+      if (!finish) return;
       try {
         setIsSubmittingSetupPromptRequest(true);
-        setIsAwaitingSetupPromptAdvance(false);
-        setSubmittedSetupPromptIdentity(currentPromptIdentity);
         setSetupStatusError("");
         const data = await apiWrite<DashboardSetupStatusPayload>(
           "POST",
           "/api/aso/setup/respond",
-          response
+          { ...response, promptId: prompt.id }
         );
-        applySetupState(data);
-        if (data.status === "in_progress" && data.pendingPrompt == null) {
-          setIsAwaitingSetupPromptAdvance(true);
-        } else {
-          setIsAwaitingSetupPromptAdvance(false);
-          setSubmittedSetupPromptIdentity(null);
-        }
+        applyPolledStatus(data);
       } catch (error) {
-        setIsAwaitingSetupPromptAdvance(false);
-        setSubmittedSetupPromptIdentity(null);
-        setSetupStatusError(
-          toActionableErrorMessage(error, "Failed to submit Primary App ID.")
-        );
+        if (getDashboardApiErrorCode(error) === "PROMPT_CHANGED") {
+          setIsAwaitingSetupPromptAdvance(true);
+        }
+        setSetupStatusError(toActionableErrorMessage(error, "Failed to submit Primary App ID."));
       } finally {
         setIsSubmittingSetupPromptRequest(false);
+        finish();
       }
     },
-    [applySetupState, setupPendingPrompt]
+    [applyPolledStatus, setupPendingPrompt, beginStatusAction, isAwaitingSetupPromptAdvance]
   );
-
-  useEffect(() => {
-    if (!isAwaitingSetupPromptAdvance) return;
-    const currentPromptIdentity = promptIdentity(setupPendingPrompt);
-    if (currentPromptIdentity === submittedSetupPromptIdentity) return;
-    setIsAwaitingSetupPromptAdvance(false);
-    setSubmittedSetupPromptIdentity(null);
-  }, [
-    isAwaitingSetupPromptAdvance,
-    setupPendingPrompt,
-    submittedSetupPromptIdentity,
-  ]);
 
   const openSetupModalForPrimaryAppAccessError = useCallback(
     (error: unknown): boolean => {
@@ -163,26 +169,6 @@ export function usePrimaryAppSetupFlow() {
   );
 
   useEffect(() => {
-    let isActive = true;
-    const loadStatus = async () => {
-      try {
-        const data = await apiGet<DashboardSetupStatusPayload>(
-          "/api/aso/setup/status"
-        );
-        if (!isActive) return;
-        applySetupState(data);
-      } catch {
-        if (!isActive) return;
-      }
-    };
-
-    void loadStatus();
-    return () => {
-      isActive = false;
-    };
-  }, [applySetupState]);
-
-  useEffect(() => {
     if (!isSetupRequired) return;
     if (setupStatus !== "idle") return;
     if (isStartingSetup || isSubmittingSetupPrompt) return;
@@ -195,39 +181,13 @@ export function usePrimaryAppSetupFlow() {
     startSetup,
   ]);
 
-  useEffect(() => {
-    if (setupStatus !== "in_progress") return;
-    let isActive = true;
-    const pollStatus = async () => {
-      try {
-        const data = await apiGet<DashboardSetupStatusPayload>(
-          "/api/aso/setup/status"
-        );
-        if (!isActive) return;
-        applySetupState(data);
-      } catch {
-        if (!isActive) return;
-      }
-    };
-
-    void pollStatus();
-    const timerId = window.setInterval(() => {
-      void pollStatus();
-    }, 500);
-
-    return () => {
-      isActive = false;
-      window.clearInterval(timerId);
-    };
-  }, [applySetupState, setupStatus]);
-
   const setupModalOpen = useMemo(
     () => isSetupRequired && (Boolean(setupPendingPrompt) || setupStatus === "failed"),
     [isSetupRequired, setupPendingPrompt, setupStatus]
   );
 
   return {
-    setupStatus,
+    setupStatus: setupStatus ?? "idle",
     setupStatusError,
     setupPendingPrompt,
     isSetupRequired,

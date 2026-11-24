@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type {
   AsoInteractivePrompt,
   AsoInteractivePromptResponse,
+  DashboardPrompt,
 } from "../../shared/aso-interactive-prompts";
 import { Button, Input } from "../ui-react/primitives";
 
@@ -20,7 +21,7 @@ type AsoPromptDialogProps = {
   fallbackMessage: string;
   promptContext?: string;
   statusError: string;
-  prompt: AsoInteractivePrompt | null;
+  prompt: DashboardPrompt | null;
   isSubmittingPrompt: boolean;
   onSubmitPrompt: (response: AsoInteractivePromptResponse) => void;
   actionButton?: PromptAction | null;
@@ -63,26 +64,7 @@ export function AsoPromptDialog(props: AsoPromptDialogProps) {
   const [verificationCode, setVerificationCode] = useState("");
   const [stickyStatusError, setStickyStatusError] = useState("");
 
-  const promptResetKey = useMemo(() => {
-    if (!props.prompt) return "none";
-    switch (props.prompt.kind) {
-      case "primary_app_id":
-        return `${props.prompt.kind}:${props.prompt.defaultValue ?? ""}:${
-          props.prompt.placeholder ?? ""
-        }`;
-      case "apple_credentials":
-        return `${props.prompt.kind}:${props.prompt.defaultAppleId ?? ""}`;
-      case "remember_credentials":
-        return `${props.prompt.kind}:${props.prompt.defaultValue ? "1" : "0"}`;
-      case "two_factor_method":
-      case "trusted_phone":
-        return `${props.prompt.kind}:${props.prompt.choices
-          .map((choice) => `${choice.value}:${choice.label}`)
-          .join("|")}`;
-      case "verification_code":
-        return `${props.prompt.kind}:${props.prompt.digits}:${props.prompt.message}`;
-    }
-  }, [props.prompt]);
+  const promptResetKey = props.prompt?.id;
 
   useEffect(() => {
     if (!props.prompt) return;

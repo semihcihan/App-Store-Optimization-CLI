@@ -171,10 +171,6 @@ function startStartupRefresh(): void {
   startupRefreshManager.start();
 }
 
-function stopStartupRefresh(): void {
-  startupRefreshManager.stop();
-}
-
 function startConfiguredKeywordRefresh(): void {
   const settings = readDashboardSettings();
   if (settings.refreshMode === "startup") {
@@ -330,13 +326,32 @@ function handleApiAsoRefreshStatusGet(res: http.ServerResponse): void {
   sendJson(res, 200, { success: true, data: getStartupRefreshState() });
 }
 
-function handleApiAsoRefreshStartPost(res: http.ServerResponse): void {
+function handleApiAsoRefreshStartPost(res: http.ServerResponse, resumeRunId?: string): void {
+  if (resumeRunId !== undefined) {
+    const state = getStartupRefreshState();
+    if (state.runId !== resumeRunId || state.status !== "failed" || !state.requiresReauthentication) {
+      sendApiError(res, 409, "REFRESH_CHANGED", "This background refresh is no longer waiting for sign-in.");
+      return;
+    }
+  }
   startStartupRefresh();
   sendJson(res, 202, { success: true, data: getStartupRefreshState() });
 }
 
-function handleApiAsoRefreshStopPost(res: http.ServerResponse): void {
-  stopStartupRefresh();
+async function handleApiAsoRefreshStopPost(
+  req: http.IncomingMessage,
+  res: http.ServerResponse
+): Promise<void> {
+  const body = await parseJsonBody<{ runId?: unknown }>(req, res);
+  if (!body) return;
+  if (typeof body.runId !== "string" || !body.runId) {
+    sendApiError(res, 400, "INVALID_REQUEST", "A background refresh run ID is required.");
+    return;
+  }
+  if (!startupRefreshManager.stop(body.runId)) {
+    sendApiError(res, 409, "REFRESH_CHANGED", "This background refresh has already ended or changed.");
+    return;
+  }
   sendJson(res, 202, { success: true, data: getStartupRefreshState() });
 }
 
@@ -396,12 +411,12 @@ async function handleApiDashboardSettingsPatch(
 
 function handleApiAsoAuthStartPost(res: http.ServerResponse): void {
   if (!beginDashboardReauthentication()) {
-    sendApiError(
-      res,
-      409,
-      "AUTH_IN_PROGRESS",
-      "Reauthentication is already in progress."
-    );
+    sendJson(res, 409, {
+      success: false,
+      errorCode: "AUTH_IN_PROGRESS",
+      error: "Reauthentication is already in progress.",
+      operationId: getDashboardAuthState().operationId,
+    });
     return;
   }
 
@@ -415,17 +430,16 @@ function handleApiAsoSetupStartPost(
   const forcePrompt = isTruthyQueryParam(query.force);
   if (!beginDashboardPrimaryAppSetup({ forcePrompt })) {
     const state = getDashboardSetupState();
-    const errorCode =
-      state.status === "in_progress" ? "SETUP_IN_PROGRESS" : "SETUP_NOT_REQUIRED";
-    const statusCode = state.status === "in_progress" ? 409 : 409;
-    sendApiError(
-      res,
-      statusCode,
-      errorCode,
-      errorCode === "SETUP_IN_PROGRESS"
-        ? "Primary App ID setup is already in progress."
-        : "Primary App ID setup is not required."
-    );
+    if (state.status === "in_progress") {
+      sendJson(res, 409, {
+        success: false,
+        errorCode: "SETUP_IN_PROGRESS",
+        error: "Primary App ID setup is already in progress.",
+        operationId: state.operationId,
+      });
+    } else {
+      sendApiError(res, 409, "SETUP_NOT_REQUIRED", "Primary App ID setup is not required.");
+    }
     return;
   }
 
@@ -436,22 +450,16 @@ async function handleApiAsoAuthRespondPost(
   req: http.IncomingMessage,
   res: http.ServerResponse
 ): Promise<void> {
-  const body = await parseJsonBody(req, res);
+  const body = await parseJsonBody<{ promptId?: unknown }>(req, res);
   if (!body) return;
-  const state = getDashboardAuthState();
-  const response = getPendingPromptResponse(state.pendingPrompt, body);
-  if (!response || !dashboardAuthStateManager.submitPromptResponse(response)) {
-    const currentState = getDashboardAuthState();
-    if (currentState.status === "in_progress" && currentState.pendingPrompt == null) {
-      sendJson(res, 202, { success: true, data: currentState });
-      return;
-    }
-    sendApiError(
-      res,
-      400,
-      "INVALID_PROMPT_RESPONSE",
-      "Prompt response did not match the active authentication step."
-    );
+  const prompt = getDashboardAuthState().pendingPrompt;
+  if (!prompt || body.promptId !== prompt.id) {
+    sendApiError(res, 409, "PROMPT_CHANGED", "This authentication step has changed. Use the current prompt.");
+    return;
+  }
+  const response = getPendingPromptResponse(prompt, body);
+  if (!response || !dashboardAuthStateManager.submitPromptResponse(prompt.id, response)) {
+    sendApiError(res, 400, "INVALID_PROMPT_RESPONSE", "Prompt response did not match the active authentication step.");
     return;
   }
   sendJson(res, 202, { success: true, data: getDashboardAuthState() });
@@ -461,22 +469,16 @@ async function handleApiAsoSetupRespondPost(
   req: http.IncomingMessage,
   res: http.ServerResponse
 ): Promise<void> {
-  const body = await parseJsonBody(req, res);
+  const body = await parseJsonBody<{ promptId?: unknown }>(req, res);
   if (!body) return;
-  const state = getDashboardSetupState();
-  const response = getPendingPromptResponse(state.pendingPrompt, body);
-  if (!response || !dashboardSetupStateManager.submitPromptResponse(response)) {
-    const currentState = getDashboardSetupState();
-    if (currentState.status === "in_progress" && currentState.pendingPrompt == null) {
-      sendJson(res, 202, { success: true, data: currentState });
-      return;
-    }
-    sendApiError(
-      res,
-      400,
-      "INVALID_PROMPT_RESPONSE",
-      "Prompt response did not match the active setup step."
-    );
+  const prompt = getDashboardSetupState().pendingPrompt;
+  if (!prompt || body.promptId !== prompt.id) {
+    sendApiError(res, 409, "PROMPT_CHANGED", "This setup step has changed. Use the current prompt.");
+    return;
+  }
+  const response = getPendingPromptResponse(prompt, body);
+  if (!response || !dashboardSetupStateManager.submitPromptResponse(prompt.id, response)) {
+    sendApiError(res, 400, "INVALID_PROMPT_RESPONSE", "Prompt response did not match the active setup step.");
     return;
   }
   sendJson(res, 202, { success: true, data: getDashboardSetupState() });
@@ -489,7 +491,8 @@ const asoRouteHandlers = createAsoRouteHandlers({
   toUserSafeError,
   statusForDashboardErrorCode: (errorCode) =>
     statusForDashboardErrorCode(errorCode as DashboardErrorCode),
-  isDashboardAuthInProgress: () => dashboardAuthStateManager.isInProgress(),
+  activeDashboardAuthId: () =>
+    dashboardAuthStateManager.isInProgress() ? getDashboardAuthState().operationId : null,
   isTruthyQueryParam,
 });
 
@@ -618,15 +621,13 @@ export function createServerRequestHandler(
 
       if (req.method === "POST" && pathname === "/api/aso/refresh/start") {
         runAsForegroundMutationSync(() => {
-          handleApiAsoRefreshStartPost(res);
+          handleApiAsoRefreshStartPost(res, query.resumeRunId);
         });
         return;
       }
 
       if (req.method === "POST" && pathname === "/api/aso/refresh/stop") {
-        runAsForegroundMutationSync(() => {
-          handleApiAsoRefreshStopPost(res);
-        });
+        await runAsForegroundMutation(() => handleApiAsoRefreshStopPost(req, res));
         return;
       }
 

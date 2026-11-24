@@ -1,4 +1,5 @@
-import type { AsoInteractivePrompt, AsoInteractivePromptResponse } from "../shared/aso-interactive-prompts";
+import { randomUUID } from "node:crypto";
+import type { DashboardPrompt, AsoInteractivePromptResponse } from "../shared/aso-interactive-prompts";
 import type { ReAuthenticateOptions } from "../services/auth/aso-auth-service";
 import { logger } from "../utils/logger";
 import { createDashboardPromptSession } from "./prompt-session";
@@ -7,11 +8,12 @@ export type DashboardAuthStatus = "idle" | "in_progress" | "failed" | "succeeded
 
 export type DashboardAuthState = {
   status: DashboardAuthStatus;
+  operationId: string | null;
   updatedAt: string | null;
   lastError: string | null;
   requiresTerminalAction: boolean;
   canPrompt: boolean;
-  pendingPrompt: AsoInteractivePrompt | null;
+  pendingPrompt: DashboardPrompt | null;
 };
 
 type CreateDashboardAuthStateParams = {
@@ -28,6 +30,7 @@ export function createDashboardAuthStateManager(
 ) {
   const state: Omit<DashboardAuthState, "canPrompt" | "pendingPrompt"> = {
     status: "idle",
+    operationId: null,
     updatedAt: null,
     lastError: null,
     requiresTerminalAction: false,
@@ -55,6 +58,7 @@ export function createDashboardAuthStateManager(
     getState(): DashboardAuthState {
       return {
         status: state.status,
+        operationId: state.operationId,
         updatedAt: state.updatedAt,
         lastError: state.lastError,
         requiresTerminalAction: state.requiresTerminalAction,
@@ -67,9 +71,9 @@ export function createDashboardAuthStateManager(
       return inFlight != null;
     },
 
-    submitPromptResponse(response: AsoInteractivePromptResponse): boolean {
+    submitPromptResponse(promptId: string, response: AsoInteractivePromptResponse): boolean {
       if (state.status !== "in_progress") return false;
-      const accepted = promptSession.submitPromptResponse(response);
+      const accepted = promptSession.submitPromptResponse(promptId, response);
       if (accepted) {
         state.updatedAt = nowIsoString();
       }
@@ -79,6 +83,7 @@ export function createDashboardAuthStateManager(
     start(): boolean {
       if (inFlight) return false;
 
+      state.operationId = randomUUID();
       setState("in_progress", null);
       promptSession.reset();
       inFlight = params

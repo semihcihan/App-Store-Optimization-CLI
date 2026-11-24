@@ -1,26 +1,28 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
-  AsoInteractivePrompt,
+  DashboardPrompt,
   AsoInteractivePromptResponse,
 } from "../../shared/aso-interactive-prompts";
 import {
-  apiGet,
+  DashboardApiError,
   apiWrite,
   authFlowErrorMessage,
   getDashboardApiErrorCode,
   isAuthFlowErrorCode,
   toActionableErrorMessage,
 } from "../app-helpers";
+import { useStatusPoll } from "./use-status-poll";
 
 export type DashboardAuthStatus = "idle" | "in_progress" | "failed" | "succeeded";
 
 type DashboardAuthStatusPayload = {
   status: DashboardAuthStatus;
+  operationId: string | null;
   updatedAt: string | null;
   lastError: string | null;
   requiresTerminalAction: boolean;
   canPrompt: boolean;
-  pendingPrompt: AsoInteractivePrompt | null;
+  pendingPrompt: DashboardPrompt | null;
 };
 
 export type PendingAddContext = {
@@ -48,27 +50,6 @@ type UseAuthFlowParams = {
   isForceRefreshingKeywords: boolean;
 };
 
-function promptIdentity(prompt: AsoInteractivePrompt | null): string {
-  if (!prompt) return "none";
-  switch (prompt.kind) {
-    case "primary_app_id":
-      return `${prompt.kind}:${prompt.defaultValue ?? ""}:${prompt.placeholder ?? ""}:${
-        prompt.errorMessage ?? ""
-      }`;
-    case "apple_credentials":
-      return `${prompt.kind}:${prompt.defaultAppleId ?? ""}:${prompt.errorMessage ?? ""}`;
-    case "remember_credentials":
-      return `${prompt.kind}:${prompt.defaultValue ? "1" : "0"}`;
-    case "two_factor_method":
-    case "trusted_phone":
-      return `${prompt.kind}:${prompt.choices
-        .map((choice) => `${choice.value}:${choice.label}`)
-        .join("|")}`;
-    case "verification_code":
-      return `${prompt.kind}:${prompt.digits}:${prompt.message}:${prompt.errorMessage ?? ""}`;
-  }
-}
-
 export function useAuthFlow(params: UseAuthFlowParams) {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authStatus, setAuthStatus] = useState<DashboardAuthStatus>("idle");
@@ -77,8 +58,8 @@ export function useAuthFlow(params: UseAuthFlowParams) {
   const [isStartingAuth, setIsStartingAuth] = useState(false);
   const [isSubmittingAuthPromptRequest, setIsSubmittingAuthPromptRequest] = useState(false);
   const [isAwaitingAuthPromptAdvance, setIsAwaitingAuthPromptAdvance] = useState(false);
-  const [submittedAuthPromptIdentity, setSubmittedAuthPromptIdentity] =
-    useState<string | null>(null);
+  const shownPromptId = useRef<string | null>(null);
+  const expectedOperationId = useRef<string | null>(null);
   const [authFlowContext, setAuthFlowContext] = useState<AuthFlowContext>(null);
   const [pendingAddContext, setPendingAddContextState] =
     useState<PendingAddContext | null>(null);
@@ -87,31 +68,56 @@ export function useAuthFlow(params: UseAuthFlowParams) {
   const [pendingForceRefreshContext, setPendingForceRefreshContext] =
     useState<PendingForceRefreshContext | null>(null);
   const [authPendingPrompt, setAuthPendingPrompt] =
-    useState<AsoInteractivePrompt | null>(null);
+    useState<DashboardPrompt | null>(null);
   const isSubmittingAuthPrompt =
     isSubmittingAuthPromptRequest || isAwaitingAuthPromptAdvance;
 
   const applyAuthState = useCallback((data: DashboardAuthStatusPayload) => {
+    expectedOperationId.current = data.status === "in_progress" ? data.operationId ?? null : null;
     setAuthStatus(data.status);
     setAuthCanPrompt(data.canPrompt);
-    setAuthPendingPrompt((current) =>
-      data.pendingPrompt ?? (data.status === "in_progress" ? current : null)
-    );
-    if (data.status !== "in_progress") {
-      setIsAwaitingAuthPromptAdvance(false);
-      setSubmittedAuthPromptIdentity(null);
-    } else if (data.pendingPrompt) {
-      setIsAwaitingAuthPromptAdvance(false);
-      setSubmittedAuthPromptIdentity(null);
+    const prompt = data.pendingPrompt;
+    if (data.status !== "in_progress" || prompt) {
+      const nextId = prompt?.id ?? null;
+      if (shownPromptId.current !== nextId || data.status !== "in_progress") {
+        setAuthStatusError(data.status === "failed" ? data.lastError?.trim() || "Reauthentication failed." : "");
+        setIsAwaitingAuthPromptAdvance(false);
+      }
+      shownPromptId.current = nextId;
+      setAuthPendingPrompt(prompt ?? null);
+    } else {
+      setIsAwaitingAuthPromptAdvance(shownPromptId.current !== null);
     }
-    if (data.status === "failed") {
-      setAuthStatusError(data.lastError?.trim() || "Reauthentication failed.");
-      return;
-    }
-    setAuthStatusError("");
   }, []);
 
+  const applyPolledStatus = useCallback((data: DashboardAuthStatusPayload) => {
+    const expected = expectedOperationId.current;
+    if (expected && data.operationId !== expected) {
+      applyAuthState({
+        ...data,
+        status: "failed",
+        pendingPrompt: null,
+        lastError: "This sign-in was superseded. Try again.",
+      });
+      return;
+    }
+    applyAuthState(data);
+  }, [applyAuthState]);
+
+  const beginStatusAction = useStatusPoll(
+    "/api/aso/auth/status",
+    authStatus === "in_progress",
+    500,
+    applyPolledStatus
+  );
+
   const startReauthentication = useCallback(async () => {
+    const finish = beginStatusAction();
+    if (!finish) return;
+    expectedOperationId.current = null;
+    shownPromptId.current = null;
+    setAuthPendingPrompt(null);
+    setIsAwaitingAuthPromptAdvance(false);
     try {
       setIsStartingAuth(true);
       setAuthStatus("in_progress");
@@ -127,6 +133,7 @@ export function useAuthFlow(params: UseAuthFlowParams) {
       if (isAuthFlowErrorCode(errorCode)) {
         setAuthStatusError(authFlowErrorMessage(errorCode));
         if (errorCode === "AUTH_IN_PROGRESS") {
+          expectedOperationId.current = error instanceof DashboardApiError ? error.operationId ?? null : null;
           setAuthStatus("in_progress");
           return;
         }
@@ -138,53 +145,37 @@ export function useAuthFlow(params: UseAuthFlowParams) {
       );
     } finally {
       setIsStartingAuth(false);
+      finish();
     }
-  }, [applyAuthState]);
+  }, [applyAuthState, beginStatusAction]);
 
   const submitAuthPromptResponse = useCallback(
     async (response: AsoInteractivePromptResponse) => {
-      const currentPromptIdentity = promptIdentity(authPendingPrompt);
+      const prompt = authPendingPrompt;
+      if (!prompt || isAwaitingAuthPromptAdvance) return;
+      const finish = beginStatusAction();
+      if (!finish) return;
       try {
         setIsSubmittingAuthPromptRequest(true);
-        setIsAwaitingAuthPromptAdvance(false);
-        setSubmittedAuthPromptIdentity(currentPromptIdentity);
         setAuthStatusError("");
         const data = await apiWrite<DashboardAuthStatusPayload>(
           "POST",
           "/api/aso/auth/respond",
-          response
+          { ...response, promptId: prompt.id }
         );
-        applyAuthState(data);
-        if (data.status === "in_progress" && data.pendingPrompt == null) {
-          setIsAwaitingAuthPromptAdvance(true);
-        } else {
-          setIsAwaitingAuthPromptAdvance(false);
-          setSubmittedAuthPromptIdentity(null);
-        }
+        applyPolledStatus(data);
       } catch (error) {
-        setIsAwaitingAuthPromptAdvance(false);
-        setSubmittedAuthPromptIdentity(null);
-        setAuthStatusError(
-          toActionableErrorMessage(error, "Failed to submit authentication step.")
-        );
+        if (getDashboardApiErrorCode(error) === "PROMPT_CHANGED") {
+          setIsAwaitingAuthPromptAdvance(true);
+        }
+        setAuthStatusError(toActionableErrorMessage(error, "Failed to submit authentication step."));
       } finally {
         setIsSubmittingAuthPromptRequest(false);
+        finish();
       }
     },
-    [applyAuthState, authPendingPrompt]
+    [applyPolledStatus, authPendingPrompt, beginStatusAction, isAwaitingAuthPromptAdvance]
   );
-
-  useEffect(() => {
-    if (!isAwaitingAuthPromptAdvance) return;
-    const currentPromptIdentity = promptIdentity(authPendingPrompt);
-    if (currentPromptIdentity === submittedAuthPromptIdentity) return;
-    setIsAwaitingAuthPromptAdvance(false);
-    setSubmittedAuthPromptIdentity(null);
-  }, [
-    authPendingPrompt,
-    isAwaitingAuthPromptAdvance,
-    submittedAuthPromptIdentity,
-  ]);
 
   const setPendingAddContext = useCallback((next: PendingAddContext | null) => {
     setPendingAddContextState(next);
@@ -199,12 +190,13 @@ export function useAuthFlow(params: UseAuthFlowParams) {
       setPendingForceRefreshContext(null);
       setPendingAddContextState({ keywords });
       if (errorCode === "AUTH_IN_PROGRESS") {
+        const id = error instanceof DashboardApiError ? error.operationId : undefined;
+        if (id && !expectedOperationId.current) expectedOperationId.current = id;
         setAuthStatus("in_progress");
-        setAuthStatusError("");
       } else {
-        setAuthStatus("idle");
-        setAuthStatusError("");
+        setAuthStatus((current) => current === "in_progress" ? current : "idle");
       }
+      setAuthStatusError("");
       return true;
     },
     []
@@ -220,12 +212,13 @@ export function useAuthFlow(params: UseAuthFlowParams) {
       setPendingForceRefreshContext(null);
       setPendingRetryFailedContext({ failedCount: normalizedFailedCount });
       if (errorCode === "AUTH_IN_PROGRESS") {
+        const id = error instanceof DashboardApiError ? error.operationId : undefined;
+        if (id && !expectedOperationId.current) expectedOperationId.current = id;
         setAuthStatus("in_progress");
-        setAuthStatusError("");
       } else {
-        setAuthStatus("idle");
-        setAuthStatusError("");
+        setAuthStatus((current) => current === "in_progress" ? current : "idle");
       }
+      setAuthStatusError("");
       return true;
     },
     []
@@ -242,12 +235,13 @@ export function useAuthFlow(params: UseAuthFlowParams) {
         keywordCount: Math.max(0, Math.floor(keywordCount)),
       });
       if (errorCode === "AUTH_IN_PROGRESS") {
+        const id = error instanceof DashboardApiError ? error.operationId : undefined;
+        if (id && !expectedOperationId.current) expectedOperationId.current = id;
         setAuthStatus("in_progress");
-        setAuthStatusError("");
       } else {
-        setAuthStatus("idle");
-        setAuthStatusError("");
+        setAuthStatus((current) => current === "in_progress" ? current : "idle");
       }
+      setAuthStatusError("");
       return true;
     },
     []
@@ -265,32 +259,6 @@ export function useAuthFlow(params: UseAuthFlowParams) {
     isSubmittingAuthPrompt,
     startReauthentication,
   ]);
-
-  useEffect(() => {
-    if (!isStartingAuth && authStatus !== "in_progress") return;
-    let isActive = true;
-    const pollStatus = async () => {
-      try {
-        const data = await apiGet<DashboardAuthStatusPayload>(
-          "/api/aso/auth/status"
-        );
-        if (!isActive) return;
-        applyAuthState(data);
-      } catch {
-        if (!isActive) return;
-      }
-    };
-
-    void pollStatus();
-    const timerId = window.setInterval(() => {
-      void pollStatus();
-    }, 500);
-
-    return () => {
-      isActive = false;
-      window.clearInterval(timerId);
-    };
-  }, [applyAuthState, authStatus, isStartingAuth]);
 
   useEffect(() => {
     if (

@@ -54,13 +54,22 @@ export class DashboardApiError extends Error {
   status: number;
   errorCode?: string;
   removalIds?: Record<string, string | null>;
+  operationId?: string;
+  retryResumeId?: string;
 
-  constructor(message: string, status: number, errorCode?: string, removalIds?: Record<string, string | null>) {
+  constructor(
+    message: string,
+    status: number,
+    errorCode?: string,
+    details?: { removalIds?: Record<string, string | null>; operationId?: string; retryResumeId?: string }
+  ) {
     super(message);
     this.name = "DashboardApiError";
     this.status = status;
     this.errorCode = errorCode;
-    this.removalIds = removalIds;
+    this.removalIds = details?.removalIds;
+    this.operationId = details?.operationId;
+    this.retryResumeId = details?.retryResumeId;
   }
 }
 
@@ -111,7 +120,7 @@ export async function apiRequest<T>(
       json?.error || json?.message || `Request failed (${response.status})`,
       response.status,
       typeof json?.errorCode === "string" ? json.errorCode : undefined,
-      json?.removalIds
+      json
     );
   }
   return json.data as T;

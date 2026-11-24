@@ -375,16 +375,17 @@ async function runFixture(browser, entry, size, scenario, trial, record) {
 
     if (scenario === "eligible") {
       await fixture.waitFor("refresh-waiting");
-      await waitForStatus(
+      const refresh = await waitForStatus(
         origin,
         "/api/aso/refresh-status",
         (data) => data.counters.eligibleKeywordCount === size
       );
+      assert.equal(typeof refresh.runId, "string");
       record(
         "controls/during-refresh",
         await measure(fixture, origin, () => exerciseControls(page))
       );
-      await request(origin, "/api/aso/refresh/stop", "POST");
+      await request(origin, "/api/aso/refresh/stop", "POST", { runId: refresh.runId });
       fixture.send("refresh");
       return;
     }

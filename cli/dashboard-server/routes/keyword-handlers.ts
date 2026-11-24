@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as http from "http";
 import { logger } from "../../utils/logger";
 import { listAppKeywordPositionHistory } from "../../db/app-keyword-position-history";
@@ -19,6 +20,18 @@ import type { KeywordTargets } from "../keyword-targets";
 
 export function createKeywordHandlers(deps: AsoRouteDeps) {
   const metricWork = new Map<string, AppTarget>();
+  // Keep large retry selections server-side so a resume request stays small.
+  const pendingRetries = new Map<string, { app: AppTarget; scope: KeywordTargets }>();
+
+  function rememberRetry(app: AppTarget, scope: KeywordTargets): string {
+    const id = randomUUID();
+    pendingRetries.set(id, { app, scope });
+    if (pendingRetries.size > 32) {
+      const oldest = pendingRetries.keys().next();
+      if (!oldest.done) pendingRetries.delete(oldest.value);
+    }
+    return id;
+  }
   const metricKey = (country: string, keyword: string) => JSON.stringify([country, keyword]);
 
   function claimKeywordMetrics(app: AppTarget, scope: KeywordTargets): () => void {
@@ -131,11 +144,13 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       return;
     }
 
-    if (deps.isDashboardAuthInProgress()) {
+    const operationId = deps.activeDashboardAuthId();
+    if (operationId) {
       deps.sendJson(res, 409, {
         success: false,
         errorCode: "AUTH_IN_PROGRESS",
-        error: "Reauthentication is in progress. Finish it in terminal and retry.",
+        error: "Reauthentication is in progress. Finish it and retry.",
+        operationId,
         removalIds,
       });
       return;
@@ -432,39 +447,53 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
     req: http.IncomingMessage,
     res: http.ServerResponse
   ): Promise<void> {
-    const body = await deps.parseJsonBody<{ appId?: string; instanceId?: string; country?: string }>(
-      req,
-      res
-    );
-    if (!body) {
-      return;
-    }
+    const body = await deps.parseJsonBody<{
+      appId?: string; instanceId?: string; country?: string; retryResumeId?: string;
+    }>(req, res);
+    if (!body) return;
     const appId = body.appId ?? DEFAULT_RESEARCH_APP_ID;
     const country = normalizeCountry(body.country);
-
-    if (deps.isDashboardAuthInProgress()) {
-      deps.sendApiError(
-        res,
-        409,
-        "AUTH_IN_PROGRESS",
-        "Reauthentication is in progress. Finish it in terminal and retry."
-      );
+    const app = resolveAppTarget(appId, body.instanceId);
+    const saved = body.retryResumeId === undefined ? undefined : pendingRetries.get(body.retryResumeId);
+    if (body.retryResumeId !== undefined &&
+        (!saved || saved.app.appId !== appId || saved.app.instanceId !== app.instanceId || saved.scope.country !== country)) {
+      deps.sendApiError(res, 409, "RETRY_CHANGED", "This keyword retry has expired or already resumed. Select Refresh failed keywords to try again.");
       return;
     }
 
-    const app = resolveAppTarget(appId, body.instanceId);
     let release: (() => void) | undefined;
+    let scope = saved?.scope;
     try {
-      const targets = await runDashboardDbTask("readFailedKeywordTargets", [appId, country], { app });
-      const scope = { country, targets };
-      release = claimKeywordMetrics(app, scope);
+      const failedTargets = await runDashboardDbTask("readFailedKeywordTargets", [appId, country], { app });
+      scope ??= { country, targets: failedTargets };
+      const operationId = deps.activeDashboardAuthId();
+      if (operationId && scope.targets.length > 0) {
+        deps.sendJson(res, 409, {
+          success: false,
+          errorCode: "AUTH_IN_PROGRESS",
+          error: "Reauthentication is in progress. Finish it and retry.",
+          operationId,
+          retryResumeId: body.retryResumeId ?? rememberRetry(app, scope),
+        });
+        return;
+      }
+
+      const failedByKeyword = new Map(failedTargets.map((target) => [target.keyword, target.associationId]));
+      const active = saved
+        ? { country, targets: scope.targets.filter((target) => failedByKeyword.get(target.keyword) === target.associationId) }
+        : scope;
+      release = claimKeywordMetrics(app, active);
+      if (body.retryResumeId !== undefined && !pendingRetries.delete(body.retryResumeId)) {
+        deps.sendApiError(res, 409, "RETRY_CHANGED", "This keyword retry has already resumed.");
+        return;
+      }
       const retryResult = await withDashboardDbWrites(false, () =>
-        keywordPipelineService.retryKeywordMetrics(country, targets.map(({ keyword }) => keyword)),
+        keywordPipelineService.retryKeywordMetrics(country, active.targets.map(({ keyword }) => keyword)),
         app,
-        scope
+        active
       );
       const result = await runDashboardDbTask("keywordRetryResult", [appId, scope], { app });
-      const skippedCount = targets.length - result.retriedCount;
+      const skippedCount = scope.targets.length - result.retriedCount;
       deps.sendJson(res, 200, {
         success: true,
         data: {
@@ -474,13 +503,13 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
         },
       });
     } catch (error) {
-      if (isAsoAuthReauthRequiredError(error)) {
-        deps.sendApiError(
-          res,
-          401,
-          "AUTH_REQUIRED",
-          "Apple Search Ads session expired. Reauthenticate from the dashboard and retry."
-        );
+      if (scope && isAsoAuthReauthRequiredError(error)) {
+        deps.sendJson(res, 401, {
+          success: false,
+          errorCode: "AUTH_REQUIRED",
+          error: "Apple Search Ads session expired. Reauthenticate from the dashboard and retry.",
+          retryResumeId: rememberRetry(app, scope),
+        });
         return;
       }
       deps.reportDashboardError(error, {
@@ -489,16 +518,8 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
         appId,
         country,
       });
-      const publicError = deps.toUserSafeError(
-        error,
-        "Failed to retry failed keywords"
-      );
-      deps.sendApiError(
-        res,
-        deps.statusForDashboardErrorCode(publicError.errorCode),
-        publicError.errorCode,
-        publicError.message
-      );
+      const publicError = deps.toUserSafeError(error, "Failed to retry failed keywords");
+      deps.sendApiError(res, deps.statusForDashboardErrorCode(publicError.errorCode), publicError.errorCode, publicError.message);
     } finally {
       release?.();
     }
@@ -540,13 +561,14 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       );
       return;
     }
-    if (deps.isDashboardAuthInProgress()) {
-      deps.sendApiError(
-        res,
-        409,
-        "AUTH_IN_PROGRESS",
-        "Reauthentication is in progress. Finish it and retry."
-      );
+    const operationId = deps.activeDashboardAuthId();
+    if (operationId) {
+      deps.sendJson(res, 409, {
+        success: false,
+        errorCode: "AUTH_IN_PROGRESS",
+        error: "Reauthentication is in progress. Finish it and retry.",
+        operationId,
+      });
       return;
     }
 

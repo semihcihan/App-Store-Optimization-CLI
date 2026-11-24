@@ -123,7 +123,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 ## Flow B2: Dashboard Retry Failed Keywords (`POST /api/aso/keywords/retry-failed`)
 1. Capture failed keyword associations for the selected app and country.
 2. Rerun the same keyword pipeline in non-interactive auth mode, chunked into max `100` keyword batches.
-3. If auth is invalid, return `AUTH_REQUIRED` or `AUTH_IN_PROGRESS`; the dashboard enters the shared reauthentication flow and resumes the original retry-failed mutation once after auth succeeds.
+3. If auth is invalid, return `AUTH_REQUIRED` or `AUTH_IN_PROGRESS` with a `retryResumeId` for the original associations. After sign-in, the dashboard submits that ID with the original app and country. The server consumes the ID once and retries only captured associations that still match and are still failed.
 4. While retry-failed reauth is auto-starting or silently in progress, the dashboard keeps the retry action in a visible loading state until a prompt, failure, or success resolves the auth handoff.
 5. Recheck captured associations before committing metric and failure writes. Return aggregate `{ retriedCount, succeededCount, failedCount }` from the final persisted failure state for matching associations, and report removed or replaced associations in `skippedCount`. `searchAdsUnavailable=true` identifies an HTTP `503` while fetching popularity.
 6. Clear failed status for keywords that succeeded.
@@ -157,7 +157,7 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
 1. Plain `aso` starts the dashboard immediately; it does not block startup on a terminal-only Primary App ID prompt.
 2. If Primary App ID is already configured (`--primary-app-id` save, env, or saved local value), dashboard setup is skipped unless a later API call proves that the configured ID is inaccessible for the current Apple Ads account.
 3. If Primary App ID is missing, or if the dashboard receives `PRIMARY_APP_ID_RECONFIGURE_REQUIRED`, server starts a single-flight setup session and exposes its prompt state via `GET /api/aso/setup/status`.
-4. Dashboard submits the chosen Primary App ID through `POST /api/aso/setup/respond`.
+4. The setup status includes the setup operation ID and each prompt's own ID. The dashboard sends `promptId` with the chosen Primary App ID through `POST /api/aso/setup/respond`.
 5. On success, the value is persisted through the same `resolveAsoAdamId` / `saveAsoAdamId` path used by CLI, becomes active for the current dashboard process immediately, and startup refresh begins.
 
 ## Flow C: Dashboard Reauthentication
@@ -167,10 +167,10 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
 4. Server runs single-flight `asoAuthService.reAuthenticate()` with a dashboard prompt handler instead of a terminal-only prompt path.
    - SIRP and Hashcash computations run in workers with a 60-second deadline per computation. Password derivation, Keychain and optional Ruby subprocesses, and session-file I/O are asynchronous, so status and unrelated routes can respond while sign-in is working.
    - Keychain and Ruby commands time out after 30 seconds. Refreshed cookies are published atomically before the server reports sign-in success.
-5. Client polls `GET /api/aso/auth/status` until terminal state and submits prompt answers through `POST /api/aso/auth/respond`.
+5. The client polls `GET /api/aso/auth/status` for the operation ID it started or joined. All three status polls wait for the previous read to settle. Starting, stopping, or submitting an answer invalidates earlier reads for that flow. Auth prompt answers include `promptId` and go to `POST /api/aso/auth/respond`. The server rejects an answer for an earlier prompt, even when it was the same kind.
 6. Shared auth service can request browser-collected credentials, Keychain-save confirmation, 2FA method choice, trusted phone choice, and verification code without duplicating auth logic.
    - The dashboard preselects **Save credentials in macOS Keychain** when Keychain is available. Clear the checkbox to sign in without saving the credentials.
-7. On success, client can resume a previously paused startup refresh. Add-keyword and retry-failed auth handoffs resume the original dashboard mutation once, using the app/country captured when the user first triggered the action.
+7. Success for the current sign-in resumes the pending actions once. Add, retry-failed, and selected refresh keep their original app, country, and keyword targets. Startup refresh sends `resumeRunId` to restart the failed run that requested sign-in, then discovers eligible keywords again.
 8. If that resumed mutation still returns an auth error, the client stops the automatic resume loop and leaves the user with the normal manual retry path.
 9. On failure, the same dashboard auth modal remains the single recovery surface for add-keyword, retry-failed, and startup-refresh flows.
 10. While add-keyword or retry-failed reauth is auto-starting or silently in progress, the dashboard keeps the related keyword action in a visible loading state until a prompt, failure, or success resolves the auth handoff.
@@ -198,9 +198,9 @@ Known issue to fix: If a user starts a force refresh for a set of `x` keywords, 
    - Transient non-auth batch failures get one bounded retry.
    - Exhausted `All keywords failed (...)` batch failures are not retried at startup-manager level.
    - Auth-required failures skip retry and stop remaining startup batches for that run.
-4. Publish refresh status via `GET /api/aso/refresh-status`, including whether the failure requires Search Ads reauthentication.
-5. Allow explicit refresh via `POST /api/aso/refresh/start`; this is the shared trigger for manual refresh and retry/resume.
-6. Allow stop requests via `POST /api/aso/refresh/stop`. A stop during candidate discovery prevents the first batch from starting. An active batch can finish before the manager marks the run stopped. If that batch requires reauthentication, the run is marked failed so the dashboard can recover it.
+4. Publish the current `runId` and refresh status via `GET /api/aso/refresh-status`, including whether the failure requires Search Ads reauthentication.
+5. Use `POST /api/aso/refresh/start` for a manual refresh or an auth resume. An auth resume with a superseded `resumeRunId` receives `409 REFRESH_CHANGED`.
+6. Submit `{ runId }` via `POST /api/aso/refresh/stop`. A stop for an older run receives `409 REFRESH_CHANGED`. A stop during candidate discovery prevents the first batch from starting. An active batch can finish before the manager marks the run stopped. If that batch requires reauthentication, the run is marked failed so the dashboard can recover it.
 7. If auth is required, the dashboard auto-starts the same reauthentication flow used by add-keyword once; silent session reuse stays invisible, while browser prompt steps/failure states surface through the shared auth modal.
 8. While refresh is paused on `requiresReauthentication=true`, dashboard keyword mutations (`Add Keywords`, `Retry Failed`) stay disabled until reauthentication succeeds.
 

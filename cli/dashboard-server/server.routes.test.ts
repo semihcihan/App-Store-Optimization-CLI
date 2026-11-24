@@ -454,7 +454,7 @@ describe("dashboard server routes", () => {
       expect(cached.statusCode).toBe(200);
       expect(cached.json?.data.items).toEqual([expect.objectContaining({ keyword: "cached" })]);
 
-      const stop = await request({ method: "POST", path: "/api/aso/refresh/stop" });
+      const stop = await request({ method: "POST", path: "/api/aso/refresh/stop", body: { runId: start.json?.data.runId } });
       expect(stop.statusCode).toBe(202);
       expect(stop.json?.data.stopRequested).toBe(true);
     } finally {
@@ -466,6 +466,30 @@ describe("dashboard server routes", () => {
     expect(stopped.json?.data.status).toBe("stopped");
     expect(mockReleaseRefresh).toHaveBeenCalledWith("pending-discovery");
     expect(keywordPipelineService.refreshStartup).not.toHaveBeenCalled();
+  });
+
+  it("rejects a stop and an auth resume for a previous refresh run", async () => {
+    const first = await request({ method: "POST", path: "/api/aso/refresh/start" });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    let finishDiscovery!: (selection: { id: string; count: number }) => void;
+    mockDiscoverRefresh.mockImplementationOnce(() => new Promise((resolve) => {
+      finishDiscovery = resolve;
+    }));
+    const next = await request({ method: "POST", path: "/api/aso/refresh/start" });
+    try {
+      const runId = first.json.data.runId;
+      expect(next.json.data.runId).not.toBe(runId);
+      const stop = await request({ method: "POST", path: "/api/aso/refresh/stop", body: { runId } });
+      expect(stop.statusCode).toBe(409);
+      expect(stop.json.errorCode).toBe("REFRESH_CHANGED");
+      const resume = await request({ method: "POST", path: `/api/aso/refresh/start?resumeRunId=${runId}` });
+      expect(resume.statusCode).toBe(409);
+      const current = await request({ method: "GET", path: "/api/aso/refresh-status" });
+      expect(current.json.data).toMatchObject({ runId: next.json.data.runId, stopRequested: false });
+    } finally {
+      finishDiscovery({ id: "another-run", count: 0 });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
   });
 
   it("returns default dashboard settings", async () => {
@@ -839,63 +863,32 @@ describe("dashboard server routes", () => {
     }
   });
 
-  it("does not treat prompt responses as invalid while auth is between steps", async () => {
-    let allowAuthToFinish: (() => void) | null = null;
-    mockReAuthenticate.mockImplementation(
-      async (options?: any) => {
-        await options?.promptHandler?.prompt({
-          kind: "verification_code",
-          title: "Verification Code Required",
-          message: "Enter code",
-          digits: 6,
-        });
-        await new Promise<void>((resolve) => {
-          allowAuthToFinish = resolve;
-        });
-        return "ok";
-      }
-    );
-
-    const start = await request({
-      method: "POST",
-      path: "/api/aso/auth/start",
+  it("rejects a delayed auth answer when the next prompt has the same kind", async () => {
+    const answers: unknown[] = [];
+    const prompt = { kind: "verification_code" as const, title: "Verification code", message: "Enter code", digits: 6 };
+    mockReAuthenticate.mockImplementationOnce(async (options) => {
+      answers.push(await options?.promptHandler?.prompt(prompt));
+      answers.push(await options?.promptHandler?.prompt(prompt));
+      return "ok";
     });
+    const start = await request({ method: "POST", path: "/api/aso/auth/start" });
     expect(start.statusCode).toBe(202);
-
-    const firstRespond = await request({
-      method: "POST",
-      path: "/api/aso/auth/respond",
-      body: {
-        kind: "verification_code",
-        code: "123456",
-      },
+    const firstId = start.json.data.pendingPrompt.id;
+    const respond = (promptId: string, code: string) => request({
+      method: "POST", path: "/api/aso/auth/respond",
+      body: { promptId, kind: "verification_code", code },
     });
-    expect(firstRespond.statusCode).toBe(202);
-    expect(firstRespond.json?.data).toEqual(
-      expect.objectContaining({
-        status: "in_progress",
-      })
-    );
+    expect((await respond(firstId, "123456")).statusCode).toBe(202);
 
-    const secondRespond = await request({
-      method: "POST",
-      path: "/api/aso/auth/respond",
-      body: {
-        kind: "verification_code",
-        code: "123456",
-      },
-    });
-    expect(secondRespond.statusCode).toBe(202);
-    expect(secondRespond.json?.data).toEqual(
-      expect.objectContaining({
-        status: "in_progress",
-        pendingPrompt: null,
-      })
-    );
-
-    const releaseAuth = allowAuthToFinish as (() => void) | null;
-    releaseAuth?.();
-    await new Promise((resolve) => setImmediate(resolve));
+    const current = await request({ method: "GET", path: "/api/aso/auth/status" });
+    const secondId = current.json.data.pendingPrompt.id;
+    expect(secondId).not.toBe(firstId);
+    const stale = await respond(firstId, "123456");
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json.errorCode).toBe("PROMPT_CHANGED");
+    expect(answers).toEqual([{ kind: "verification_code", code: "123456" }]);
+    expect((await respond(secondId, "654321")).statusCode).toBe(202);
+    expect(answers).toHaveLength(2);
   });
 
   it("returns keywords with app-specific positions and failure metadata", async () => {
