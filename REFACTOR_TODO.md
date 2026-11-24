@@ -1,6 +1,6 @@
 # Dashboard simplification
 
-Dashboard features own their actions and views. The server has callable keyword workflows, a single route table, and shared prompt mechanics for auth and setup. The final review remains.
+Dashboard features own their actions and views. The server has callable keyword workflows, a single route table, and shared prompt mechanics for auth and setup. The final review and benchmark are recorded below.
 
 The original regression involved **Add Keywords and Refresh failed keywords**. Holding an add open and completing a retry made the shared progress banner go blank while the add was still pending. [Keyword action lifecycle](cli/dashboard-ui/hooks/use-keyword-actions.ts) · [Overlap and ordering tests](cli/dashboard-ui/app.behaviors.test.tsx)
 
@@ -19,7 +19,7 @@ The original regression involved **Add Keywords and Refresh failed keywords**. H
 | 09 | Done | Pull keyword workflows out of HTTP handlers | — | Retry, Force Refresh, and Add can be exercised with typed inputs and results, including auth and partial failures. |
 | 10 | Done | Put API routes and request policy in one place | 09 | Each route declares its handler, database preparation, and foreground treatment together. |
 | 11 | Done | Consolidate duplicated auth and setup prompt mechanics | 04, 10 | Shared mechanics remove duplicate code and each flow retains its own lifecycle rules. |
-| 12 | Open | Review what disappeared and run the relevant verification | 08, 10 | The final diff shows fewer copies of state and request orchestration. Dashboard tests and checks for affected runtime paths pass. |
+| 12 | Done | Review what disappeared and run the relevant verification | 08, 10 | The final diff shows fewer copies of state and request orchestration. Dashboard tests and checks for affected runtime paths pass. |
 
 ## Implementation notes
 
@@ -72,15 +72,34 @@ Auth and setup use one response handler to check the prompt ID, validate the ans
 
 ### 12 · Verify behavior and compare the result
 
-- Review the diff for deleted duplicate flags, replay paths, manual reloads, and route wrappers. Count those ownership improvements alongside production lines and files. Check that the Add/Retry regression can be understood from one lifecycle and that a keyword workflow can be tested without an HTTP response mock.
-- Run the dashboard suites and type checks. Update the linked runtime or error-handling docs when a behavior or an ownership description changes.
+- The pre-refactor revision `f7a6dc8` is the parent of the first checklist implementation. From that revision to `9a456a9`, production code under `cli` shrank by 859 lines. Dashboard production source files went from 53 to 67, and `App.tsx` went from 3,594 lines to 60.
+- One keyword action lifecycle replaced three busy or phase variables in `App`, three pending-action contexts in `useAuthFlow`, and the separate replay queue and effect. Finishing an action removes only its own progress. Both completion-order tests failed on the isolated baseline because the pending action's banner disappeared, and both passed on the final branch. [Lifecycle](cli/dashboard-ui/hooks/use-keyword-actions.ts) · [Overlap regression](cli/dashboard-ui/app.behaviors.test.tsx#L1254)
+- Notes, favorites, and both delete entry points route updates through the same scoped table refresh. The sidebar owns cached app reads, metadata merging, and selected-app reconciliation. The refresh hook owns the manual completion, sidebar reload, and sign-in resume for its run. Four menus use the shared dismissal hook. [Keyword table](cli/dashboard-ui/hooks/use-keyword-table.ts) · [Sidebar](cli/dashboard-ui/hooks/use-sidebar-apps.ts) · [Refresh](cli/dashboard-ui/hooks/use-background-refresh.ts) · [Menu dismissal](cli/dashboard-ui/hooks/use-menu-dismissal.ts)
+- One route dispatcher replaced 15 foreground wrapper calls and the URL-prefix database preparation gate. Auth and setup share a prompt response handler. The keyword workflow tests call Add, Retry, and Force Refresh directly to check claim release, single-use retry IDs, and counts after associations change. [Route declarations](cli/dashboard-server/server.ts#L469) · [Workflow tests](cli/dashboard-server/server.keywords.test.ts)
+- The focused dashboard run passed all 220 tests. All 756 repository tests passed, along with type checks and the production build.
 
   ```sh
   npm test -- --watchman=false --runInBand 'cli/dashboard-(ui|server)/'
+  npm test -- --watchman=false --runInBand
   npm run typecheck
+  npm run build
   ```
 
-- For changes to startup, paging, or database dispatch, compare the existing offline benchmark before and after on the same fixture and machine. Look at usable cached startup, Next-to-new-rows time, and health and status responses while an external SQLite connection holds a write lock. [Benchmark instructions](scripts/README.md#dashboard-performance-baseline) · [Recorded measurements](TODO.md#retained-benchmark-baseline-after-item-12)
+#### Offline benchmark
+
+Three samples per revision used the unchanged 50,000-keyword-per-app fixture on the same macOS arm64 host with Node 22.23.2 and Chromium 145.0.7632.6. The baseline ran first. [Benchmark instructions](scripts/README.md#dashboard-performance-baseline)
+
+| Measurement | Before median | After median | Before maximum | After maximum |
+| --- | ---: | ---: | ---: | ---: |
+| Server bind to usable cached dashboard | 246 ms | 235 ms | 367 ms | 246 ms |
+| Type and switch apps while Apple metadata is pending | 203.4 ms | 164.9 ms | 210.9 ms | 176.1 ms |
+| Next click to new rows | 122.3 ms | 119.9 ms | 123.8 ms | 122.2 ms |
+| Cached page read during the write lock | 92.2 ms | 92.4 ms | 94.9 ms | 93.8 ms |
+| Auth status during the write lock | 1.2 ms | 1.1 ms | 1.4 ms | 1.5 ms |
+| Health during write contention | 1.0 ms | 1.0 ms | 6.0 ms | 5.9 ms |
+| Note save including the deliberate lock hold | 151.7 ms | 154.2 ms | 153.9 ms | 155.0 ms |
+
+All six samples showed the committed page snapshot while the write lock was held and saved the note to the intended app after release. The timings describe these runs. A three-sample comparison has limited precision for latency differences.
 
 ## Behavior to preserve
 

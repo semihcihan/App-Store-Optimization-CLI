@@ -11,7 +11,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - Enrichment services (`cli/services/cache-api/services/aso-enrichment-service.ts`, `cli/services/cache-api/services/aso-apple-client.ts`) handle App Store fetch failures and fallback behavior.
 - Dashboard keyword/app-doc route handlers are split under `cli/dashboard-server/routes/*`, while auth state and HTTP utilities are isolated in `cli/dashboard-server/auth-state.ts` and `cli/dashboard-server/http-utils.ts`.
 - Keyword workflows return typed validation and sign-in outcomes with the details needed to resume the original action. HTTP handlers translate those results into the dashboard API response. The dispatcher maps exceptions from request handling to public errors and reports them once with the request's method and path.
-- Shared setup/auth prompts are emitted by services and transported through either CLI prompts or dashboard prompt sessions; browser UX does not fork the auth logic.
+- Shared services emit setup and auth prompts. The CLI handles them in the terminal. Dashboard auth and setup use the same prompt response validation and session lifecycle.
 
 ## Dashboard Error Codes
 
@@ -32,6 +32,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - `KEYWORD_BUSY` (409) when an add, retry, or selected refresh overlaps a keyword already being updated by one of those operations in the same dashboard process
 - `FORCE_REFRESH_BUSY` (409) when another selected force refresh is already running in the dashboard process
 - `PROMPT_CHANGED` (409) when an auth or setup answer targets an earlier prompt
+- `INVALID_PROMPT_RESPONSE` (400) when the payload does not match the active prompt
 - `REFRESH_CHANGED` (409) when a stop or auth resume targets a refresh run that has changed
 - `RETRY_CHANGED` (409) when a retry ID was consumed, expired, or belongs to a different app or country
 - `INTERNAL_ERROR`
