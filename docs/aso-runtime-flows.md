@@ -108,12 +108,12 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 
 ### Dashboard keyword views
 
-- Table reads are scoped to the app instance, country, filters, sort, and requested page. A replacement request supersedes earlier results, errors, and loading updates.
+- The keyword table owns filters, sort, paging, and selection. Reads are scoped to the app instance, country, and requested view. A replacement request supersedes earlier results, errors, and loading updates.
 - Keyword search applies the normalized text after a 300 ms pause in typing and starts on page 1. Reset filters cancels any pending search and applies the cleared filters immediately.
 - When paging under the same filters and sort, the table keeps the displayed rows until the next result arrives. An activity indicator replaces the page label in the same space while the request is pending. Switching apps, filters, or sort clears the previous rows while the requested view loads. Row selection follows the displayed page.
 - Page controls follow the table's page bounds while keyword writes, refreshes, or background sign-in checks are in progress.
 - Add Keywords and Refresh failed keywords can run together for different keywords. The shared banner keeps showing progress while either request is pending, then shows the available result. Each action stays guarded against duplicate submission through sign-in and its resumed request.
-- A keyword save refreshes the current page if that page belongs to the affected app and country. If the user has moved to another app, the save keeps its original target and the current page keeps its rows and selection.
+- Notes, favorites, and deletes share one scoped refresh path. The write uses the target captured before submission or confirmation. After it commits, the table fetches the latest filters and page for the affected app instance and country, superseding any older poll. Another app's rows and selection stay in place.
 - The sidebar supplies an `instanceId` for each app record. The dashboard includes it in keyword reads and mutations, including retries after reauthentication. If the app was removed or re-added, the server returns `409 APP_CHANGED`. Requests without an instance ID capture the current record when the mutation starts. Delayed pipeline writes recheck that record at commit.
 - Keyword pages supply an `associationId` for each row. Re-adding a keyword creates a new ID. Notes, favorites, delete confirmations, and selected refreshes use the displayed ID so delayed actions cannot affect the replacement row.
 - Top Apps and rank history use the request for the open dialog. Closing the dialog, opening a different one, or switching apps cancels the earlier read.
@@ -208,14 +208,14 @@ The dashboard server runs one selected force-refresh request at a time. An overl
 8. While refresh is paused on `requiresReauthentication=true`, dashboard keyword mutations (`Add Keywords`, `Retry Failed`) stay disabled until reauthentication succeeds.
 
 ## Flow E: App Doc Hydration
-- `GET /api/apps` (owned app list):
+- `GET /api/apps` (cached sidebar list):
   - ensure default research app exists.
   - return cached `owned_apps` rows, ratings for the hydration country, and app keyword timestamps from one SQLite snapshot.
-  - the dashboard validates the saved selection against that list and opens its cached keyword page. It selects Research when the saved app is missing.
+  - one sidebar owner accepts the latest successful list, validates the saved selection, and opens the cached keyword page as soon as a list is available. It selects Research when the saved app is missing.
 - `GET /api/apps/metadata` (background sidebar hydration):
   - the dashboard requests stale owned-app metadata after accepting the cached sidebar. App switching and local edits stay available during the refresh.
   - refresh owned rows when their ratings exceed `ASO_OWNED_APP_DOC_REFRESH_MAX_AGE_HOURS` (default `24`) using localized app-page `serialized-server-data` JSON. Overlapping sidebar refreshes share one batch and each app instance shares one lookup, including manual adds. At most four lookups run at once.
-  - apply each result only to the app record captured before the Apple lookup. Failed lookups keep their cached data. The browser merges successful updates into matching sidebar records and keeps the active selection.
+  - apply each result only to the app record captured before the Apple lookup. Failed lookups keep their cached data. The browser merges metadata by app instance and fetch timestamp, preserving newer metadata if an older cached snapshot arrives later.
 - `GET /api/aso/top-apps`: read ordered IDs from keyword; when keyword order TTL is stale, refresh order first without changing the keyword `updated_at`, then return competitor docs and hydrate missing/expired competitor docs.
 - `GET /api/aso/apps`: competitor-doc endpoint for requested IDs (`aso_apps` only), hydrate missing/expired competitor docs (or force with `refresh=true`).
 - `GET /api/aso/apps/search`: return primary search documents in resolved order; when order resolution fails, return retained documents in their source sequence, or an ordinary empty list if none remain.
@@ -234,14 +234,14 @@ The dashboard server runs one selected force-refresh request at a time. An overl
 3. UI always prepends a research candidate row (`Research: <typed text>`) so the typed value can be added as a research app even when Apple search has no app hits.
 4. UI allows multi-select across search results and submits one `POST /api/apps` per selected entry (`type="app"` or `type="research"`).
    - Adding the same numeric App Store ID reuses the existing record. An Apple lookup updates only the record that started it, and an add returns `409 APP_CHANGED` if that record was removed during hydration.
-5. After submission, the UI refreshes the app list from `GET /api/apps`. It selects the latest successfully added app if the user kept the same selection while the request was pending.
+5. After submission, the sidebar reloads the cached list. It selects the latest successfully added app when the selection has stayed put throughout the request. A switch away and back counts as a selection change. Failed items remain selected for retry if the add dialog is still open.
 
 ## Flow E3: Dashboard Delete Apps
 1. User right-clicks a sidebar app row (owned apps + non-default research apps) and chooses `Delete`.
 2. UI asks for confirmation before sending `DELETE /api/apps` with `{ appId }`.
 3. Server rejects deletion for the default research app (`id="research"`).
 4. Server checks the app instance and deletes the app, country ratings, keyword associations, and rank history across all countries in one transaction. Re-adding the same ID creates a new instance.
-5. UI refreshes app list + keyword list and falls back to an existing research app selection when the deleted app was selected.
+5. The sidebar reloads the app list and keeps the user's current selection if it still exists. If the selected app was removed, it falls back to Research and the keyword table loads that app's view.
 
 ## Rank Delta Contract
 - `app_keywords.previous_position` stores prior rank per `(app, keyword, country)`.

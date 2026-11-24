@@ -20,15 +20,14 @@ import {
   keywordSkipMessage,
   roundTo,
   toActionableErrorMessage,
-  type KeywordMutationSelection,
 } from "./app-helpers";
 import {
   ASO_MAX_KEYWORDS,
   ASO_MAX_KEYWORDS_PER_REQUEST_ERROR,
 } from "../shared/aso-keyword-limits";
-import { useFiltersSort, type SortDir, type SortKey } from "./hooks/use-filters-sort";
-import { useSelection } from "./hooks/use-selection";
-import { keywordRecordKey, useKeywordPage, type KeywordScope } from "./hooks/use-keyword-page";
+import type { SortKey } from "./hooks/use-filters-sort";
+import { keywordRecordKey } from "./hooks/use-keyword-page";
+import { useKeywordTable, type KeywordRowTarget, type KeywordSelectionTarget } from "./hooks/use-keyword-table";
 import { useLatestRead } from "./hooks/use-latest-read";
 import { useBackgroundRefresh } from "./hooks/use-background-refresh";
 import { sanitizeKeywords } from "../domain/keywords/policy";
@@ -36,6 +35,7 @@ import { useAuthFlow } from "./hooks/use-auth-flow";
 import { useKeywordActions } from "./hooks/use-keyword-actions";
 import { usePrimaryAppSetupFlow } from "./hooks/use-primary-app-setup-flow";
 import { useAddAppSearch } from "./hooks/use-add-app-search";
+import { useSidebarApps, type AppItem } from "./hooks/use-sidebar-apps";
 import { StatusBanners } from "./components/status-banners";
 import { PackageUpdateNotice } from "./components/package-update-notice";
 import { AsoPromptDialog } from "./components/aso-prompt-dialog";
@@ -51,38 +51,6 @@ import {
   DASHBOARD_FILTER_OPTIONS,
   DASHBOARD_RANK_OPEN_ENDED_LABEL,
 } from "./filter-constants";
-
-type AppKind = "owned" | "research";
-
-type AppItem = {
-  id: string;
-  instanceId?: string;
-  kind: AppKind;
-  name: string;
-  averageUserRating?: number | null;
-  userRatingCount?: number | null;
-  previousAverageUserRating?: number | null;
-  previousUserRatingCount?: number | null;
-  icon?: Record<string, unknown>;
-  expiresAt?: string | null;
-  lastFetchedAt?: string | null;
-  lastKeywordAddedAt?: string | null;
-};
-type AppMetadata = Omit<AppItem, "lastKeywordAddedAt">;
-
-function mergeAppMetadata(apps: AppItem[], updates: AppMetadata[]): AppItem[] {
-  const byId = new Map(updates.map((app) => [app.id, app]));
-  return apps.map((app) => {
-    const update = byId.get(app.id);
-    if (!app.instanceId || update?.instanceId !== app.instanceId) return app;
-    const previousFetch = Date.parse(app.lastFetchedAt ?? "");
-    const updateFetch = Date.parse(update.lastFetchedAt ?? "");
-    if (!Number.isFinite(updateFetch) || (Number.isFinite(previousFetch) && updateFetch <= previousFetch)) {
-      return app;
-    }
-    return { ...app, ...update, lastKeywordAddedAt: app.lastKeywordAddedAt };
-  });
-}
 
 type AppDoc = {
   appId: string;
@@ -122,28 +90,12 @@ type PositionHistoryHoverPoint = {
 };
 
 type FilterMenuKey = "popularity" | "difficulty" | "brand" | "favorite" | "rank";
-function getKeywordMutationSelection(
-  rows: Array<{ keyword: string; normalizedKeyword: string; associationId?: string }>,
-  selected: string[]
-): KeywordMutationSelection {
-  const selectedKeywords = new Set(selected);
-  const targets = rows.filter(({ keyword }) => selectedKeywords.has(keyword));
-  const entries = targets.flatMap(({ normalizedKeyword, associationId }) =>
-    associationId ? [[normalizedKeyword, associationId] as const] : []
-  );
-  return {
-    keywords: targets.map(({ normalizedKeyword }) => normalizedKeyword),
-    associationIds: entries.length ? Object.fromEntries(entries) : undefined,
-  };
-}
-
 type KeywordActionMenuState = {
   x: number;
   y: number;
   keywords: string[];
-  scope: KeywordScope;
   appName: string;
-  mutationSelection: KeywordMutationSelection;
+  target: KeywordSelectionTarget;
 };
 type AppActionMenuState = {
   x: number;
@@ -157,11 +109,9 @@ type DeleteConfirmMenuState =
       kind: "keywords";
       x: number;
       y: number;
-      appId: string;
-      instanceId?: string;
       appName: string;
       keywords: string[];
-      mutationSelection: KeywordMutationSelection;
+      target: KeywordSelectionTarget;
     }
   | {
       kind: "app";
@@ -176,16 +126,6 @@ type TopAppRow = AppDoc & {
   rank: number;
 };
 
-const DEFAULT_SORT_DIRECTION_BY_KEY: Record<SortKey, SortDir> = {
-  keyword: "asc",
-  popularity: "desc",
-  difficulty: "desc",
-  appCount: "desc",
-  rank: "asc",
-  change: "asc",
-  addedAt: "desc",
-  updatedAt: "desc",
-};
 const SORT_LABEL_BY_KEY: Record<SortKey, string> = {
   keyword: "Keyword",
   popularity: "Popularity",
@@ -210,11 +150,9 @@ const DEFAULT_FAVORITE_FILTER = DASHBOARD_FILTER_DEFAULTS.favorite;
 const DEFAULT_MIN_RANK = DASHBOARD_FILTER_DEFAULTS.minRank;
 const DEFAULT_MAX_RANK = DASHBOARD_FILTER_DEFAULTS.maxRank;
 const TOP_APPS_DIALOG_LIMIT = 10;
-const SELECTED_APP_STORAGE_KEY = "aso-dashboard:selected-app-id";
 const MOBILE_BREAKPOINT = "(max-width: 980px)";
 const STATUS_MESSAGE_TIMEOUT_MS = 4000;
 const SIDEBAR_SELECTION_CONTROL_SELECTOR = ".app-id-copy-target, .app-id-copy-icon";
-const KEYWORDS_PAGE_SIZE = 100;
 const POSITION_HISTORY_CHART_WIDTH = 760;
 const POSITION_HISTORY_CHART_HEIGHT = 250;
 const POSITION_HISTORY_RANK_MIN = 1;
@@ -263,11 +201,6 @@ type DashboardSettings = {
 const DEFAULT_DASHBOARD_SETTINGS: DashboardSettings = {
   includeResearchAppsInKeywordRefresh: true,
   refreshMode: "startup",
-};
-
-type AddedAppPayload = {
-  id: string;
-  name: string;
 };
 
 function FilterIcon() {
@@ -365,21 +298,7 @@ function isSidebarSelectionControlTarget(target: EventTarget | null): boolean {
 }
 
 export function App() {
-  const [apps, setApps] = useState<AppItem[]>([]);
-  const [selectedAppId, setSelectedAppId] = useState(() => {
-    if (typeof window === "undefined") return DEFAULT_RESEARCH_APP_ID;
-    try {
-      return (
-        localStorage.getItem(SELECTED_APP_STORAGE_KEY) || DEFAULT_RESEARCH_APP_ID
-      );
-    } catch {
-      return DEFAULT_RESEARCH_APP_ID;
-    }
-  });
   const [notesEditor, setNotesEditor] = useState<KeywordNotesTarget | null>(null);
-  const [favoriteMutationKeywords, setFavoriteMutationKeywords] = useState<Set<string>>(
-    () => new Set()
-  );
   const [openFilterMenu, setOpenFilterMenu] = useState<FilterMenuKey | null>(null);
   const numericFilterMenuRef = useRef<NumericFilterMenuHandle>(null);
   const [keywordActionMenu, setKeywordActionMenu] = useState<KeywordActionMenuState | null>(null);
@@ -391,7 +310,6 @@ export function App() {
     if (typeof window === "undefined") return false;
     return window.matchMedia(MOBILE_BREAKPOINT).matches;
   });
-  const [isInitialLoad, setIsInitialLoad] = useState(true);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [dashboardSettings, setDashboardSettings] = useState<DashboardSettings>(
     DEFAULT_DASHBOARD_SETTINGS
@@ -423,27 +341,25 @@ export function App() {
     useState<PositionHistoryHoverPoint | null>(null);
   const [displayLocale] = useState(() => getBrowserLocale());
   const addKeywordsInputRef = useRef<HTMLInputElement | null>(null);
-  const appsRequestId = useRef(0);
-  const latestAppsResult = useRef<{ requestId: number; list: AppItem[] } | null>(null);
-  const appSelectionVersion = useRef(0);
-  const selectedAppIdRef = useRef(selectedAppId);
-
-  const appById = useMemo(
-    () => new Map(apps.map((app) => [app.id, app])),
-    [apps]
-  );
-  const selectedApp = appById.get(selectedAppId);
+  const {
+    selectedAppId, selectedApp, isInitialLoad, selectApp, loadApps, addApps, deleteApp,
+    researchApps, ownedApps, existingOwnedAppIds, hasAnyAddedNonDefaultApp, hasAnyAddedKeyword,
+  } = useSidebarApps(setErrorText);
   const selectedAppInstanceId = selectedApp?.instanceId;
   const selectedAppName =
     selectedApp?.name ??
     (selectedAppId === DEFAULT_RESEARCH_APP_ID ? "Research" : selectedAppId);
   const isSelectedAppResearch = selectedApp?.kind === "research";
   const showRankingColumns = !isSelectedAppResearch;
+  const keywordTable = useKeywordTable({
+    appId: selectedAppId,
+    instanceId: selectedAppInstanceId,
+    showRankingColumns,
+    enabled: !isInitialLoad,
+  });
   const {
     keywordFilter,
     setKeywordFilter,
-    keywordSearch,
-    clearKeywordFilter,
     maxDifficulty,
     setMaxDifficulty,
     minPopularity,
@@ -457,60 +373,31 @@ export function App() {
     favoriteFilter,
     setFavoriteFilter,
     minRank,
-    setMinRank,
     maxRank,
-    setMaxRank,
     sortBy,
-    setSortBy,
     sortDir,
-    setSortDir,
-  } = useFiltersSort({ showRankingColumns });
-
-  const queryMinRank = showRankingColumns ? minRank : DEFAULT_MIN_RANK;
-  const queryMaxRank = showRankingColumns ? maxRank : DEFAULT_MAX_RANK;
-  const keywordQuery = useMemo(() => {
-    const country = DEFAULT_ASO_COUNTRY;
-    const params = new URLSearchParams({
-      country,
-      appId: selectedAppId,
-      view: "table",
-      pageSize: String(KEYWORDS_PAGE_SIZE),
-      sortBy,
-      sortDir,
-      minPopularity: String(minPopularity),
-      maxDifficulty: String(maxDifficulty),
-      brand: brandFilter,
-      favorite: favoriteFilter,
-      minRank: String(queryMinRank),
-      maxRank: String(queryMaxRank),
-    });
-    if (keywordSearch) params.set("keyword", keywordSearch);
-    if (selectedAppInstanceId) params.set("instanceId", selectedAppInstanceId);
-    return { key: params.toString(), appId: selectedAppId, instanceId: selectedAppInstanceId, country };
-  }, [
-    selectedAppId, selectedAppInstanceId, sortBy, sortDir, minPopularity, maxDifficulty,
-    brandFilter, favoriteFilter, queryMinRank, queryMaxRank, keywordSearch,
-  ]);
-  const keywordTable = useKeywordPage(keywordQuery, !isInitialLoad);
+  } = keywordTable.filters;
   const {
     rows: keywords,
     refresh: refreshAffectedKeywords,
     view: keywordView,
     viewKey: keywordViewKey,
+    scope: keywordScope,
+    selectedKeywords,
+    visibleSelection,
+    clearSelection,
+    captureSelection,
+    deleteKeywords,
+    selectForContext,
+    onSelectRow: onSelectKeywordRow,
+    sort: onSortHeader,
+    setRankMin: setRankMinValue,
+    setRankMax: setRankMaxValue,
   } = keywordTable;
   const associatedKeywordCount = keywordView?.associatedCount ?? 0;
   const failedKeywordCount = keywordView?.failedCount ?? 0;
   const keywordTotalCount = keywordView?.totalCount ?? 0;
   const keywordTotalPages = keywordView?.totalPages ?? 1;
-  const {
-    selectedKeywords,
-    setSelectedKeywords,
-    setSelectionAnchor,
-    onSelectRow: onSelectKeywordRow,
-  } = useSelection({
-    keywords,
-    viewKey: keywordViewKey,
-  });
   const {
     authModalOpen,
     authStatus,
@@ -553,34 +440,10 @@ export function App() {
     toggleAddCandidateSelection,
     removeSelectedCandidates,
   } = useAddAppSearch();
-  const researchApps = apps.filter((app) => app.kind === "research");
-  const ownedApps = apps.filter((app) => app.kind === "owned");
-  const existingOwnedAppIds = useMemo(
-    () => new Set(ownedApps.map((app) => app.id)),
-    [ownedApps]
-  );
   const emptyStateText =
     associatedKeywordCount === 0
       ? "No keywords yet for this app."
       : "No keywords match the current search/filters.";
-  const hasAnyAddedNonDefaultApp = useMemo(
-    () => apps.some((app) => app.id !== DEFAULT_RESEARCH_APP_ID),
-    [apps]
-  );
-  const hasAnyAddedKeyword = useMemo(
-    () => apps.some((app) => Boolean(app.lastKeywordAddedAt)),
-    [apps]
-  );
-  const loadApps = useCallback(async (): Promise<AppItem[]> => {
-    const requestId = ++appsRequestId.current;
-    const cached = await apiGet<AppItem[]>("/api/apps");
-    const latest = latestAppsResult.current;
-    if (latest && requestId < latest.requestId) return latest.list;
-    const list = latest ? mergeAppMetadata(cached, latest.list) : cached;
-    latestAppsResult.current = { requestId, list };
-    setApps(list);
-    return list;
-  }, []);
 
   const keywordActions = useKeywordActions({
     requestReauthentication: requestKeywordReauthentication,
@@ -651,52 +514,6 @@ export function App() {
     [loadDashboardSettings]
   );
 
-  useEffect(() => {
-    let active = true;
-    const startingSelection = appSelectionVersion.current;
-    void (async () => {
-      try {
-        const list = await loadApps();
-        if (!active || appSelectionVersion.current !== startingSelection) return;
-        setSelectedAppId((current) => {
-          if (list.some((app) => app.id === current)) return current;
-          if (current === DEFAULT_RESEARCH_APP_ID) {
-            return list.find((app) => app.kind === "research")?.id ?? current;
-          }
-          return DEFAULT_RESEARCH_APP_ID;
-        });
-      } catch (error) {
-        if (active) setErrorText(toActionableErrorMessage(error, "Failed to load dashboard"));
-      } finally {
-        if (active) setIsInitialLoad(false);
-      }
-    })();
-    return () => { active = false; };
-  }, [loadApps]);
-
-  const hasOwnedApps = apps.some((app) => app.kind === "owned" && app.instanceId);
-  useEffect(() => {
-    if (isInitialLoad || !hasOwnedApps) return;
-    const controller = new AbortController();
-    void apiGet<AppMetadata[]>("/api/apps/metadata", controller.signal)
-      .then((updates) => {
-        const latest = latestAppsResult.current;
-        if (controller.signal.aborted || !latest || updates.length === 0) return;
-        const list = mergeAppMetadata(latest.list, updates);
-        latestAppsResult.current = { ...latest, list };
-        setApps(list);
-      })
-      .catch(() => {
-        // Cached apps remain available if background metadata hydration fails.
-      });
-    return () => controller.abort();
-  }, [isInitialLoad, hasOwnedApps]);
-
-  useLayoutEffect(() => {
-    if (selectedAppIdRef.current !== selectedAppId) appSelectionVersion.current += 1;
-    selectedAppIdRef.current = selectedAppId;
-  }, [selectedAppId]);
-
   useLayoutEffect(() => {
     setKeywordActionMenu(null);
     setDeleteConfirmMenu((current) => current?.kind === "keywords" ? null : current);
@@ -705,14 +522,6 @@ export function App() {
   useEffect(() => {
     document.title = `ASO Dashboard - ${selectedAppName}`;
   }, [selectedAppName]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(SELECTED_APP_STORAGE_KEY, selectedAppId);
-    } catch {
-      // no-op
-    }
-  }, [selectedAppId]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -825,7 +634,9 @@ export function App() {
   useLayoutEffect(() => {
     closeTopApps();
     closePositionHistory();
-  }, [selectedAppId, closeTopApps, closePositionHistory]);
+    setAppActionMenu(null);
+    setDeleteConfirmMenu(null);
+  }, [selectedAppId, selectedAppInstanceId, closeTopApps, closePositionHistory]);
 
   useEffect(() => {
     if (!topAppsKeyword && !positionHistoryKeyword) return;
@@ -856,21 +667,12 @@ export function App() {
     }
   }, []);
 
-  const selectSidebarApp = useCallback((appId: string) => {
-    if (selectedAppId === appId) return;
-    setAppActionMenu(null);
-    setDeleteConfirmMenu(null);
-    setSelectedAppId(appId);
-    setSelectedKeywords(new Set());
-    setSelectionAnchor(null);
-  }, [selectedAppId, setSelectionAnchor]);
-
   const onSidebarAppClickCapture = useCallback(
     (event: React.MouseEvent<HTMLElement>, appId: string) => {
       if (isSidebarSelectionControlTarget(event.target)) return;
-      selectSidebarApp(appId);
+      selectApp(appId);
     },
-    [selectSidebarApp]
+    [selectApp]
   );
 
   const onSelectRow = (
@@ -885,21 +687,14 @@ export function App() {
   };
 
   const deleteKeywordsFromApp = useCallback(
-    async (appId: string, selection: KeywordMutationSelection, instanceId?: string) => {
+    async (target: KeywordSelectionTarget) => {
       try {
-        const { keywords: selected, associationIds } = selection;
+        const count = target.keywords.length;
         setErrorText("");
         setSuccessText("");
-        setLoadingText(`Deleting ${selected.length} keyword${selected.length === 1 ? "" : "s"}...`);
-        const { removedCount, skippedCount } = await apiWrite<{ removedCount: number; skippedCount?: number }>("DELETE", "/api/aso/keywords", {
-          appId,
-          instanceId,
-          keywords: selected,
-          associationIds,
-          country: DEFAULT_ASO_COUNTRY,
-        });
+        setLoadingText(`Deleting ${count} keyword${count === 1 ? "" : "s"}...`);
+        const { removedCount, skippedCount } = await deleteKeywords(target);
         setSuccessText(`Deleted ${removedCount} keyword${removedCount === 1 ? "" : "s"}.${keywordSkipMessage(skippedCount)}`);
-        await refreshAffectedKeywords({ appId, instanceId, country: DEFAULT_ASO_COUNTRY });
         await loadApps();
       } catch (error) {
         setErrorText(toActionableErrorMessage(error, "Failed to delete keywords"));
@@ -907,50 +702,27 @@ export function App() {
         setLoadingText("");
       }
     },
-    [loadApps, refreshAffectedKeywords]
+    [loadApps, deleteKeywords]
   );
 
   const onContextDelete = useCallback(
     async (selected: string[]) => {
+      const target = captureSelection(selected);
       const label = formatKeywordDeleteLabel(selected);
       if (!window.confirm(`Delete ${label} from ${selectedAppName}?`)) return;
-      await deleteKeywordsFromApp(selectedAppId, getKeywordMutationSelection(keywords, selected), selectedAppInstanceId);
+      await deleteKeywordsFromApp(target);
     },
-    [deleteKeywordsFromApp, keywords, selectedAppId, selectedAppInstanceId, selectedAppName]
+    [deleteKeywordsFromApp, captureSelection, selectedAppName]
   );
 
-  const onToggleKeywordFavorite = useCallback(
-    async (rowKeyword: string, nextIsFavorite: boolean, associationId?: string) => {
-      const target = { appId: selectedAppId, instanceId: selectedAppInstanceId, country: DEFAULT_ASO_COUNTRY };
-      const key = keywordRecordKey(target, rowKeyword, associationId);
-      setErrorText("");
-      setFavoriteMutationKeywords((prev) => new Set(prev).add(key));
-      try {
-        await apiWrite("POST", "/api/aso/keywords/favorite", {
-          ...target,
-          keyword: rowKeyword,
-          associationId,
-          isFavorite: nextIsFavorite,
-        });
-        await refreshAffectedKeywords(target, {
-          keyword: rowKeyword,
-          associationId,
-          changes: { isFavorite: nextIsFavorite },
-        });
-      } catch (error) {
-        setErrorText(
-          toActionableErrorMessage(error, "Failed to update keyword favorite status")
-        );
-      } finally {
-        setFavoriteMutationKeywords((prev) => {
-          const next = new Set(prev);
-          next.delete(key);
-          return next;
-        });
-      }
-    },
-    [refreshAffectedKeywords, selectedAppId, selectedAppInstanceId]
-  );
+  const onToggleKeywordFavorite = async (target: KeywordRowTarget, isFavorite: boolean) => {
+    setErrorText("");
+    try {
+      await keywordTable.saveFavorite(target, isFavorite);
+    } catch (error) {
+      setErrorText(toActionableErrorMessage(error, "Failed to update keyword favorite status"));
+    }
+  };
 
   const deleteSidebarApp = useCallback(
     async (appId: string, appName: string, instanceId?: string) => {
@@ -958,20 +730,11 @@ export function App() {
         setErrorText("");
         setSuccessText("");
         setLoadingText(`Deleting "${appName}"...`);
-        await apiWrite("DELETE", "/api/apps", { appId, instanceId });
+        await deleteApp(appId, instanceId);
         setAppActionMenu((current) =>
           current?.appId === appId && current.instanceId === instanceId ? null : current
         );
 
-        const list = await loadApps();
-        setSelectedAppId((current) => {
-          if (current !== appId || list.some((app) => app.id === appId)) return current;
-          const fallback =
-            list.find((app) => app.id === DEFAULT_RESEARCH_APP_ID) ??
-            list.find((app) => app.kind === "research") ??
-            list[0];
-          return fallback?.id ?? DEFAULT_RESEARCH_APP_ID;
-        });
         setSuccessText(`Deleted "${appName}".`);
       } catch (error) {
         setErrorText(toActionableErrorMessage(error, "Failed to delete app"));
@@ -979,7 +742,7 @@ export function App() {
         setLoadingText("");
       }
     },
-    [loadApps]
+    [deleteApp]
   );
 
   const onSidebarAppContextMenuOpen = useCallback(
@@ -1033,14 +796,9 @@ export function App() {
       if (element.isContentEditable) return true;
       return element.closest("[contenteditable='true']") != null;
     };
-    const getVisibleSelectedKeywords = (): string[] =>
-      keywords
-        .map((row) => row.keyword)
-        .filter((keyword) => selectedKeywords.has(keyword));
-
     const onCopy = (event: ClipboardEvent) => {
       if (isEditableTarget(event.target)) return;
-      const selected = getVisibleSelectedKeywords();
+      const selected = visibleSelection;
       if (selected.length === 0) return;
       const payload = selected.join(",");
       event.preventDefault();
@@ -1080,7 +838,7 @@ export function App() {
         event.keyCode === 46 ||
         event.keyCode === 8;
       if (!isDeleteKey) return;
-      const selected = getVisibleSelectedKeywords();
+      const selected = visibleSelection;
       if (selected.length === 0) return;
       if (isEditableTarget(event.target)) {
         const active = event.target as HTMLInputElement | HTMLTextAreaElement;
@@ -1106,28 +864,14 @@ export function App() {
       document.removeEventListener("paste", onPaste);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [keywords, notesEditor, onContextCopy, onContextDelete, selectedKeywords]);
-
-  const getContextSelection = useCallback(
-    (rowKeyword: string): string[] => {
-      if (selectedKeywords.has(rowKeyword) && selectedKeywords.size > 0) {
-        return keywords
-          .map((row) => row.keyword)
-          .filter((keyword) => selectedKeywords.has(keyword));
-      }
-      return [rowKeyword];
-    },
-    [keywords, selectedKeywords]
-  );
+  }, [notesEditor, onContextCopy, onContextDelete, visibleSelection]);
 
   const onContextMenuOpen = useCallback(
     (event: React.MouseEvent<HTMLTableRowElement>, rowKeyword: string) => {
       event.preventDefault();
       event.stopPropagation();
 
-      const selected = getContextSelection(rowKeyword);
-      setSelectedKeywords(new Set(selected));
-      setSelectionAnchor(rowKeyword);
+      const selected = selectForContext(rowKeyword);
       setOpenFilterMenu(null);
       setAppActionMenu(null);
       setDeleteConfirmMenu(null);
@@ -1142,27 +886,26 @@ export function App() {
         x,
         y,
         keywords: selected,
-        scope: { appId: selectedAppId, instanceId: selectedAppInstanceId, country: DEFAULT_ASO_COUNTRY },
         appName: selectedAppName,
-        mutationSelection: getKeywordMutationSelection(keywords, selected),
+        target: captureSelection(selected),
       });
     },
-    [getContextSelection, keywords, selectedAppId, selectedAppInstanceId, selectedAppName]
+    [selectForContext, captureSelection, selectedAppName]
   );
 
   const onContextAction = (action: "force-refresh" | "copy" | "delete") => {
     if (!keywordActionMenu) return;
-    const { scope, mutationSelection, appName, keywords: selected } = keywordActionMenu;
+    const { target, appName, keywords: selected } = keywordActionMenu;
     setKeywordActionMenu(null);
     if (action === "force-refresh") {
-      if (mutationSelection.keywords.length === 0 || keywordActions.forceRefreshBusy) return;
+      if (target.keywords.length === 0 || keywordActions.forceRefreshBusy) return;
       if (isKeywordMutationBlockedByStartupReauth) {
         setErrorText("Finish Apple reauthentication before refreshing keywords.");
         return;
       }
       void keywordActions.submit({
         kind: "force-refresh",
-        target: { ...scope, ...mutationSelection },
+        target,
       });
       return;
     }
@@ -1180,11 +923,9 @@ export function App() {
       kind: "keywords",
       x,
       y,
-      appId: scope.appId,
-      instanceId: scope.instanceId,
       appName,
       keywords: selected,
-      mutationSelection,
+      target,
     });
   };
 
@@ -1212,7 +953,7 @@ export function App() {
     const pendingDelete = deleteConfirmMenu;
     setDeleteConfirmMenu(null);
     if (pendingDelete.kind === "keywords") {
-      void deleteKeywordsFromApp(pendingDelete.appId, pendingDelete.mutationSelection, pendingDelete.instanceId);
+      void deleteKeywordsFromApp(pendingDelete.target);
       return;
     }
     void deleteSidebarApp(pendingDelete.appId, pendingDelete.appName, pendingDelete.instanceId);
@@ -1249,9 +990,7 @@ export function App() {
     void keywordActions.submit({
       kind: "add",
       target: {
-        appId: selectedAppId,
-        instanceId: selectedAppInstanceId,
-        country: DEFAULT_ASO_COUNTRY,
+        ...keywordScope,
         keywords: kwsToAdd,
         inputKeywords: normalizedKeywords,
       },
@@ -1263,9 +1002,7 @@ export function App() {
     void keywordActions.submit({
       kind: "retry",
       target: {
-        appId: selectedAppId,
-        instanceId: selectedAppInstanceId,
-        country: DEFAULT_ASO_COUNTRY,
+        ...keywordScope,
         failedCount: failedKeywordCount,
       },
     });
@@ -1278,7 +1015,6 @@ export function App() {
       return;
     }
 
-    const selectionAtSubmit = appSelectionVersion.current;
     try {
       setErrorText("");
       setSuccessText("");
@@ -1286,51 +1022,11 @@ export function App() {
       setLoadingText(
         `Adding ${selectedAddCandidateList.length} item${selectedAddCandidateList.length === 1 ? "" : "s"}...`
       );
-      const addedIds: string[] = [];
-      const succeededKeys: string[] = [];
-      const failedErrors: unknown[] = [];
-
-      for (const candidate of selectedAddCandidateList) {
-        try {
-          if (candidate.type === "app") {
-            const appId = (candidate.appId ?? "").trim();
-            if (!/^\d+$/.test(appId)) {
-              throw new Error("App ID must be numeric.");
-            }
-            const added = await apiWrite<AddedAppPayload>("POST", "/api/apps", {
-              type: "app",
-              appId,
-            });
-            addedIds.push(added.id);
-            succeededKeys.push(candidate.key);
-            continue;
-          }
-
-          const name = (candidate.name ?? "").trim();
-          if (!name) {
-            throw new Error("Research name is required.");
-          }
-          const added = await apiWrite<AddedAppPayload>("POST", "/api/apps", {
-            type: "research",
-            name,
-          });
-          addedIds.push(added.id);
-          succeededKeys.push(candidate.key);
-        } catch (error) {
-          failedErrors.push(error);
-        }
-      }
-
-      const list = await loadApps();
-      const selectedAddedId = [...addedIds].reverse().find((id) =>
-        list.some((app) => app.id === id)
-      );
-      if (selectedAddedId && appSelectionVersion.current === selectionAtSubmit) {
-        setSelectedAppId(selectedAddedId);
-      }
+      const { succeededKeys, failedErrors } = await addApps(selectedAddCandidateList);
+      const addedCount = succeededKeys.length;
 
       if (failedErrors.length === 0) {
-        setSuccessText(`Added ${addedIds.length} item${addedIds.length === 1 ? "" : "s"}.`);
+        setSuccessText(`Added ${addedCount} item${addedCount === 1 ? "" : "s"}.`);
         closeAddAppPopover();
       } else {
         removeSelectedCandidates(succeededKeys);
@@ -1338,9 +1034,9 @@ export function App() {
           failedErrors[0],
           "Failed to add selected items"
         );
-        if (addedIds.length > 0) {
+        if (addedCount > 0) {
           setErrorText(
-            `Added ${addedIds.length} item${addedIds.length === 1 ? "" : "s"}, ${failedErrors.length} failed. ${failureText}`
+            `Added ${addedCount} item${addedCount === 1 ? "" : "s"}, ${failedErrors.length} failed. ${failureText}`
           );
         } else {
           setErrorText(failureText);
@@ -1407,15 +1103,6 @@ export function App() {
     }
   };
 
-  const onSortHeader = (key: SortKey) => {
-    if (sortBy === key) {
-      setSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
-      return;
-    }
-    setSortBy(key);
-    setSortDir(DEFAULT_SORT_DIRECTION_BY_KEY[key]);
-  };
-
   const renderSortLabel = (key: SortKey) => {
     const isActive = sortBy === key;
     return (
@@ -1423,16 +1110,6 @@ export function App() {
         <span>{SORT_LABEL_BY_KEY[key]}</span>
       </span>
     );
-  };
-
-  const setRankMinValue = (value: number) => {
-    setMinRank(value);
-    if (value > maxRank) setMaxRank(value);
-  };
-
-  const setRankMaxValue = (value: number) => {
-    setMaxRank(value);
-    if (value < minRank) setMinRank(value);
   };
 
   const formatRankValue = (value: number) =>
@@ -1786,17 +1463,6 @@ export function App() {
   const retryFailedButtonLabel = keywordActions.retryRunning
     ? "Refreshing failed keywords"
     : `Refresh failed keywords (${failedKeywordCount})`;
-  const hasRankFiltersApplied =
-    showRankingColumns &&
-    (minRank !== DEFAULT_MIN_RANK || maxRank !== DEFAULT_MAX_RANK);
-  const hasFilters =
-    keywordFilter.trim() !== "" ||
-    keywordSearch !== "" ||
-    maxDifficulty !== DEFAULT_MAX_DIFFICULTY ||
-    minPopularity !== DEFAULT_MIN_POPULARITY ||
-    brandFilter !== DEFAULT_BRAND_FILTER ||
-    favoriteFilter !== DEFAULT_FAVORITE_FILTER ||
-    hasRankFiltersApplied;
   const keywordCountLabelValue = keywordTotalCount;
   const showKeywordPagination = keywordTotalPages > 1;
   const keywordPageLabel = keywordView?.page ?? 1;
@@ -1979,7 +1645,7 @@ export function App() {
                   onKeyDown={(event) => {
                     if (event.key !== "Enter" && event.key !== " ") return;
                     event.preventDefault();
-                    selectSidebarApp(app.id);
+                    selectApp(app.id);
                   }}
                 >
                   {iconUrl ? (
@@ -2142,19 +1808,11 @@ export function App() {
           </div>
           <Button
             id="reset-filters"
-            className={hasFilters ? "" : "hidden"}
+            className={keywordTable.hasFilters ? "" : "hidden"}
             variant="outline"
             size="sm"
             type="button"
-            onClick={() => {
-              clearKeywordFilter();
-              setMaxDifficulty(DEFAULT_MAX_DIFFICULTY);
-              setMinPopularity(DEFAULT_MIN_POPULARITY);
-              setBrandFilter(DEFAULT_BRAND_FILTER);
-              setFavoriteFilter(DEFAULT_FAVORITE_FILTER);
-              setMinRank(DEFAULT_MIN_RANK);
-              setMaxRank(DEFAULT_MAX_RANK);
-            }}
+            onClick={keywordTable.resetFilters}
           >
             Reset filters
           </Button>
@@ -2165,10 +1823,7 @@ export function App() {
             variant="outline"
             size="sm"
             type="button"
-            onClick={() => {
-              setSelectedKeywords(new Set());
-              setSelectionAnchor(null);
-            }}
+            onClick={clearSelection}
           >
             Clear selection ({selectedKeywords.size})
           </Button>
@@ -2455,10 +2110,14 @@ export function App() {
                           className={`favorite-heart-button ${row.isFavorite ? "is-favorite" : ""}`}
                           aria-label={`${row.isFavorite ? "Unfavorite" : "Favorite"} keyword ${row.keyword}`}
                           aria-pressed={row.isFavorite}
-                          disabled={favoriteMutationKeywords.has(keywordRecordKey(keywordQuery, row.normalizedKeyword, row.associationId))}
+                          disabled={keywordTable.favoriteSaves.has(keywordRecordKey(keywordScope, row.normalizedKeyword, row.associationId))}
                           onClick={(event) => {
                             event.stopPropagation();
-                            void onToggleKeywordFavorite(row.normalizedKeyword, !row.isFavorite, row.associationId);
+                            void onToggleKeywordFavorite({
+                              ...keywordScope,
+                              keyword: row.normalizedKeyword,
+                              associationId: row.associationId,
+                            }, !row.isFavorite);
                           }}
                         >
                           <HeartIcon filled={row.isFavorite} />
@@ -2479,10 +2138,8 @@ export function App() {
                           onClick={(event) => {
                             event.stopPropagation();
                             setNotesEditor({
-                              appId: selectedAppId,
-                              instanceId: selectedAppInstanceId,
+                              ...keywordScope,
                               associationId: row.associationId,
-                              country: DEFAULT_ASO_COUNTRY,
                               appName: selectedApp?.name ?? selectedAppId,
                               keyword: row.keyword,
                               normalizedKeyword: row.normalizedKeyword,
@@ -2512,16 +2169,9 @@ export function App() {
       {notesEditor ? (
         <KeywordNotesDialog
           target={notesEditor}
-          onClose={() => setNotesEditor(null)}
+          onClose={() => setNotesEditor((current) => current === notesEditor ? null : current)}
           key={keywordRecordKey(notesEditor, notesEditor.normalizedKeyword, notesEditor.associationId)}
-          onSaved={(notes) => {
-            void refreshAffectedKeywords(notesEditor, {
-              keyword: notesEditor.normalizedKeyword,
-              associationId: notesEditor.associationId,
-              changes: { notes },
-            });
-            setNotesEditor((current) => current === notesEditor ? null : current);
-          }}
+          onSave={keywordTable.saveNotes}
         />
       ) : null}
       {keywordActionMenu ? (

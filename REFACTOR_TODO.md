@@ -8,12 +8,12 @@ Start with **Add Keywords and Refresh failed keywords**. A temporary test held a
 
 | ID | Status | Work | Depends on | Done when |
 | --- | --- | --- | --- | --- |
-| 01 | Open | Capture the overlapping-action regression | — | A deferred-response test fails on the current code for the missing progress message. |
-| 02 | Open | Give Add and Retry one action lifecycle | 01 | Each action owns its progress and original target. Sign-in resumes it once, and the overlap test passes. |
-| 03 | Open | Move Force Refresh onto that lifecycle | 02 | One lifecycle handles all three keyword actions. Duplicate submissions stay guarded through sign-in and resume. |
-| 04 | Open | Give background refresh and its controls one owner | 03 | Startup and manual refresh share one run state. Start, stop, and sign-in recovery act on the intended run. |
-| 05 | Open | Group the keyword table and its local edits | 02 | The table owns its active view and selection. Notes, favorites, and delete refresh the affected view through one path. |
-| 06 | Open | Consolidate sidebar data and app selection | — | One owner loads and merges app data, and delayed responses respect the user's selected app. |
+| 01 | Done | Capture the overlapping-action regression | — | A deferred-response test fails on the current code for the missing progress message. |
+| 02 | Done | Give Add and Retry one action lifecycle | 01 | Each action owns its progress and original target. Sign-in resumes it once, and the overlap test passes. |
+| 03 | Done | Move Force Refresh onto that lifecycle | 02 | One lifecycle handles all three keyword actions. Duplicate submissions stay guarded through sign-in and resume. |
+| 04 | Done | Give background refresh and its controls one owner | 03 | Startup and manual refresh share one run state. Start, stop, and sign-in recovery act on the intended run. |
+| 05 | Done | Group the keyword table and its local edits | 02 | The table owns its active view and selection. Notes, favorites, and delete refresh the affected view through one path. |
+| 06 | Done | Consolidate sidebar data and app selection | — | One owner loads and merges app data, and delayed responses respect the user's selected app. |
 | 07 | Open | Move keyword detail dialogs and menu behavior to their features | 05 | Top Apps and Position History own their reads. Shared menu dismissal replaces the repeated listeners where behavior matches. |
 | 08 | Open | Reduce `App` to dashboard composition | 03–07 | The root wires features together through a small set of values and callbacks. Feature-specific state and markup live together. |
 | 09 | Open | Pull keyword workflows out of HTTP handlers | — | Retry, Force Refresh, and Add can be exercised with typed inputs and results, including auth and partial failures. |

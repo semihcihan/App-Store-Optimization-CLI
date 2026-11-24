@@ -398,6 +398,57 @@ describe("dashboard app interactions", () => {
     ).toHaveClass("onboarding-highlight");
   });
 
+  it.each([false, true])("keeps partial adds and respects an app switch away and back (%s)", async (switchAwayAndBack) => {
+    const research = { id: DEFAULT_RESEARCH_APP_ID, name: "Research" };
+    const existing = { id: "111", name: "Existing App" };
+    const added = { id: "123", name: "New App" };
+    const add = deferredResponse();
+    const submissions = jest.fn();
+    const fallbackFetch = buildFetchMock({
+      initialApps: [research, existing],
+      afterAddApps: [research, existing, added],
+      keywordsByAppId: {
+        [research.id]: [{ keyword: "research-row" }],
+        [existing.id]: [{ keyword: "existing-row" }],
+        [added.id]: [{ keyword: "added-row" }],
+      },
+      appSearchByTerm: { "123": { appDocs: [{ appId: added.id, name: added.name }] } },
+    });
+    global.fetch = (async (input, init) => {
+      if (String(input) !== "/api/apps" || init?.method !== "POST") return fallbackFetch(input, init);
+      const body = JSON.parse(String(init.body));
+      submissions(body);
+      return body.type === "app" ? add.response : jsonResponse(503, { success: false, error: "Research add failed" });
+    }) satisfies typeof fetch;
+
+    render(<App />);
+    await screen.findByText("research-row");
+    fireEvent.click(screen.getByRole("button", { name: "Add app" }));
+    const dialog = screen.getByRole("dialog", { name: "Add app" });
+    fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "123" } });
+    fireEvent.click(await within(dialog).findByRole("button", { name: /New App/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /Research: 123/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add Selected (2)" }));
+    await waitFor(() => expect(submissions).toHaveBeenCalledWith({ type: "app", appId: added.id }));
+
+    if (switchAwayAndBack) {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+      fireEvent.click(screen.getByRole("tab", { name: /Existing App/ }));
+      await screen.findByText("existing-row");
+      fireEvent.click(screen.getByRole("tab", { name: "Research" }));
+      await screen.findByText("research-row");
+    }
+
+    await act(async () => add.finish(jsonResponse(201, { success: true, data: added })));
+    await screen.findByText("Added 1 item, 1 failed. Failed to add selected items");
+    expect(screen.getByRole("tab", { name: /New App/, selected: !switchAwayAndBack })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Research", selected: switchAwayAndBack })).toBeInTheDocument();
+    if (!switchAwayAndBack) {
+      expect(within(dialog).getByRole("button", { name: /Research: 123/ })).toHaveAttribute("aria-pressed", "true");
+      expect(within(dialog).getByRole("button", { name: "Add Selected (1)" })).toBeEnabled();
+    }
+  });
+
   it("retries failed keywords and shows result", async () => {
     let retryBody: any = null;
     const fetchMock = buildFetchMock({
@@ -678,33 +729,44 @@ describe("dashboard app interactions", () => {
     );
   });
 
-  it("sends the selected association and reports the committed delete count", async () => {
+  it("confirms the original association after a keyword poll replaces it", async () => {
     const onDeleteKeywords = jest.fn();
+    const interval = jest.spyOn(window, "setInterval");
+    const rows = [{
+      keyword: "Guided Meditation", normalizedKeyword: "meditation", associationId: "original-row",
+      keywordStatus: "pending", difficultyScore: null, notes: "",
+    }];
     global.fetch = buildFetchMock({
-      initialApps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
-      keywordsByAppId: {
-        [DEFAULT_RESEARCH_APP_ID]: [
-          { keyword: "Guided Meditation", normalizedKeyword: "meditation", associationId: "original-row" },
-        ],
-      },
+      initialApps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research", instanceId: "research-instance" }],
+      keywordsByAppId: { [DEFAULT_RESEARCH_APP_ID]: rows },
       onDeleteKeywords,
       deleteKeywordsResult: { removedCount: 0, skippedCount: 1 },
     }) as typeof fetch;
-    render(<App />);
+    try {
+      render(<App />);
 
-    const keyword = await screen.findByText("Guided Meditation");
-    fireEvent.contextMenu(keyword.closest("tr")!);
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
-    const dialog = await screen.findByRole("dialog", { name: "Delete keywords?" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+      const keyword = await screen.findByText("Guided Meditation");
+      fireEvent.contextMenu(keyword.closest("tr")!);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+      const dialog = await screen.findByRole("dialog", { name: "Delete keywords?" });
+      rows[0] = { ...rows[0], associationId: "replacement-row", notes: "Replacement notes" };
+      const poll = interval.mock.calls.find(([, ms]) => ms === 3000)?.[0];
+      if (typeof poll !== "function") throw new Error("Pending-keyword poll did not start");
+      await act(async () => poll());
+      expect(screen.getByText("Replacement notes")).toBeInTheDocument();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
 
-    await screen.findByText("Deleted 0 keywords. Skipped 1 keyword whose association changed.");
-    expect(onDeleteKeywords).toHaveBeenCalledWith({
-      appId: DEFAULT_RESEARCH_APP_ID,
-      country: "US",
-      keywords: ["meditation"],
-      associationIds: { meditation: "original-row" },
-    });
+      await screen.findByText("Deleted 0 keywords. Skipped 1 keyword whose association changed.");
+      expect(onDeleteKeywords).toHaveBeenCalledWith({
+        appId: DEFAULT_RESEARCH_APP_ID,
+        instanceId: "research-instance",
+        country: "US",
+        keywords: ["meditation"],
+        associationIds: { meditation: "original-row" },
+      });
+    } finally {
+      interval.mockRestore();
+    }
   });
 
   it("deletes an app from sidebar using right-click action", async () => {
@@ -752,6 +814,55 @@ describe("dashboard app interactions", () => {
     await waitFor(() => expect(deleteAppBody).toEqual({ appId: "111" }));
     await screen.findByText('Deleted "Owned App".');
     expect(screen.queryByText("Owned App")).toBeNull();
+  });
+
+  it("discards delayed metadata for an app deleted and added again with the same ID", async () => {
+    const research: AppRow = { id: DEFAULT_RESEARCH_APP_ID, name: "Research", kind: "research" };
+    const owned: AppRow = { id: "111", name: "Original App", instanceId: "original", kind: "owned" };
+    const other: AppRow = { id: "222", name: "Other App", instanceId: "other", kind: "owned" };
+    const replacement = { ...owned, name: "Replacement App", instanceId: "replacement" };
+    const metadata = deferredResponse();
+    const metadataRead = jest.fn(() => metadata.response);
+    let apps = [research, owned, other];
+    const fallbackFetch = buildFetchMock({
+      initialApps: apps,
+      keywordsByAppId: { [owned.id]: [{ keyword: "owned-keyword" }] },
+      appSearchByTerm: { [owned.id]: { appDocs: [{ appId: owned.id, name: replacement.name }] } },
+    });
+    global.fetch = (async (input, init) => {
+      const path = String(input);
+      if (path === "/api/apps/metadata") return metadataRead();
+      if (path !== "/api/apps") return fallbackFetch(input, init);
+      if (init?.method === "DELETE") apps = [research, other];
+      if (init?.method === "POST") apps = [research, other, replacement];
+      if (init?.method === "GET") return jsonResponse(200, { success: true, data: apps });
+      return fallbackFetch(input, init);
+    }) satisfies typeof fetch;
+    localStorage.setItem("aso-dashboard:selected-app-id", owned.id);
+    render(<App />);
+
+    await screen.findByText("owned-keyword");
+    expect(metadataRead).toHaveBeenCalledTimes(1);
+    fireEvent.contextMenu(screen.getByRole("tab", { name: /Original App/, selected: true }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    const confirmation = screen.getByRole("dialog", { name: "Delete app?" });
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Delete" }));
+    await screen.findByText('Deleted "Original App".');
+    expect(screen.getByRole("tab", { name: "Research", selected: true })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add app" }));
+    const dialog = screen.getByRole("dialog", { name: "Add app" });
+    fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: owned.id } });
+    fireEvent.click(await within(dialog).findByRole("button", { name: /Replacement App/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add Selected (1)" }));
+    await screen.findByRole("tab", { name: /Replacement App/, selected: true });
+
+    await act(async () => metadata.finish(jsonResponse(200, {
+      success: true,
+      data: [{ ...owned, name: "Stale Metadata", lastFetchedAt: "2026-04-13T00:00:00Z" }],
+    })));
+    expect(screen.getByRole("tab", { name: /Replacement App/, selected: true })).toBeInTheDocument();
+    expect(screen.queryByText("Stale Metadata")).not.toBeInTheDocument();
   });
 
   it.each([

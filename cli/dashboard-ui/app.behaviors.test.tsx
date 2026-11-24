@@ -477,6 +477,9 @@ describe("dashboard app behaviors", () => {
           ? jsonResponse(503, { success: false, error: "Database busy" })
           : jsonResponse(200, { success: true, data: withAppKinds(apps) }));
       });
+      if (reloadOutcome === "succeeds") {
+        expect(await screen.findByText("owned-term")).toBeInTheDocument();
+      }
       await act(async () => {
         const initialApps = reloadOutcome === "fails" ? apps : [research];
         initialRead.finish(jsonResponse(200, { success: true, data: withAppKinds(initialApps) }));

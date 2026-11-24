@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  apiWrite,
-  toActionableErrorMessage,
-} from "../app-helpers";
+import { toActionableErrorMessage } from "../app-helpers";
+import type { KeywordRowTarget } from "../hooks/use-keyword-table";
 import { Button } from "../ui-react";
 
 export type KeywordNotesTarget = {
@@ -19,13 +17,13 @@ export type KeywordNotesTarget = {
 type KeywordNotesDialogProps = {
   target: KeywordNotesTarget;
   onClose: () => void;
-  onSaved: (notes: string) => void;
+  onSave: (target: KeywordRowTarget, notes: string) => Promise<void>;
 };
 
 export function KeywordNotesDialog({
   target,
   onClose,
-  onSaved,
+  onSave,
 }: KeywordNotesDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -50,15 +48,14 @@ export function KeywordNotesDialog({
     setIsSaving(true);
     setError("");
     try {
-      await apiWrite("PATCH", "/api/aso/keywords/notes", {
+      await onSave({
         appId: target.appId,
         instanceId: target.instanceId,
         associationId: target.associationId,
         country: target.country,
         keyword: target.normalizedKeyword,
-        notes,
-      });
-      onSaved(notes);
+      }, notes);
+      onClose();
     } catch (error) {
       setError(toActionableErrorMessage(error, "Failed to save notes"));
       setIsSaving(false);

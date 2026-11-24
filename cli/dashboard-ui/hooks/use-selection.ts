@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import type React from "react";
 
 type KeywordRow = {
@@ -14,10 +14,12 @@ export function useSelection(params: UseSelectionParams) {
   const [selectedKeywords, setSelectedKeywords] = useState<Set<string>>(new Set());
   const [selectionAnchor, setSelectionAnchor] = useState<string | null>(null);
 
-  useLayoutEffect(() => {
+  const clearSelection = useCallback(() => {
     setSelectedKeywords(new Set());
     setSelectionAnchor(null);
-  }, [params.viewKey]);
+  }, []);
+
+  useLayoutEffect(clearSelection, [clearSelection, params.viewKey]);
 
   useEffect(() => {
     const keep = new Set(params.keywords.map((row) => row.keyword));
@@ -78,11 +80,22 @@ export function useSelection(params: UseSelectionParams) {
     setSelectionAnchor(rowKeyword);
   };
 
+  const visibleSelection = useMemo(() => params.keywords
+    .map((row) => row.keyword)
+    .filter((keyword) => selectedKeywords.has(keyword)), [params.keywords, selectedKeywords]);
+
+  const selectForContext = (keyword: string) => {
+    const selected = selectedKeywords.has(keyword) ? visibleSelection : [keyword];
+    setSelectedKeywords(new Set(selected));
+    setSelectionAnchor(keyword);
+    return selected;
+  };
+
   return {
     selectedKeywords,
-    setSelectedKeywords,
-    selectionAnchor,
-    setSelectionAnchor,
+    visibleSelection,
+    clearSelection,
+    selectForContext,
     onSelectRow,
   };
 }
