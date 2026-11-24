@@ -952,6 +952,7 @@ export async function refreshKeywordOrder(params: {
   appCount: number | null;
   orderedAppIds: string[] | null;
   appDocs: AsoAppDoc[];
+  retryCooldown?: AppleRetryCooldownError;
 }> {
   const country = params.country.toUpperCase();
   const normalizedKeyword = normalizeKeyword(params.keyword);
@@ -989,6 +990,9 @@ export async function refreshKeywordOrder(params: {
     appCount,
     orderedAppIds,
     appDocs,
+    ...(params.throwIfUnavailable && resolved.unresolvedSourceError instanceof AppleRetryCooldownError && {
+      retryCooldown: resolved.unresolvedSourceError,
+    }),
   };
 }
 

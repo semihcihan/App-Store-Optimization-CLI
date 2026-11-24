@@ -55,6 +55,18 @@ const TEST_DB_PATH = path.join(
   `aso-keyword-service-${process.pid}-${Date.now()}.sqlite`
 );
 
+const staleRankedKeyword: Parameters<typeof upsertKeywords>[1][number] = {
+  keyword: "ranked",
+  popularity: 50,
+  difficultyScore: 24,
+  minDifficultyScore: 10,
+  appCount: 150,
+  keywordMatch: "titleExactPhrase",
+  orderedAppIds: ["app-2", "app-1"],
+  orderExpiresAt: "2000-01-01T00:00:00.000Z",
+  popularityExpiresAt: "2099-01-01T00:00:00.000Z",
+};
+
 function createDeferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
   let reject!: (reason?: unknown) => void;
@@ -180,17 +192,7 @@ describe("keyword-pipeline-service", () => {
   });
 
   it("retries a saved rank failure without replacing cached difficulty or result count", async () => {
-    upsertKeywords("US", [{
-      keyword: "ranked",
-      popularity: 50,
-      difficultyScore: 24,
-      minDifficultyScore: 10,
-      appCount: 150,
-      keywordMatch: "titleExactPhrase",
-      orderedAppIds: ["app-2", "app-1"],
-      orderExpiresAt: "2000-01-01T00:00:00.000Z",
-      popularityExpiresAt: "2099-01-01T00:00:00.000Z",
-    }]);
+    upsertKeywords("US", [staleRankedKeyword]);
     createAppKeyword("app-1", "ranked", "US");
     mockLookupAsoCacheLocal.mockResolvedValue({ hits: [], misses: ["ranked"] });
     mockRefreshAsoKeywordOrderLocal
@@ -220,6 +222,76 @@ describe("keyword-pipeline-service", () => {
     expect(listByApp("app-1", "US")[0]?.previousPosition).toBe(2);
     expect(mockFetchKeywordPopularitiesWithFailures).not.toHaveBeenCalled();
     expect(mockEnrichAsoKeywordsLocal).not.toHaveBeenCalled();
+  });
+
+  it("caches partial startup ranks and retries the count after Apple's deadline", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2026-04-13T00:00:00.000Z"));
+    const retryAt = Date.now() + 60_000;
+    const items = [{ keyword: "ranked", popularity: 50 }];
+    const order = {
+      keyword: "ranked",
+      normalizedKeyword: "ranked",
+      orderedAppIds: ["app-1", "app-2"],
+    };
+    upsertKeywords("US", [staleRankedKeyword]);
+    mockLookupAsoCacheLocal.mockResolvedValue({ hits: [], misses: ["ranked"] });
+    mockRefreshAsoKeywordOrderLocal
+      .mockResolvedValueOnce({ ...order, appCount: null, retryCooldown: new AppleRetryCooldownError(429, retryAt) })
+      .mockResolvedValueOnce({ ...order, appCount: 165 });
+
+    const deferred = await keywordPipelineService.refreshStartup("US", items);
+    expect(deferred.items).toEqual([]);
+    expect(deferred.failedKeywords).toEqual([
+      expect.objectContaining({ keyword: "ranked", stage: "order", statusCode: 429, retryAt }),
+    ]);
+    expect(getKeyword("US", "ranked")).toMatchObject({
+      appCount: 150,
+      orderedAppIds: order.orderedAppIds,
+      orderExpiresAt: staleRankedKeyword.orderExpiresAt,
+    });
+    expect(listKeywordFailures("US")).toEqual([]);
+
+    jest.setSystemTime(retryAt);
+    const retried = await keywordPipelineService.refreshStartup("US", items);
+    expect(retried.failedKeywords).toEqual([]);
+    expect(retried.items).toEqual([expect.objectContaining({ ...order, appCount: 165 })]);
+    expect(Date.parse(getKeyword("US", "ranked")!.orderExpiresAt)).toBeGreaterThan(retryAt);
+    expect(mockRefreshAsoKeywordOrderLocal).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a newer manual refresh when an in-flight startup rank request fails", async () => {
+    upsertKeywords("US", [staleRankedKeyword]);
+    createAppKeyword("app-1", "ranked", "US");
+    mockLookupAsoCacheLocal.mockResolvedValue({ hits: [], misses: ["ranked"] });
+    const started = createDeferred();
+    const background = createDeferred<Awaited<ReturnType<typeof refreshAsoKeywordOrderLocal>>>();
+    const manualOrder = {
+      keyword: "ranked",
+      normalizedKeyword: "ranked",
+      appCount: 165,
+      orderedAppIds: ["app-1", "app-2"],
+    };
+    mockRefreshAsoKeywordOrderLocal
+      .mockImplementationOnce(() => {
+        started.resolve();
+        return background.promise;
+      })
+      .mockResolvedValueOnce(manualOrder);
+
+    const pending = keywordPipelineService.refreshStartup("US", [{ keyword: "ranked", popularity: 50 }]);
+    await started.promise;
+    await expect(keywordPipelineService.refreshOrder("US", ["ranked"])).resolves.toEqual([
+      expect.objectContaining(manualOrder),
+    ]);
+    background.reject(Object.assign(new Error("Unavailable"), { statusCode: 503 }));
+
+    await expect(pending).resolves.toMatchObject({
+      items: [expect.objectContaining(manualOrder)],
+      failedKeywords: [],
+    });
+    expect(listKeywordFailuresForApp("app-1", "US")).toEqual([]);
+    expect(getKeyword("US", "ranked")).toMatchObject(manualOrder);
   });
 
   it("updates previous positions from old order before order-only refresh upsert", async () => {

@@ -14,6 +14,7 @@ import {
 } from "../../db/app-keyword-position-history";
 import { getDb } from "../../db/store";
 import { getMetadataValue, setMetadataValue } from "../../db/metadata";
+import type { StoredAsoKeyword } from "../../db/types";
 import { isCompleteStoredAsoKeyword } from "../../shared/aso-keyword-validity";
 import {
   computeOrderExpiryIso,
@@ -21,7 +22,10 @@ import {
   normalizeKeyword,
 } from "../../shared/aso-keyword-utils";
 import type { KeywordMatchType } from "../../shared/aso-keyword-match";
-import type { FailedKeyword } from "../../shared/aso-keyword-types";
+import {
+  getKeywordCooldownDeadline,
+  type FailedKeyword,
+} from "../../shared/aso-keyword-types";
 
 const POSITION_HISTORY_RETENTION_DAYS = 90;
 const POSITION_HISTORY_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -43,6 +47,17 @@ type KeywordWriteItem = {
   positionCapturedAt?: string;
   orderExpiresAt?: string;
   popularityExpiresAt?: string;
+};
+
+export type BackgroundOrderOutcome = {
+  keyword: string;
+  previousOrderExpiresAt: string;
+  order?: {
+    appCount: number | null;
+    orderedAppIds: string[] | null;
+    capturedAt: string;
+  };
+  failure?: FailedKeyword;
 };
 
 type CompetitorAppDoc = {
@@ -208,6 +223,53 @@ export class KeywordWriteRepository {
         requestId: failure.requestId,
       }))
     );
+  }
+
+  commitBackgroundOrders(country: string, outcomes: BackgroundOrderOutcome[]): {
+    items: StoredAsoKeyword[];
+    failedKeywords: FailedKeyword[];
+  } {
+    return getDb().transaction(() => {
+      const existingByKeyword = new Map(
+        getKeywords(country, outcomes.map(({ keyword }) => keyword))
+          .map((item) => [item.normalizedKeyword, item])
+      );
+      const writes: KeywordWriteItem[] = [];
+      const completed: string[] = [];
+      const superseded: string[] = [];
+      const failedKeywords: FailedKeyword[] = [];
+      const terminalFailures: FailedKeyword[] = [];
+      for (const { keyword, previousOrderExpiresAt, order, failure } of outcomes) {
+        const existing = existingByKeyword.get(keyword);
+        if (!isCompleteStoredAsoKeyword(existing)) continue;
+        // A refresh that committed a newer order while the request was in flight wins.
+        if (existing.orderExpiresAt !== previousOrderExpiresAt) {
+          superseded.push(keyword);
+          continue;
+        }
+
+        if (failure) {
+          failedKeywords.push(failure);
+          if (getKeywordCooldownDeadline(failure) === null) terminalFailures.push(failure);
+        } else {
+          completed.push(keyword);
+        }
+        if (order) {
+          writes.push({
+            ...existing,
+            appCount: order.appCount ?? existing.appCount,
+            orderedAppIds: order.orderedAppIds ?? existing.orderedAppIds,
+            positionCapturedAt: order.capturedAt,
+            updatedAt: order.capturedAt,
+            orderExpiresAt: failure ? existing.orderExpiresAt : undefined,
+          });
+        }
+      }
+      this.upsertKeywordItems(country, writes, { clearOrderFailures: true });
+      this.persistFailures(country, terminalFailures);
+      this.clearFailures(country, completed);
+      return { items: getKeywords(country, [...completed, ...superseded]), failedKeywords };
+    }).immediate();
   }
 
   persistPendingEnrichmentFailures(country: string, failures: FailedKeyword[]): void {

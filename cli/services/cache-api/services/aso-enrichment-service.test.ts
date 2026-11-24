@@ -1006,14 +1006,15 @@ describe("aso-enrichment-service", () => {
     );
   });
 
-  it("keeps usable primary ranks during background refresh when MZSearch cannot supply the count", async () => {
+  it.each([false, true])("keeps primary ranks if MZSearch fails (retry deadline: %s)", async (rateLimited) => {
+    const cooldown = rateLimited ? new AppleRetryCooldownError(429, Date.now() + 60_000) : undefined;
     mockedAsoAppleGet
       .mockResolvedValueOnce({
         data: buildSearchHtmlForIds(["html-1", "html-2"], [], {
           includeNextPage: false,
         }),
       } as never)
-      .mockRejectedValueOnce(new Error("MZSearch unavailable"));
+      .mockRejectedValueOnce(cooldown ?? new Error("MZSearch unavailable"));
 
     const result = await refreshKeywordOrder({
       keyword: "dust remover",
@@ -1023,6 +1024,7 @@ describe("aso-enrichment-service", () => {
 
     expect(result.appCount).toBeNull();
     expect(result.orderedAppIds).toEqual(["html-1", "html-2"]);
+    expect(result.retryCooldown).toBe(cooldown);
     expect(result.appDocs).toEqual([
       expect.objectContaining({ appId: "html-1" }),
       expect.objectContaining({ appId: "html-2" }),

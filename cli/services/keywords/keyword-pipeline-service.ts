@@ -38,6 +38,7 @@ import { getAsoResilienceConfig } from "../../shared/aso-resilience";
 import { writeKeywordData } from "../../db/write-dispatch";
 import { getKeywordCooldownDeadline } from "../../shared/aso-keyword-types";
 import { AllKeywordsFailedError, summarizeFailedKeywords } from "./keyword-failure-summary";
+import type { BackgroundOrderOutcome } from "./keyword-write-repository";
 
 export { AllKeywordsFailedError } from "./keyword-failure-summary";
 
@@ -624,7 +625,7 @@ export class KeywordPipelineService {
   private async collectOrderRefresh(
     country: string,
     keywords: string[],
-    options: RefreshOrderOptions & { reportFailures?: boolean }
+    options: RefreshOrderOptions & KeywordPersistenceOptions & { reportFailures?: boolean }
   ): Promise<Pick<KeywordFetchResult, "items" | "failedKeywords">> {
     if (keywords.length === 0) return { items: [], failedKeywords: [] };
     const normalized = this.normalizeKeywords(keywords);
@@ -636,25 +637,35 @@ export class KeywordPipelineService {
     );
     const refreshed: AsoKeywordItem[] = [];
     const failedKeywords: FailedKeyword[] = [];
+    const backgroundOrders: BackgroundOrderOutcome[] = [];
     const positionCapturedAtByKeyword = new Map<string, string>();
+    const reportFailures = options.reportFailures || options.deferCooldowns;
 
     for (const keyword of normalized) {
       const existing = existingByNormalized.get(keyword);
       if (!isCompleteStoredAsoKeyword(existing)) continue;
+      if (options.deferCooldowns && isStoredKeywordOrderFresh(existing, Date.now())) {
+        refreshed.push(toAsoKeywordItem(existing));
+        continue;
+      }
 
-      let updatedOrder: {
-        keyword: string;
-        normalizedKeyword: string;
-        appCount: number | null;
-        orderedAppIds: string[] | null;
-      } | null = null;
+      let updatedOrder: Awaited<ReturnType<typeof refreshAsoKeywordOrderLocal>>;
       try {
-        updatedOrder = options.reportFailures
+        updatedOrder = reportFailures
           ? await refreshAsoKeywordOrderLocal(country, keyword, { throwIfUnavailable: true })
           : await refreshAsoKeywordOrderLocal(country, keyword);
       } catch (error) {
-        if (options.reportFailures) {
-          failedKeywords.push(toKeywordFailureFromError(keyword, error, "order"));
+        if (reportFailures) {
+          const failure = toKeywordFailureFromError(keyword, error, "order");
+          if (options.deferCooldowns) {
+            backgroundOrders.push({
+              keyword,
+              previousOrderExpiresAt: existing.orderExpiresAt,
+              failure,
+            });
+          } else {
+            failedKeywords.push(failure);
+          }
         }
         logger.debug(
           `[keyword-pipeline] order refresh skipped keyword=${keyword} reason=${String(error)}`
@@ -669,6 +680,21 @@ export class KeywordPipelineService {
         continue;
       }
       const positionCapturedAt = new Date().toISOString();
+      if (options.deferCooldowns) {
+        backgroundOrders.push({
+          keyword,
+          previousOrderExpiresAt: existing.orderExpiresAt,
+          order: {
+            appCount: updatedOrder.appCount,
+            orderedAppIds: updatedOrder.orderedAppIds,
+            capturedAt: positionCapturedAt,
+          },
+          failure: updatedOrder.retryCooldown
+            ? toKeywordFailureFromError(keyword, updatedOrder.retryCooldown, "order")
+            : undefined,
+        });
+        continue;
+      }
       const refreshedItem: AsoKeywordItem = {
         keyword: existing.keyword,
         normalizedKeyword: existing.normalizedKeyword,
@@ -689,6 +715,17 @@ export class KeywordPipelineService {
       };
       refreshed.push(refreshedItem);
       positionCapturedAtByKeyword.set(existing.normalizedKeyword, positionCapturedAt);
+    }
+
+    if (options.deferCooldowns) {
+      if (backgroundOrders.length > 0) {
+        const committed = await writeKeywordData("commitBackgroundOrders", country, backgroundOrders);
+        refreshed.push(
+          ...committed.items.filter(isCompleteStoredAsoKeyword).map(toAsoKeywordItem)
+        );
+        failedKeywords.push(...committed.failedKeywords);
+      }
+      return { items: refreshed, failedKeywords };
     }
 
     if (refreshed.length > 0) {
@@ -841,7 +878,7 @@ export class KeywordPipelineService {
     const [enrichedResult, orderResult] = await Promise.all([
       this.enrichAndPersist(country, pendingItems, options),
       this.collectOrderRefresh(country, orderRefreshKeywords, {
-        reportFailures: options?.deferCooldowns,
+        deferCooldowns: options?.deferCooldowns,
       }),
     ]);
     const highDifficultyFilteredOut: FilteredKeyword[] = [];
@@ -865,16 +902,17 @@ export class KeywordPipelineService {
       ...stageFilteredOut,
       ...highDifficultyFilteredOut,
     ]);
-    const failedKeywords = [
-      ...popularityFailures,
-      ...enrichedResult.failedKeywords,
-      ...orderResult.failedKeywords,
-    ];
-    await writeKeywordData("persistFailures", country, failuresToPersist(failedKeywords, options));
+    const metricFailures = [...popularityFailures, ...enrichedResult.failedKeywords];
+    const failedKeywords = [...metricFailures, ...orderResult.failedKeywords];
+    await writeKeywordData("persistFailures", country, failuresToPersist(metricFailures, options));
+    const committedOrderKeywords = options?.deferCooldowns
+      ? new Set(orderResult.items.map(({ keyword }) => keyword))
+      : undefined;
     await writeKeywordData(
       "clearFailures",
       country,
-      items.map((item) => item.keyword)
+      items.map(({ keyword }) => keyword)
+        .filter((keyword) => !committedOrderKeywords?.has(keyword))
     );
     if (failedKeywords.length > 0) {
       logger.debug(

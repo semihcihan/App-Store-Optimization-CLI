@@ -10,6 +10,7 @@ import type {
   AsoKeywordItem,
   FailedKeyword,
 } from "./aso-types";
+import type { AppleRetryCooldownError } from "../runtime/apple-retry-cooldown";
 
 export async function lookupAsoCacheLocal(
   country: string,
@@ -57,6 +58,7 @@ export async function refreshAsoKeywordOrderLocal(
   appCount: number | null;
   orderedAppIds: string[] | null;
   appDocs?: AsoAppDocItem[];
+  retryCooldown?: AppleRetryCooldownError;
 }> {
   return refreshKeywordOrder({ country, keyword, ...options });
 }
