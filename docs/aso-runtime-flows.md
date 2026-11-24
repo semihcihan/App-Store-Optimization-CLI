@@ -201,10 +201,10 @@ The dashboard server runs one selected force-refresh request at a time. An overl
    - Transient non-auth batch failures get one bounded retry.
    - Exhausted `All keywords failed (...)` batch failures are not retried at startup-manager level.
    - Auth-required failures skip retry and stop remaining startup batches for that run.
-4. Publish the current `runId` and refresh status via `GET /api/aso/refresh-status`, including whether the failure requires Search Ads reauthentication.
-5. Use `POST /api/aso/refresh/start` for a manual refresh or an auth resume. An auth resume with a superseded `resumeRunId` receives `409 REFRESH_CHANGED`.
-6. Submit `{ runId }` via `POST /api/aso/refresh/stop`. A stop for an older run receives `409 REFRESH_CHANGED`. A stop during candidate discovery prevents the first batch from starting. An active batch can finish before the manager marks the run stopped. If that batch requires reauthentication, the run is marked failed so the dashboard can recover it.
-7. If auth is required, the dashboard auto-starts the same reauthentication flow used by add-keyword once; silent session reuse stays invisible, while browser prompt steps/failure states surface through the shared auth modal.
+4. Publish the current `runId` and refresh status via `GET /api/aso/refresh-status`, including whether the failure requires Search Ads reauthentication. The browser uses this same run for the banner and Settings controls. Start and stop supersede status reads that began before the command.
+5. Use `POST /api/aso/refresh/start` for a manual refresh or an auth resume. Manual completion feedback is shown only if the run returned by the manual start completes. An auth resume with a superseded `resumeRunId` receives `409 REFRESH_CHANGED`.
+6. Submit `{ runId }` via `POST /api/aso/refresh/stop`. A stop for an older run receives `409 REFRESH_CHANGED`, and the browser reads the current run again. A stop during candidate discovery prevents the first batch from starting. An active batch can finish before the manager marks the run stopped. If that batch requires reauthentication, the run is marked failed so the dashboard can recover it.
+7. A failed run that needs sign-in starts or joins the reauthentication flow used by keyword actions. The browser attempts one automatic resume for that run after the matching sign-in succeeds. Interactive prompts and sign-in failures appear in the shared auth modal.
 8. While refresh is paused on `requiresReauthentication=true`, dashboard keyword mutations (`Add Keywords`, `Retry Failed`) stay disabled until reauthentication succeeds.
 
 ## Flow E: App Doc Hydration

@@ -25,7 +25,6 @@ type DashboardAuthStatusPayload = {
   pendingPrompt: DashboardPrompt | null;
 };
 
-type AuthFlowContext = "keyword" | "startup-refresh";
 type SignInRequest = {
   operationId: string | null;
   observedOperationIds: Set<string>;
@@ -54,7 +53,6 @@ export function useAuthFlow() {
   const shownPromptId = useRef<string | null>(null);
   const signIn = useRef<SignInRequest | null>(null);
   const lastSucceededOperationId = useRef<string | null>(null);
-  const [authFlowContext, setAuthFlowContext] = useState<AuthFlowContext | null>(null);
   const [authPendingPrompt, setAuthPendingPrompt] =
     useState<DashboardPrompt | null>(null);
   const isSubmittingAuthPrompt =
@@ -75,7 +73,6 @@ export function useAuthFlow() {
       lastSucceededOperationId.current = request.operationId;
       signIn.current = null;
       request.complete(true);
-      setAuthFlowContext(null);
     } else if (superseded || (data.status === "failed" && !data.canPrompt)) {
       signIn.current = null;
       request.complete(false);
@@ -170,7 +167,6 @@ export function useAuthFlow() {
   );
 
   const requestSignIn = useCallback((
-    context: AuthFlowContext,
     join = false,
     operationId?: string
   ): Promise<boolean> => {
@@ -191,7 +187,6 @@ export function useAuthFlow() {
     const request = createSignIn();
     request.operationId = operationId ?? null;
     signIn.current = request;
-    setAuthFlowContext(context);
     if (join) {
       lastSucceededOperationId.current = null;
       setAuthStatus("in_progress");
@@ -206,19 +201,12 @@ export function useAuthFlow() {
     const errorCode = getDashboardApiErrorCode(error);
     if (!isAuthFlowErrorCode(errorCode)) return;
     return requestSignIn(
-      "keyword",
       errorCode === "AUTH_IN_PROGRESS",
       error instanceof DashboardApiError ? error.operationId : undefined
     );
   }, [requestSignIn]);
 
-  const requestStartupRefreshReauthentication = useCallback(() => {
-    void requestSignIn("startup-refresh");
-  }, [requestSignIn]);
-
-  const authModalOpen = authFlowContext !== null && (
-    Boolean(authPendingPrompt) || authStatus === "failed"
-  );
+  const authModalOpen = Boolean(authPendingPrompt) || authStatus === "failed";
 
   return {
     authModalOpen,
@@ -228,11 +216,10 @@ export function useAuthFlow() {
     isSubmittingAuthPrompt,
     authPendingPrompt,
     requestKeywordReauthentication,
-    requestStartupRefreshReauthentication,
+    requestRefreshReauthentication: requestSignIn,
     startReauthentication,
     submitAuthPromptResponse,
     authStatusLabel: authStatus === "failed" ? "Reauthentication failed. Try again." : "",
-    activeAuthContext: authFlowContext,
     canStartReauth:
       authCanPrompt &&
       !isStartingAuth &&

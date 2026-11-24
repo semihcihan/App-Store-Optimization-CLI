@@ -14,7 +14,6 @@ import {
   formatRatingValue,
   formatSignedNumber,
   getBrowserLocale,
-  getDashboardApiErrorCode,
   getChange,
   getIconUrl,
   getNumberDelta,
@@ -31,7 +30,7 @@ import { useFiltersSort, type SortDir, type SortKey } from "./hooks/use-filters-
 import { useSelection } from "./hooks/use-selection";
 import { keywordRecordKey, useKeywordPage, type KeywordScope } from "./hooks/use-keyword-page";
 import { useLatestRead } from "./hooks/use-latest-read";
-import { useStatusPoll } from "./hooks/use-status-poll";
+import { useBackgroundRefresh } from "./hooks/use-background-refresh";
 import { sanitizeKeywords } from "../domain/keywords/policy";
 import { useAuthFlow } from "./hooks/use-auth-flow";
 import { useKeywordActions } from "./hooks/use-keyword-actions";
@@ -214,7 +213,6 @@ const TOP_APPS_DIALOG_LIMIT = 10;
 const SELECTED_APP_STORAGE_KEY = "aso-dashboard:selected-app-id";
 const MOBILE_BREAKPOINT = "(max-width: 980px)";
 const STATUS_MESSAGE_TIMEOUT_MS = 4000;
-const STARTUP_REFRESH_STATUS_POLL_INTERVAL_SECONDS = 10;
 const SIDEBAR_SELECTION_CONTROL_SELECTOR = ".app-id-copy-target, .app-id-copy-icon";
 const KEYWORDS_PAGE_SIZE = 100;
 const POSITION_HISTORY_CHART_WIDTH = 760;
@@ -256,28 +254,6 @@ function areKeywordListsEqual(a: string[], b: string[]) {
   if (a.length !== b.length) return false;
   return a.every((keyword, index) => keyword === b[index]);
 }
-
-type StartupRefreshStatus =
-  | "idle"
-  | "running"
-  | "completed"
-  | "failed"
-  | "stopped";
-
-type StartupRefreshStatusPayload = {
-  status: StartupRefreshStatus;
-  runId: string | null;
-  startedAt: string | null;
-  finishedAt: string | null;
-  lastError: string | null;
-  requiresReauthentication: boolean;
-  stopRequested?: boolean;
-  counters: {
-    eligibleKeywordCount: number;
-    refreshedKeywordCount: number;
-    failedKeywordCount: number;
-  };
-};
 
 type DashboardSettings = {
   includeResearchAppsInKeywordRefresh: boolean;
@@ -416,13 +392,6 @@ export function App() {
     return window.matchMedia(MOBILE_BREAKPOINT).matches;
   });
   const [isInitialLoad, setIsInitialLoad] = useState(true);
-  const [isRestartingStartupRefresh, setIsRestartingStartupRefresh] =
-    useState(false);
-  const [isStoppingStartupRefresh, setIsStoppingStartupRefresh] =
-    useState(false);
-  const [manualRefreshFeedback, setManualRefreshFeedback] = useState<
-    "refreshed" | null
-  >(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [dashboardSettings, setDashboardSettings] = useState<DashboardSettings>(
     DEFAULT_DASHBOARD_SETTINGS
@@ -452,18 +421,12 @@ export function App() {
   const [positionHistoryError, setPositionHistoryError] = useState("");
   const [positionHistoryHoverPoint, setPositionHistoryHoverPoint] =
     useState<PositionHistoryHoverPoint | null>(null);
-  const [startupRefreshState, setStartupRefreshState] =
-    useState<StartupRefreshStatusPayload | null>(null);
   const [displayLocale] = useState(() => getBrowserLocale());
   const addKeywordsInputRef = useRef<HTMLInputElement | null>(null);
   const appsRequestId = useRef(0);
   const latestAppsResult = useRef<{ requestId: number; list: AppItem[] } | null>(null);
   const appSelectionVersion = useRef(0);
   const selectedAppIdRef = useRef(selectedAppId);
-  const startupAppSyncIdRef = useRef<string | null>(null);
-  const resumeStartupRefreshAfterAuthRef = useRef<string | null>(null);
-  const startupRefreshAuthAttemptKeyRef = useRef<string | null>(null);
-  const manualRefreshRunRef = useRef<string | null>(null);
 
   const appById = useMemo(
     () => new Map(apps.map((app) => [app.id, app])),
@@ -556,11 +519,10 @@ export function App() {
     isSubmittingAuthPrompt,
     authPendingPrompt,
     requestKeywordReauthentication,
-    requestStartupRefreshReauthentication,
+    requestRefreshReauthentication,
     startReauthentication,
     submitAuthPromptResponse,
     authStatusLabel,
-    activeAuthContext,
     canStartReauth,
     showReauthButton,
   } = useAuthFlow();
@@ -609,28 +571,6 @@ export function App() {
     () => apps.some((app) => Boolean(app.lastKeywordAddedAt)),
     [apps]
   );
-  const isKeywordMutationBlockedByStartupReauth =
-    startupRefreshState?.requiresReauthentication === true;
-
-  const resolveManualRefreshFeedback = useCallback(
-    (refreshState: StartupRefreshStatusPayload): void => {
-      if (!manualRefreshRunRef.current) return;
-      if ((refreshState.runId ?? refreshState.startedAt) !== manualRefreshRunRef.current) {
-        manualRefreshRunRef.current = null;
-        return;
-      }
-      if (refreshState.status === "completed") {
-        manualRefreshRunRef.current = null;
-        setManualRefreshFeedback("refreshed");
-        return;
-      }
-      if (refreshState.status === "failed" || refreshState.status === "stopped") {
-        manualRefreshRunRef.current = null;
-      }
-    },
-    []
-  );
-
   const loadApps = useCallback(async (): Promise<AppItem[]> => {
     const requestId = ++appsRequestId.current;
     const cached = await apiGet<AppItem[]>("/api/apps");
@@ -656,64 +596,19 @@ export function App() {
       setSuccessText(success);
     },
   });
+  const authCheckLoadingText = authModalOpen ? "" : keywordActions.signInProgress;
+  const backgroundRefresh = useBackgroundRefresh({
+    authStatus,
+    checkingKeywordSignIn: authCheckLoadingText !== "",
+    requestReauthentication: requestRefreshReauthentication,
+    onRunCompleted: loadApps,
+    showError: setErrorText,
+  });
+  const isKeywordMutationBlockedByStartupReauth = backgroundRefresh.blockedBySignIn;
   const keywordActionsBlocked =
     isInitialLoad ||
     isKeywordMutationBlockedByStartupReauth ||
     keywordActions.signingIn;
-
-  const beginRefreshAction = useStatusPoll(
-    "/api/aso/refresh-status",
-    !startupRefreshState || startupRefreshState.status === "idle" || startupRefreshState.status === "running",
-    STARTUP_REFRESH_STATUS_POLL_INTERVAL_SECONDS * 1000,
-    setStartupRefreshState
-  );
-
-  const restartStartupRefresh = useCallback(async (options?: {
-    showCompletionFeedback?: boolean;
-    resumeRunId?: string;
-  }): Promise<void> => {
-    const finish = beginRefreshAction();
-    if (!finish) return;
-    if (options?.showCompletionFeedback) setManualRefreshFeedback(null);
-    try {
-      setIsRestartingStartupRefresh(true);
-      const path = options?.resumeRunId
-        ? `/api/aso/refresh/start?resumeRunId=${encodeURIComponent(options.resumeRunId)}`
-        : "/api/aso/refresh/start";
-      const data = await apiWrite<StartupRefreshStatusPayload>("POST", path, {});
-      if (options?.showCompletionFeedback) {
-        manualRefreshRunRef.current = data.runId ?? data.startedAt;
-        resolveManualRefreshFeedback(data);
-      }
-      setStartupRefreshState(data);
-    } catch (error) {
-      if (getDashboardApiErrorCode(error) === "REFRESH_CHANGED") {
-        setStartupRefreshState(null);
-      } else {
-        setErrorText(toActionableErrorMessage(error, "Failed to restart background refresh"));
-      }
-    } finally {
-      setIsRestartingStartupRefresh(false);
-      finish();
-    }
-  }, [beginRefreshAction, resolveManualRefreshFeedback]);
-
-  const stopStartupRefresh = useCallback(async (): Promise<void> => {
-    const runId = startupRefreshState?.runId;
-    if (!runId) return;
-    const finish = beginRefreshAction();
-    if (!finish) return;
-    try {
-      setIsStoppingStartupRefresh(true);
-      const data = await apiWrite<StartupRefreshStatusPayload>("POST", "/api/aso/refresh/stop", { runId });
-      setStartupRefreshState(data);
-    } catch (error) {
-      setErrorText(toActionableErrorMessage(error, "Failed to stop background refresh"));
-    } finally {
-      setIsStoppingStartupRefresh(false);
-      finish();
-    }
-  }, [beginRefreshAction, startupRefreshState?.runId]);
 
   const loadDashboardSettings = useCallback(async (): Promise<void> => {
     try {
@@ -829,34 +724,6 @@ export function App() {
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
   }, []);
-
-  useEffect(() => {
-    if (!startupRefreshState) return;
-    if (startupRefreshState.status !== "completed") return;
-    const id = startupRefreshState.runId ?? startupRefreshState.finishedAt;
-    if (!id || startupAppSyncIdRef.current === id) return;
-
-    startupAppSyncIdRef.current = id;
-    void loadApps().catch(() => {});
-  }, [startupRefreshState, loadApps]);
-
-  useEffect(() => {
-    if (!startupRefreshState) return;
-    if (startupRefreshState.status === "running") {
-      setManualRefreshFeedback(null);
-      return;
-    }
-    resolveManualRefreshFeedback(startupRefreshState);
-  }, [resolveManualRefreshFeedback, startupRefreshState]);
-
-  useEffect(() => {
-    if (!manualRefreshFeedback) return;
-    const timeout = window.setTimeout(
-      () => setManualRefreshFeedback(null),
-      STATUS_MESSAGE_TIMEOUT_MS
-    );
-    return () => window.clearTimeout(timeout);
-  }, [manualRefreshFeedback]);
 
   useEffect(() => {
     if (!copiedAppId) return;
@@ -1404,27 +1271,6 @@ export function App() {
     });
   };
 
-  useEffect(() => {
-    if (authStatus !== "succeeded") return;
-    const resumeRunId = resumeStartupRefreshAfterAuthRef.current;
-    if (!resumeRunId) return;
-    resumeStartupRefreshAfterAuthRef.current = null;
-    if (startupRefreshState?.runId === resumeRunId) void restartStartupRefresh({ resumeRunId });
-  }, [authStatus, restartStartupRefresh, startupRefreshState?.runId]);
-
-  useEffect(() => {
-    if (!startupRefreshState) return;
-    if (startupRefreshState.status !== "failed") return;
-    if (!startupRefreshState.requiresReauthentication) return;
-
-    const runId = startupRefreshState.runId;
-    if (!runId || startupRefreshAuthAttemptKeyRef.current === runId) return;
-
-    startupRefreshAuthAttemptKeyRef.current = runId;
-    resumeStartupRefreshAfterAuthRef.current = runId;
-    requestStartupRefreshReauthentication();
-  }, [requestStartupRefreshReauthentication, startupRefreshState]);
-
   const onAddApp = async (event: React.FormEvent) => {
     event.preventDefault();
     if (selectedAddCandidateList.length === 0) {
@@ -1914,7 +1760,6 @@ export function App() {
     );
   };
 
-  const authCheckLoadingText = authModalOpen ? "" : keywordActions.signInProgress;
   const effectiveLoadingText = keywordActions.requestProgress || loadingText || (
     isInitialLoad ? "Loading dashboard..." : authCheckLoadingText
   );
@@ -1941,100 +1786,6 @@ export function App() {
   const retryFailedButtonLabel = keywordActions.retryRunning
     ? "Refreshing failed keywords"
     : `Refresh failed keywords (${failedKeywordCount})`;
-  const isRefreshRunning = startupRefreshState?.status === "running";
-  const isRefreshStopPending =
-    isRefreshRunning &&
-    (isStoppingStartupRefresh || startupRefreshState?.stopRequested === true);
-  const settingsRefreshStatusLabel = isRestartingStartupRefresh
-    ? "Refreshing"
-    : isRefreshStopPending
-      ? "Stopping refresh"
-      : manualRefreshFeedback === "refreshed"
-        ? "Refreshed"
-        : isRefreshRunning
-          ? "Refreshing"
-          : "";
-  const isStartupRefreshAuthRecoveryAttemptActive =
-    isKeywordMutationBlockedByStartupReauth &&
-    activeAuthContext === "startup-refresh" &&
-    (isStartingAuth ||
-      authStatus === "idle" ||
-      authStatus === "in_progress");
-  const isStartupRefreshResumeInProgress =
-    isKeywordMutationBlockedByStartupReauth &&
-    (isRestartingStartupRefresh || authStatus === "succeeded");
-  const isStartupRefreshAutoRecoveryActive =
-    isStartupRefreshAuthRecoveryAttemptActive ||
-    isStartupRefreshResumeInProgress;
-  const keywordMutationStatusText = isStartupRefreshAuthRecoveryAttemptActive
-    ? "Reauthenticating with Apple..."
-    : isStartupRefreshResumeInProgress
-      ? "Resuming background refresh..."
-    : authCheckLoadingText !== ""
-      ? "Reauthenticating with Apple..."
-      : isKeywordMutationBlockedByStartupReauth
-        ? "Apple reauthentication required."
-        : "";
-  const startupRefreshBanner = useMemo(() => {
-    if (keywordMutationStatusText) {
-      return {
-        tone:
-          isKeywordMutationBlockedByStartupReauth &&
-          !isStartupRefreshAutoRecoveryActive
-            ? ("error" as const)
-            : ("muted" as const),
-        action: null,
-        text: keywordMutationStatusText,
-      };
-    }
-    if (isRestartingStartupRefresh) {
-      return { tone: "muted" as const, action: null, text: "Refreshing local data in background..." };
-    }
-    if (manualRefreshFeedback === "refreshed") {
-      return {
-        tone: "muted" as const,
-        action: null,
-        text: "Refreshed.",
-      };
-    }
-    if (!startupRefreshState) return null;
-    const { eligibleKeywordCount, refreshedKeywordCount } =
-      startupRefreshState.counters;
-    const progressLabel =
-      eligibleKeywordCount > 0
-        ? `${refreshedKeywordCount}/${eligibleKeywordCount} keywords`
-        : null;
-    if (startupRefreshState.status === "running") {
-      return {
-        tone: "muted" as const,
-        action: null,
-        text: progressLabel
-          ? `Refreshing local data in background (${progressLabel})...`
-          : "Refreshing local data in background...",
-      };
-    }
-    if (startupRefreshState.status !== "failed") return null;
-    const progressSuffix = progressLabel ? ` after ${progressLabel}` : "";
-    if (startupRefreshState.requiresReauthentication) {
-      return {
-        tone: "error" as const,
-        action: null,
-        text: "Apple reauthentication required.",
-      };
-    }
-    return {
-      tone: "error" as const,
-      action: "retry" as const,
-      text: `Background refresh failed${progressSuffix}.`,
-    };
-  }, [
-    isKeywordMutationBlockedByStartupReauth,
-    isStartupRefreshAutoRecoveryActive,
-    isRestartingStartupRefresh,
-    keywordMutationStatusText,
-    manualRefreshFeedback,
-    startupRefreshState,
-  ]);
   const hasRankFiltersApplied =
     showRankingColumns &&
     (minRank !== DEFAULT_MIN_RANK || maxRank !== DEFAULT_MAX_RANK);
@@ -2364,29 +2115,28 @@ export function App() {
 
         <Card className="top-toolbar">
           <div
-            className={`startup-refresh-status ${startupRefreshBanner ? "visible" : ""} ${
-              startupRefreshBanner?.tone === "error" ? "error" : ""
+            className={`startup-refresh-status ${backgroundRefresh.banner ? "visible" : ""} ${
+              backgroundRefresh.banner?.tone === "error" ? "error" : ""
             }`}
           >
             <p
               className="startup-refresh-status-copy"
-              title={startupRefreshBanner?.text ?? undefined}
+              title={backgroundRefresh.banner?.text}
             >
-              {startupRefreshBanner?.text}
+              {backgroundRefresh.banner?.text}
             </p>
-            {startupRefreshBanner?.action === "retry" ? (
+            {backgroundRefresh.banner?.canRetry ? (
               <Button
                 id="startup-refresh-retry"
                 className="startup-refresh-action"
                 variant="outline"
                 size="sm"
                 type="button"
-                disabled={isRestartingStartupRefresh}
                 onClick={() => {
-                  void restartStartupRefresh({ showCompletionFeedback: true });
+                  void backgroundRefresh.start();
                 }}
               >
-                {isRestartingStartupRefresh ? "Retrying..." : "Retry Refresh"}
+                Retry Refresh
               </Button>
             ) : null}
           </div>
@@ -3217,37 +2967,35 @@ export function App() {
                 </div>
               </div>
               <div className="settings-actions">
-                {settingsRefreshStatusLabel ? (
+                {backgroundRefresh.settingsStatus ? (
                   <span
                     id="settings-refresh-status"
                     className="settings-refresh-status"
                     role="status"
                   >
-                    {settingsRefreshStatusLabel}
+                    {backgroundRefresh.settingsStatus}
                   </span>
                 ) : null}
-                {isRefreshRunning &&
-                !isRestartingStartupRefresh &&
-                !isRefreshStopPending ? (
+                {backgroundRefresh.settingsAction === "stop" ? (
                   <Button
                     id="settings-refresh-action"
                     type="button"
                     variant="outline"
                     disabled={isKeywordMutationBlockedByStartupReauth}
                     onClick={() => {
-                      void stopStartupRefresh();
+                      void backgroundRefresh.stop();
                     }}
                   >
                     Stop Refresh
                   </Button>
-                ) : !settingsRefreshStatusLabel ? (
+                ) : backgroundRefresh.settingsAction === "start" ? (
                   <Button
                     id="settings-refresh-action"
                     type="button"
                     variant="primary"
                     disabled={isKeywordMutationBlockedByStartupReauth}
                     onClick={() => {
-                      void restartStartupRefresh({ showCompletionFeedback: true });
+                      void backgroundRefresh.start();
                     }}
                   >
                     Refresh Now
