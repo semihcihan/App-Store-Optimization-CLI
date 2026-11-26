@@ -82,7 +82,7 @@ describe("Apple auth Retry-After", () => {
     expect(save).not.toHaveBeenCalled();
   });
 
-  it("renews the saved App Ads cookie once for concurrent popularity checks", async () => {
+  it("shares a slow saved-session renewal across concurrent popularity checks", async () => {
     jest.spyOn(asoCookieStoreService, "loadSession").mockResolvedValue({
       version: "original",
       cookies: [
@@ -100,21 +100,36 @@ describe("Apple auth Retry-After", () => {
     const save = jest
       .spyOn(asoCookieStoreService, "saveCookiesIfCurrent")
       .mockResolvedValue(true);
+    const respondAfter = (ms: number, response: unknown) => () =>
+      new Promise((resolve) => setTimeout(() => resolve(response), ms));
     request
-      .mockResolvedValueOnce({ status: 200, headers: {} })
-      .mockResolvedValueOnce({
+      .mockImplementationOnce(respondAfter(1000, { status: 200, headers: {} }))
+      .mockImplementationOnce(respondAfter(1000, {
+        status: 302,
+        headers: { location: "https://app-ads.apple.com/cm/app/" },
+      }))
+      .mockImplementationOnce(respondAfter(4900, {
         status: 200,
         headers: { "set-cookie": ["session=renewed; Path=/; Secure; HttpOnly"] },
-      });
+      }));
     const service = new AsoAuthService();
     const url = "https://app-ads.apple.com/cm/api/v2/keywords/popularities";
 
-    await expect(Promise.all([
+    const renewal = Promise.all([
       service.refreshSavedAppAdsSession(url, "session=original"),
       service.refreshSavedAppAdsSession(url, "session=original"),
-    ])).resolves.toEqual(["session=renewed", "session=renewed"]);
+    ]);
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(save).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1900);
+    await expect(renewal).resolves.toEqual(["session=renewed", "session=renewed"]);
 
-    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledTimes(3);
+    for (const [config] of request.mock.calls) {
+      expect(config.timeout).toBe(30_000);
+      expect(config.signal).toBeUndefined();
+      expect(config.httpsAgent).toBeUndefined();
+    }
     expect(save).toHaveBeenCalledTimes(1);
     expect(save).toHaveBeenCalledWith(
       [expect.objectContaining({ name: "session", value: "renewed" })],

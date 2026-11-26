@@ -1713,7 +1713,7 @@ export class AsoAuthEngine {
     );
   }
 
-  private async followSingleRedirectHop(url: string, signal?: AbortSignal): Promise<{
+  private async followSingleRedirectHop(url: string): Promise<{
     status: number;
     nextUrl?: string;
     responseUrl: string;
@@ -1722,7 +1722,6 @@ export class AsoAuthEngine {
       method: "get",
       url,
       maxRedirects: 0,
-      ...(signal && { signal, httpsAgent: false }),
     });
     const locationHeader = response.headers.location;
     const nextUrl =
@@ -1832,11 +1831,10 @@ export class AsoAuthEngine {
 
   async establishAppAdsSession(
     sessionHeaders?: AppleAuthSessionHeaders,
-    options: { maxAttempts?: number; signal?: AbortSignal } = {}
+    { maxAttempts = 5 }: { maxAttempts?: number } = {}
   ): Promise<void> {
     let lastFinalUrl = "";
     let latestSessionHeaders = sessionHeaders;
-    const { maxAttempts = 5, signal } = options;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       let startUrl = APPLE_APP_ADS_URL;
@@ -1849,14 +1847,13 @@ export class AsoAuthEngine {
           method: "get",
           url: APPLE_IDMS_WEB_AUTH_SIGNIN_URL,
           maxRedirects: 10,
-          ...(signal && { signal, httpsAgent: false }),
         });
       }
 
       let currentUrl = startUrl;
       let resolved = false;
       for (let hop = 1; hop <= 6; hop += 1) {
-        const hopResult = await this.followSingleRedirectHop(currentUrl, signal);
+        const hopResult = await this.followSingleRedirectHop(currentUrl);
         logger.debug(
           `[aso-auth] App Ads hop ${hop}: status=${hopResult.status} url=${currentUrl} next=${hopResult.nextUrl || "none"}`
         );
@@ -1939,7 +1936,7 @@ export class AsoAuthService {
     }
   }
 
-  private async reuseSavedAppAdsSession(spinner?: Ora, signal?: AbortSignal): Promise<CookieJar | null> {
+  private async reuseSavedAppAdsSession(mode: "silent" | "sign-in", spinner?: Ora): Promise<CookieJar | null> {
     const session = await this.cookieStore.loadSession();
     if (!session?.cookies.length) return null;
 
@@ -1947,7 +1944,7 @@ export class AsoAuthService {
     const engine = new AsoAuthEngine(new AsoAuthHttpClient(jar), ASO_ENV.authMode, spinner);
     if (spinner) spinner.text = "Checking existing Apple session...";
     try {
-      await engine.establishAppAdsSession(undefined, signal ? { maxAttempts: 1, signal } : undefined);
+      await engine.establishAppAdsSession(undefined, mode === "silent" ? { maxAttempts: 1 } : undefined);
       if (spinner) spinner.text = "Saving refreshed Apple session...";
       const storedCookies = jar.toStoredCookies();
       if (
@@ -1958,7 +1955,7 @@ export class AsoAuthService {
       logger.debug(`[aso-auth] Reused existing session with ${storedCookies.length} cookies`);
       return jar;
     } catch (error) {
-      if (error instanceof AppleRetryCooldownError && !signal) throw error;
+      if (error instanceof AppleRetryCooldownError && mode === "sign-in") throw error;
       logger.debug("[aso-auth] Existing session reuse failed.");
       return null;
     }
@@ -1969,7 +1966,7 @@ export class AsoAuthService {
     if (currentCookieHeader && currentCookieHeader !== rejectedCookieHeader) {
       return currentCookieHeader;
     }
-    this.savedSessionRefresh ??= this.reuseSavedAppAdsSession(undefined, AbortSignal.timeout(5000))
+    this.savedSessionRefresh ??= this.reuseSavedAppAdsSession("silent")
       .finally(() => { this.savedSessionRefresh = null; });
     const jar = await this.savedSessionRefresh;
     return jar?.toCookieHeaderFor(targetUrl) || null;
@@ -2059,7 +2056,7 @@ export class AsoAuthService {
       }
 
       if (!options?.forcePromptCredentials && !options?.resetStoredCredentials) {
-        const jar = await this.reuseSavedAppAdsSession(spinner);
+        const jar = await this.reuseSavedAppAdsSession("sign-in", spinner);
         const cookieHeader = jar?.toCookieHeaderFor(APPLE_SEARCH_ADS_URL);
         if (cookieHeader) {
           spinner.succeed("Apple authentication successful.");
