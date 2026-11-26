@@ -128,6 +128,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - The local dashboard server is the sole reporting owner for dashboard API, Apple, database, and upstream failures, preventing the browser from echoing the same failure. It reports failures with structured metadata (path, phase, counts).
 - Dashboard server suppresses debug request/response logging for `GET` API routes to reduce dashboard poll noise; mutation (`POST`/`DELETE`) debug logging remains enabled.
 - Apple debug logging emphasizes compact derived-stage summaries (source mode + result counts for order/enrichment/app-lookup) instead of raw full response payload dumps.
+- Failed Apple Ads saved-session renewal logs its mode, failed step, elapsed time, and available error code or HTTP status via the existing debug logger. The entry excludes raw errors, response bodies, and cookies.
 - Bugsnag reporting uses an actionability allowlist:
   - reports internal bugs, all genuine Apple contract-change signals, unexpected App Store content, and terminal upstream failures
   - suppresses expected flow/validation noise (`4xx`, validation issues)

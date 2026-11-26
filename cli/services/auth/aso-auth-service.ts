@@ -1937,14 +1937,17 @@ export class AsoAuthService {
   }
 
   private async reuseSavedAppAdsSession(mode: "silent" | "sign-in", spinner?: Ora): Promise<CookieJar | null> {
+    const startedAt = Date.now();
     const session = await this.cookieStore.loadSession();
     if (!session?.cookies.length) return null;
 
     const jar = new CookieJar(session.cookies);
     const engine = new AsoAuthEngine(new AsoAuthHttpClient(jar), ASO_ENV.authMode, spinner);
     if (spinner) spinner.text = "Checking existing Apple session...";
+    let phase: "establish-session" | "save-cookies" = "establish-session";
     try {
       await engine.establishAppAdsSession(undefined, mode === "silent" ? { maxAttempts: 1 } : undefined);
+      phase = "save-cookies";
       if (spinner) spinner.text = "Saving refreshed Apple session...";
       const storedCookies = jar.toStoredCookies();
       if (
@@ -1955,8 +1958,20 @@ export class AsoAuthService {
       logger.debug(`[aso-auth] Reused existing session with ${storedCookies.length} cookies`);
       return jar;
     } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      const status = error instanceof AppleRetryCooldownError
+        ? error.statusCode
+        : error instanceof AppleAuthResponseError
+          ? error.status
+          : axios.isAxiosError(error) ? error.response?.status : undefined;
+      logger.debug("[aso-auth] Saved session renewal failed", {
+        mode,
+        phase,
+        durationMs: Date.now() - startedAt,
+        errorCode: typeof code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : undefined,
+        status: typeof status === "number" ? status : undefined,
+      });
       if (error instanceof AppleRetryCooldownError && mode === "sign-in") throw error;
-      logger.debug("[aso-auth] Existing session reuse failed.");
       return null;
     }
   }

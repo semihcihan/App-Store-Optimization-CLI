@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closeDbForTests } from "../../db/store";
+import { logger } from "../../utils/logger";
 import { getAppleRetryCooldown } from "../runtime/apple-retry-cooldown";
 import { AsoCookieStoreService, asoCookieStoreService } from "./aso-cookie-store-service";
 import { asoKeychainService } from "./aso-keychain-service";
@@ -135,6 +136,50 @@ describe("Apple auth Retry-After", () => {
       [expect.objectContaining({ name: "session", value: "renewed" })],
       "original"
     );
+  });
+
+  it.each([
+    ["establish-session", "ERR_BAD_RESPONSE", 503],
+    ["save-cookies", "EACCES", undefined],
+  ] as const)("logs the %s failure without exposing the raw error", async (phase, errorCode, status) => {
+    const debug = jest.spyOn(logger, "debug").mockImplementation(() => {});
+    jest.spyOn(asoCookieStoreService, "loadSession").mockResolvedValue({
+      version: "original",
+      cookies: [{
+        name: "session",
+        value: "private-cookie-fixture",
+        domain: "app-ads.apple.com",
+        path: "/",
+        expires: -1,
+        httpOnly: true,
+        secure: true,
+      }],
+    });
+    const error = Object.assign(new Error("private-error-fixture"), { code: errorCode });
+    if (phase === "establish-session") {
+      request.mockRejectedValueOnce(Object.assign(error, {
+        isAxiosError: true,
+        response: { status, data: "private-response-fixture" },
+      }));
+    } else {
+      request.mockResolvedValue({ status: 200, headers: {} });
+      jest.spyOn(asoCookieStoreService, "saveCookiesIfCurrent").mockRejectedValueOnce(error);
+    }
+
+    const service = new AsoAuthService();
+    await expect(service.refreshSavedAppAdsSession(
+      "https://app-ads.apple.com/cm/api/v2/keywords/popularities",
+      "session=private-cookie-fixture"
+    )).resolves.toBeNull();
+
+    expect(debug).toHaveBeenCalledWith("[aso-auth] Saved session renewal failed", {
+      mode: "silent",
+      phase,
+      durationMs: expect.any(Number),
+      errorCode,
+      status,
+    });
+    expect(JSON.stringify(debug.mock.calls)).not.toContain("private-");
   });
 
   it("keeps a sign-in from another writer when an older session renewal finishes later", async () => {
