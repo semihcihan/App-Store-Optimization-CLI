@@ -61,6 +61,7 @@ it("follows a credential prompt that starts before the browser observes cookie r
     const auth = useAuthFlow();
     const actions = useKeywordActions({
       requestReauthentication: auth.requestKeywordReauthentication,
+      dismissSupersededSignIn: auth.dismissSupersededSignIn,
       openSetupForAccessError: () => false,
       refreshKeywords: jest.fn(async () => {}),
       reloadApps: jest.fn(async () => {}),
@@ -89,6 +90,81 @@ it("follows a credential prompt that starts before the browser observes cookie r
   expect(result.current.actions.forceRefreshBusy).toBe(false);
   expect(sessionStorage.getItem("aso-pending-keyword-action:force-refresh")).toBeNull();
 });
+
+it.each(["success", "partial result", "expired reference", "new prompt"])(
+  "reconciles a superseded sign-in when Force Refresh returns %s",
+  async (outcome) => {
+    const savedResult = deferredResponse();
+    const post = jest.fn<Promise<Response>, [unknown]>()
+      .mockResolvedValueOnce(jsonResponse(409, {
+        success: false, errorCode: "AUTH_IN_PROGRESS", actionResumeId: "action", operationId: "original",
+      }))
+      .mockReturnValueOnce(savedResult.response);
+    const prompt = { kind: "verification_code", id: "new-code", title: "Verify", message: "Enter code", digits: 6 };
+    const readAuth = jest.fn<Promise<Response>, []>()
+      .mockResolvedValueOnce(authResponse("succeeded", "earlier"))
+      .mockResolvedValueOnce(authResponse("succeeded", "replacement"))
+      .mockResolvedValue(jsonResponse(200, {
+        success: true,
+        data: { status: "in_progress", operationId: "current", pendingPrompt: prompt },
+      }));
+    global.fetch = (input, init) => {
+      switch (String(input)) {
+        case "/api/aso/keywords/force-refresh": return post(JSON.parse(String(init?.body)));
+        case "/api/aso/auth/status": return readAuth();
+        default: throw new Error(`Unhandled dashboard request: ${String(input)}`);
+      }
+    };
+
+    const showFeedback = jest.fn();
+    const { result } = renderHook(() => {
+      const auth = useAuthFlow();
+      const actions = useKeywordActions({
+        requestReauthentication: auth.requestKeywordReauthentication,
+        dismissSupersededSignIn: auth.dismissSupersededSignIn,
+        openSetupForAccessError: () => false,
+        refreshKeywords: async () => {},
+        reloadApps: async () => {},
+        clearSubmittedInput: () => {},
+        showFeedback,
+      });
+      return { actions, auth };
+    });
+    const scope = { appId: "research", country: "US" };
+    const partial = outcome === "partial result";
+    await act(async () => {
+      void result.current.actions.submit({
+        kind: "force-refresh",
+        target: { ...scope, keywords: partial ? ["target", "other target"] : ["target"] },
+      });
+    });
+    await waitFor(() => expect(post).toHaveBeenLastCalledWith({ actionResumeId: "action" }));
+    expect(result.current.auth.authStatusError).toBe("This sign-in was superseded. Try again.");
+
+    if (outcome === "new prompt") {
+      await act(async () => { void result.current.auth.observeSignIn("current"); });
+      await waitFor(() => expect(result.current.auth.authPendingPrompt).toEqual(prompt));
+    }
+    await act(async () => savedResult.finish(outcome === "expired reference"
+      ? jsonResponse(409, { success: false, errorCode: "RETRY_CHANGED", error: "This keyword action has expired." })
+      : jsonResponse(200, {
+        success: true, data: { requestedCount: partial ? 2 : 1, succeededCount: 1, failedCount: partial ? 1 : 0, scope },
+      })));
+
+    if (outcome === "expired reference") {
+      expect(showFeedback).toHaveBeenLastCalledWith({ error: "This keyword action has expired." });
+      expect(result.current.auth.authStatusError).toBe("This sign-in was superseded. Try again.");
+    } else {
+      expect(showFeedback).toHaveBeenLastCalledWith(partial
+        ? { error: "Force refreshed 1 of 2 keywords. 1 failed." }
+        : { success: "Force refreshed 1 keyword." });
+      expect(result.current.auth.authStatusError).toBe("");
+    }
+    expect(result.current.auth.authModalOpen).toBe(outcome === "expired reference" || outcome === "new prompt");
+    expect(result.current.actions.forceRefreshBusy).toBe(false);
+    if (outcome === "new prompt") expect(result.current.auth.authPendingPrompt).toEqual(prompt);
+  }
+);
 
 it.each(["matching sign-in", "superseded sign-in", "manual sign-in restart"])(
   "settles overlapping keyword actions after %s",
@@ -127,6 +203,7 @@ it.each(["matching sign-in", "superseded sign-in", "manual sign-in restart"])(
       const auth = useAuthFlow();
       const actions = useKeywordActions({
         requestReauthentication: auth.requestKeywordReauthentication,
+        dismissSupersededSignIn: auth.dismissSupersededSignIn,
         openSetupForAccessError: () => false,
         refreshKeywords,
         reloadApps,

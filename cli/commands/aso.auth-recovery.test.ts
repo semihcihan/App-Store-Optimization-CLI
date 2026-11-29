@@ -15,6 +15,7 @@ import { asoAuthService } from "../services/auth/aso-auth-service";
 import { asoKeychainService } from "../services/auth/aso-keychain-service";
 import * as localCache from "../services/keywords/aso-local-cache-service";
 import { asoPopularityService, PopularityAuthRecovery } from "../services/keywords/aso-popularity-service";
+import { getAppleRetryCooldown } from "../services/runtime/apple-retry-cooldown";
 import {
   emitStdoutRuntimeFailure,
   toMachineReadableErrorMessage,
@@ -427,6 +428,86 @@ describe("aso keyword authentication recovery", () => {
     expect(asoKeychainService.loadCredentials).not.toHaveBeenCalled();
     expect(credentialLogins).toBe(0);
     expect(inquirer.prompt).not.toHaveBeenCalled();
+  });
+
+  it("preserves the deadline for every keyword that joins a dashboard renewal", async () => {
+    renewalStatus = 503;
+    const auth = createDashboardAuthStateManager({
+      reAuthenticate: (options) => asoAuthService.reAuthenticate(options),
+      onError: jest.fn(),
+    });
+    expect(auth.start()).toBe(true);
+    const signInWithCredentials = jest.fn(async () => {});
+    const recovery = new PopularityAuthRecovery(signInWithCredentials, () => auth.activeSignIn()?.result);
+    const result = await asoPopularityService.fetchKeywordPopularitiesWithFailures(terms, { authRecovery: recovery });
+
+    const cooldown = getAppleRetryCooldown("auth:app-ads.apple.com");
+    expect(cooldown?.retryAt).toBeGreaterThan(Date.now());
+    expect(result.popularities).toEqual({});
+    expect(result.failedKeywords).toEqual(terms.map((keyword) => expect.objectContaining({
+      keyword,
+      stage: "popularity",
+      statusCode: 503,
+      retryable: true,
+      retryAt: cooldown?.retryAt,
+      attempts: 0,
+    })));
+    expect(popularityRequests).toHaveLength(0);
+    expect(signInWithCredentials).not.toHaveBeenCalled();
+    expect(asoKeychainService.loadCredentials).not.toHaveBeenCalled();
+  });
+
+  it("preserves the retry deadline and attempt count when dashboard renewal starts during replay", async () => {
+    shouldRenew = true;
+    const auth = createDashboardAuthStateManager({
+      reAuthenticate: (options) => asoAuthService.reAuthenticate(options),
+      onError: jest.fn(),
+    });
+    let releaseRenewal!: () => void;
+    const renewal = new Promise<void>((resolve) => { releaseRenewal = resolve; });
+    const loadSession = jest.mocked(asoCookieStoreService.loadSession);
+    loadSession
+      .mockImplementationOnce(loadSession.getMockImplementation()!)
+      .mockImplementationOnce(async () => {
+        await renewal;
+        return { cookies, version: "fixture" };
+      });
+    popularityStatus = (attempt) => {
+      if (attempt === 2) {
+        renewalStatus = 503;
+        expect(auth.start()).toBe(true);
+      }
+      return 401;
+    };
+    const recovery = new PopularityAuthRecovery(
+      () => auth.signInWithCredentials((signIn) => {
+        releaseRenewal();
+        return signIn.result;
+      }),
+      () => auth.activeSignIn()?.result
+    );
+    const result = await asoPopularityService.fetchKeywordPopularitiesWithFailures(terms, { authRecovery: recovery });
+
+    const cooldown = getAppleRetryCooldown("auth:app-ads.apple.com");
+    expect(cooldown?.retryAt).toBeGreaterThan(Date.now());
+    expect(result).toEqual({
+      popularities: {},
+      failedKeywords: terms.map((keyword) => expect.objectContaining({
+        keyword, stage: "popularity", statusCode: 503, retryable: true, retryAt: cooldown?.retryAt, attempts: 1,
+      })),
+    });
+    expect(popularityRequests).toEqual([
+      { terms, cookie: "api=fixture" },
+      { terms, cookie: "api=renewed" },
+    ]);
+    expect(asoKeychainService.loadCredentials).not.toHaveBeenCalled();
+
+    renewalStatus = undefined;
+    popularityStatus = () => credentialLogins ? 200 : 401;
+    jest.spyOn(Date, "now").mockReturnValue(cooldown!.retryAt + 1);
+    await expect(asoPopularityService.fetchKeywordPopularitiesWithFailures(terms, { authRecovery: recovery }))
+      .resolves.toEqual({ popularities: { "first term": 25, "second term": 25 }, failedKeywords: [] });
+    expect(credentialLogins).toBe(1);
   });
 
   it("plain non-TTY keywords stop before asking Apple for verification methods", async () => {

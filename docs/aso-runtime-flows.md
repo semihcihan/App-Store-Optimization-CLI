@@ -173,7 +173,7 @@ The dashboard server runs one selected force-refresh request at a time. An overl
 3. The browser answers credentials, Keychain-save confirmation, 2FA method, trusted phone, or verification code through `POST /api/aso/auth/respond`. The server checks the active prompt ID and rejects stale answers. Keychain-save confirmation is preselected when available.
 4. The server keeps each foreground action's original app, country, and keyword selection while sign-in is pending. The action response includes `operationId` and `actionResumeId`. The browser retains the action reference across reloads and uses the same action endpoint to follow any subsequent credential prompt and retrieve the original result. The action runs once. The server retains up to 32 completed results for five minutes after completion.
 5. The popularity request runs again with API-scoped cookies after sign-in. Continued rejection ends the action and leaves the normal manual retry available.
-6. The shared banner displays silent sign-in progress. The auth dialog shows requested input and sign-in errors.
+6. The shared banner displays silent sign-in progress. The auth dialog shows requested input and sign-in errors. A result retrieved by action reference dismisses the superseded warning for that action's sign-in, including when some keywords failed.
 
 ## Dashboard database access
 

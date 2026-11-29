@@ -219,6 +219,11 @@ export class AsoPopularityService {
       }
     };
 
+    const authCooldownResult = (error: unknown, attempts = 0): PopularityAttemptResult => {
+      if (recovery.signal?.aborted || !(error instanceof AppleRetryCooldownError)) throw error;
+      return { statusCode: error.statusCode, retryAt: error.retryAt, data: {}, attempts };
+    };
+
     const requestWithAuthRecovery = async (
       terms: string[],
       stage: string,
@@ -259,9 +264,13 @@ export class AsoPopularityService {
       if (!recovery.triedSignIn && canSignIn) {
         const pending = recovery.activeSignIn?.();
         if (pending) {
-          const method = await awaitSignIn(pending);
-          recovery.triedSignIn = method === "credentials";
-          recovery.triedRenewal ||= method === "saved-session";
+          try {
+            const method = await awaitSignIn(pending);
+            recovery.triedSignIn = method === "credentials";
+            recovery.triedRenewal ||= method === "saved-session";
+          } catch (error) {
+            return authCooldownResult(error);
+          }
         }
       }
       let response = await readCookieHeader() ? await request(stage, maxAttempts) : undefined;
@@ -272,8 +281,7 @@ export class AsoPopularityService {
         try {
           renewed = await asoAuthService.refreshSavedAppAdsSession(APPLE_POPULARITY_URL, cookieHeader);
         } catch (error) {
-          if (!(error instanceof AppleRetryCooldownError)) throw error;
-          return { statusCode: error.statusCode, retryAt: error.retryAt, data: {}, attempts: response?.attempts ?? 0 };
+          return authCooldownResult(error, response?.attempts);
         }
         recovery.triedRenewal = true;
         if (renewed && await readCookieHeader()) {
@@ -288,8 +296,12 @@ export class AsoPopularityService {
       recovery.signal?.throwIfAborted();
       const newCooldown = readCooldown();
       if (newCooldown) return newCooldown;
+      try {
+        await awaitSignIn(recovery.signIn());
+      } catch (error) {
+        return authCooldownResult(error, response?.attempts);
+      }
       recovery.triedSignIn = true;
-      await awaitSignIn(recovery.signIn());
       if (!await readCookieHeader()) throw authRequiredError();
       const replay = await request(`${stage}-post-reauth`, 1);
       if (await requiresSignIn(replay, true)) throw authRequiredError();

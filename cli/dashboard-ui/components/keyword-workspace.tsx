@@ -60,7 +60,7 @@ type KeywordWorkspaceProps = {
   displayLocale?: string;
   feedback: DashboardFeedback;
   reloadApps: () => Promise<void>;
-  auth: Pick<ReturnType<typeof useAuthFlow>, "authModalOpen" | "requestKeywordReauthentication">;
+  auth: Pick<ReturnType<typeof useAuthFlow>, "authModalOpen" | "requestKeywordReauthentication" | "dismissSupersededSignIn">;
   openSetupForAccessError: (error: unknown) => boolean;
   refresh: Pick<ReturnType<typeof useBackgroundRefresh>, "getBanner" | "start" | "settledDataKey">;
 };
@@ -140,6 +140,7 @@ export function KeywordWorkspace({
 
   const keywordActions = useKeywordActions({
     requestReauthentication: auth.requestKeywordReauthentication,
+    dismissSupersededSignIn: auth.dismissSupersededSignIn,
     openSetupForAccessError,
     refreshKeywords: refreshAffectedKeywords,
     reloadApps,

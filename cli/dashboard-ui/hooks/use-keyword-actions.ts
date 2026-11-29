@@ -34,7 +34,7 @@ const ACTION_MESSAGES = {
   },
 };
 
-type ResumedAction = { kind: KeywordAction["kind"]; actionResumeId: string };
+type ResumedAction = { kind: KeywordAction["kind"]; actionResumeId: string; operationId?: string };
 type Action = KeywordAction | ResumedAction;
 type ActiveAction = {
   kind: Action["kind"];
@@ -47,6 +47,7 @@ type Feedback = { error?: string; success?: string };
 
 type KeywordActionOptions = {
   requestReauthentication: (error: unknown) => Promise<boolean> | undefined;
+  dismissSupersededSignIn: (operationId: string) => void;
   openSetupForAccessError: (error: unknown) => boolean;
   refreshKeywords: (scope: KeywordScope) => Promise<unknown>;
   reloadApps: () => Promise<unknown>;
@@ -126,6 +127,9 @@ export function useKeywordActions(options: KeywordActionOptions) {
       succeededCount: number;
       failedCount: number;
     }>("POST", ACTION_PATHS[action.kind], actionRequest(action));
+    if ("actionResumeId" in action && action.operationId) {
+      options.dismissSupersededSignIn(action.operationId);
+    }
     const source = "target" in action ? action : original;
     const scope = result?.scope ?? source?.target;
 
@@ -183,12 +187,13 @@ export function useKeywordActions(options: KeywordActionOptions) {
           if (feedback.error || feedback.success) options.showFeedback(feedback);
           return;
         } catch (error) {
-          const ref = error instanceof DashboardApiError ? error.actionResumeId : undefined;
+          const apiError = error instanceof DashboardApiError ? error : undefined;
+          const ref = apiError?.actionResumeId;
           if (resuming && !ref) throw error;
           const signIn = options.requestReauthentication(error);
           if (!signIn) throw error;
           if (ref) actionStorage(action.kind, ref);
-          request = ref ? { kind: action.kind, actionResumeId: ref }
+          request = ref ? { kind: action.kind, actionResumeId: ref, operationId: apiError?.operationId }
             : "target" in action ? withResumeDetails(action, error) : action;
           resuming = true;
           publish(active.current.map((current) => (

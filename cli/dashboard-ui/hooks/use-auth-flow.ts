@@ -53,6 +53,7 @@ export function useAuthFlow() {
   const [isAwaitingAuthPromptAdvance, setIsAwaitingAuthPromptAdvance] = useState(false);
   const shownPromptId = useRef<string | null>(null);
   const signIn = useRef<SignInRequest | null>(null);
+  const supersededOperationId = useRef<string | null>(null);
   const [statusRead, setStatusRead] = useState(false);
   const lastSucceededOperationId = useRef<string | null>(null);
   const [authPendingPrompt, setAuthPendingPrompt] =
@@ -81,6 +82,7 @@ export function useAuthFlow() {
     const superseded = data.status === "idle" || (
       request.operationId !== null && data.operationId !== request.operationId
     );
+    supersededOperationId.current = superseded ? request.operationId : null;
     if (superseded) {
       data = { ...data, status: "failed", pendingPrompt: null, lastError: "This sign-in was superseded. Try again." };
     } else {
@@ -122,6 +124,7 @@ export function useAuthFlow() {
     if (!finish) return;
     const request = signIn.current ?? createSignIn();
     signIn.current = request;
+    supersededOperationId.current = null;
     request.operationId = null;
     lastSucceededOperationId.current = null;
     shownPromptId.current = null;
@@ -207,6 +210,7 @@ export function useAuthFlow() {
     request.operationId = operationId ?? null;
     request.settleOnFailure = settleOnFailure;
     signIn.current = request;
+    supersededOperationId.current = null;
     if (join) {
       lastSucceededOperationId.current = null;
       setAuthStatus("in_progress");
@@ -227,6 +231,13 @@ export function useAuthFlow() {
     );
   }, [requestSignIn]);
 
+  const dismissSupersededSignIn = useCallback((operationId: string) => {
+    if (signIn.current || supersededOperationId.current !== operationId) return;
+    supersededOperationId.current = null;
+    setAuthStatus("idle");
+    setAuthStatusError("");
+  }, []);
+
   const observeSignIn = useCallback((operationId: string) => requestSignIn(true, operationId, true), [requestSignIn]);
 
   const authModalOpen = Boolean(authPendingPrompt) || authStatus === "failed";
@@ -239,6 +250,7 @@ export function useAuthFlow() {
     isSubmittingAuthPrompt,
     authPendingPrompt,
     requestKeywordReauthentication,
+    dismissSupersededSignIn,
     observeSignIn,
     startReauthentication,
     submitAuthPromptResponse,
