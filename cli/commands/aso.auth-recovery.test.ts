@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import inquirer from "inquirer";
 import asoCommand from "./aso";
+import { createDashboardAuthStateManager } from "../dashboard-server/auth-state";
 import { getKeywordFailures } from "../db/aso-keyword-failures";
 import { closeDbForTests } from "../db/store";
 import {
@@ -13,6 +14,7 @@ import {
 import { asoAuthService } from "../services/auth/aso-auth-service";
 import { asoKeychainService } from "../services/auth/aso-keychain-service";
 import * as localCache from "../services/keywords/aso-local-cache-service";
+import { asoPopularityService, PopularityAuthRecovery } from "../services/keywords/aso-popularity-service";
 import {
   emitStdoutRuntimeFailure,
   toMachineReadableErrorMessage,
@@ -69,6 +71,8 @@ describe("aso keyword authentication recovery", () => {
   let signInStatus: number;
   let landingRedirect: "direct" | "intermediate" | undefined;
   let retryAfter: string | undefined;
+  let renewalStatus: number | undefined;
+  let issueApiCookie: boolean;
   let signInRedirect: boolean;
   let webTwoFactor: boolean;
 
@@ -95,6 +99,8 @@ describe("aso keyword authentication recovery", () => {
     signInStatus = 200;
     landingRedirect = undefined;
     retryAfter = undefined;
+    renewalStatus = undefined;
+    issueApiCookie = true;
     signInRedirect = false;
     webTwoFactor = false;
     jest
@@ -197,6 +203,9 @@ describe("aso keyword authentication recovery", () => {
         url.hostname === "app-ads.apple.com" &&
         url.pathname.startsWith("/cm/app")
       ) {
+        if (renewalStatus) {
+          return { status: renewalStatus, headers: { "retry-after": "120" } };
+        }
         if (landingRedirect && credentialLogins === 0) {
           return {
             status: 302,
@@ -212,9 +221,11 @@ describe("aso keyword authentication recovery", () => {
           credentialLogins > 0 ? "signed-in" : shouldRenew ? "renewed" : null;
         return {
           status: 200,
-          headers: value
-            ? { "set-cookie": [`api=${value}; Path=${popularityPath}; Secure`] }
-            : {},
+          headers: value ? {
+            "set-cookie": [issueApiCookie
+              ? `api=${value}; Path=${popularityPath}; Secure`
+              : "landing=fixture; Path=/cm/app; Secure"],
+          } : {},
         };
       }
       if (url.pathname === "/appleauth/auth" && signInStatus === 409) {
@@ -331,6 +342,30 @@ describe("aso keyword authentication recovery", () => {
     expect(inquirer.prompt).not.toHaveBeenCalled();
   });
 
+  it("uses saved credentials if popularity rejects a session renewed by dashboard sign-in", async () => {
+    shouldRenew = true;
+    popularityStatus = () => credentialLogins ? 200 : 401;
+    const auth = createDashboardAuthStateManager({
+      reAuthenticate: (options) => asoAuthService.reAuthenticate(options),
+      onError: jest.fn(),
+    });
+    expect(auth.start()).toBe(true);
+    const joined = auth.activeSignIn()!;
+    const recovery = new PopularityAuthRecovery(
+      () => auth.signInWithCredentials((signIn) => signIn.result),
+      () => auth.activeSignIn()?.result
+    );
+    await expect(asoPopularityService.fetchKeywordPopularitiesWithFailures(terms, { authRecovery: recovery }))
+      .resolves.toEqual({ popularities: { "first term": 25, "second term": 25 }, failedKeywords: [] });
+    await expect(joined.result).resolves.toBe("saved-session");
+    expect(popularityRequests).toEqual([
+      { terms, cookie: "api=renewed" },
+      { terms, cookie: "api=signed-in" },
+    ]);
+    expect(asoKeychainService.loadCredentials).toHaveBeenCalledTimes(1);
+    expect(credentialLogins).toBe(1);
+  });
+
   it.each(["followed", "direct", "intermediate"] as const)(
     "signs in when sign-in is confirmed by the %s redirect",
     async (redirect) => {
@@ -375,6 +410,24 @@ describe("aso keyword authentication recovery", () => {
       expect(asoKeychainService.loadCredentials).not.toHaveBeenCalled();
     }
   );
+
+  it.each([429, 503])("surfaces a renewal HTTP %i deadline in stdout mode before looking up credentials", async (status) => {
+    renewalStatus = status;
+    jest.mocked(asoKeychainService.loadCredentials).mockResolvedValue(null);
+
+    await expect(runKeywords({ stdout: true })).rejects.toThrow(/Retry after \d{4}-\d{2}-\d{2}T/);
+    expect(popularityRequests).toHaveLength(1);
+    expect(getKeywordFailures("US", terms)).toEqual(
+      terms.map((keyword) => expect.objectContaining({
+        normalizedKeyword: keyword,
+        statusCode: status,
+        message: expect.stringContaining("Retry after"),
+      }))
+    );
+    expect(asoKeychainService.loadCredentials).not.toHaveBeenCalled();
+    expect(credentialLogins).toBe(0);
+    expect(inquirer.prompt).not.toHaveBeenCalled();
+  });
 
   it("plain non-TTY keywords stop before asking Apple for verification methods", async () => {
     const stdinTTY = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
@@ -435,6 +488,17 @@ describe("aso keyword authentication recovery", () => {
     delete process.env.ASO_PRIMARY_APP_ID;
     await asoCommand.handler({ _: [], $0: "aso", subcommand: "auth" });
     expect(asoKeychainService.loadCredentials).not.toHaveBeenCalled();
+    expect(popularityRequests).toHaveLength(0);
+  });
+
+  it("fails standalone auth before saving a credential session that has no API cookie", async () => {
+    cookies = [];
+    issueApiCookie = false;
+    delete process.env.ASO_PRIMARY_APP_ID;
+    await expect(asoCommand.handler({ _: [], $0: "aso", subcommand: "auth" }))
+      .rejects.toThrow("did not establish a Search Ads API session");
+    expect(credentialLogins).toBe(1);
+    expect(asoCookieStoreService.saveCookies).not.toHaveBeenCalled();
     expect(popularityRequests).toHaveLength(0);
   });
 

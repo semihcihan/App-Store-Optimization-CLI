@@ -175,26 +175,31 @@ export function useKeywordActions(options: KeywordActionOptions) {
     options.showFeedback({});
 
     try {
-      let feedback: Feedback;
-      try {
-        feedback = await execute(action);
-      } catch (error) {
-        const signIn = options.requestReauthentication(error);
-        if (!signIn) throw error;
-        const ref = error instanceof DashboardApiError ? error.actionResumeId : undefined;
-        if (ref) actionStorage(action.kind, ref);
-        const resume = ref ? { kind: action.kind, actionResumeId: ref }
-          : "target" in action ? withResumeDetails(action, error) : action;
-        publish(active.current.map((current) => (
-          current.id === id ? { ...current, phase: "sign-in" } : current
-        )));
-        if (!(await signIn) && !ref) throw error;
-        publish(active.current.map((current) => (
-          current.id === id ? { ...current, phase: "resume" } : current
-        )));
-        feedback = await execute(resume, "target" in action ? action : undefined);
+      let request = action;
+      let resuming = false;
+      while (true) {
+        try {
+          const feedback = await execute(request, "target" in action ? action : undefined);
+          if (feedback.error || feedback.success) options.showFeedback(feedback);
+          return;
+        } catch (error) {
+          const ref = error instanceof DashboardApiError ? error.actionResumeId : undefined;
+          if (resuming && !ref) throw error;
+          const signIn = options.requestReauthentication(error);
+          if (!signIn) throw error;
+          if (ref) actionStorage(action.kind, ref);
+          request = ref ? { kind: action.kind, actionResumeId: ref }
+            : "target" in action ? withResumeDetails(action, error) : action;
+          resuming = true;
+          publish(active.current.map((current) => (
+            current.id === id ? { ...current, phase: "sign-in" } : current
+          )));
+          if (!(await signIn) && !ref) throw error;
+          publish(active.current.map((current) => (
+            current.id === id ? { ...current, phase: "resume" } : current
+          )));
+        }
       }
-      if (feedback.error || feedback.success) options.showFeedback(feedback);
     } catch (error) {
       if (!options.openSetupForAccessError(error)) {
         options.showFeedback({ error: toActionableErrorMessage(error, ACTION_MESSAGES[action.kind].error) });

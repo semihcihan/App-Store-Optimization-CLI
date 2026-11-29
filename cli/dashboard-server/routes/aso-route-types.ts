@@ -1,5 +1,5 @@
 import * as http from "http";
-import type { DashboardSignIn } from "../auth-state";
+import type { DashboardSignIn, ObserveDashboardSignIn } from "../auth-state";
 
 export type AsoApiAppDoc = {
   appId: string;
@@ -33,6 +33,6 @@ export type AsoRouteDeps = {
     metadata: Record<string, unknown>
   ) => void;
   activeSignIn: () => DashboardSignIn | undefined;
-  signInWithCredentials: () => DashboardSignIn;
+  signInWithCredentials: (observe: ObserveDashboardSignIn) => Promise<void>;
   isTruthyQueryParam: (value: string | undefined) => boolean;
 };

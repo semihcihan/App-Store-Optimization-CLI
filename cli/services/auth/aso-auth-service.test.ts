@@ -648,6 +648,15 @@ describe("aso-auth-service sirp fallback policy", () => {
 });
 
 describe("aso-auth-service session reuse and keychain flow", () => {
+  const apiCookies = [{
+    name: "session",
+    value: "fixture",
+    domain: "app-ads.apple.com",
+    path: "/cm/api",
+    expires: -1,
+    httpOnly: true,
+    secure: true,
+  }];
   const originalStdinTTY = process.stdin.isTTY;
   const originalStdoutTTY = process.stdout.isTTY;
 
@@ -727,7 +736,7 @@ describe("aso-auth-service session reuse and keychain flow", () => {
       )
       .mockResolvedValueOnce(undefined);
 
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([]);
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue(apiCookies);
     jest.spyOn(asoCookieStoreService, "saveCookies").mockResolvedValue(undefined);
     jest
       .spyOn(asoKeychainService, "loadCredentials")
@@ -768,7 +777,7 @@ describe("aso-auth-service session reuse and keychain flow", () => {
     const ensureSpy = jest
       .spyOn(AsoAuthEngine.prototype, "ensureAuthenticated")
       .mockResolvedValue(undefined);
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([]);
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue(apiCookies);
     const saveCookiesSpy = jest
       .spyOn(asoCookieStoreService, "saveCookies")
       .mockResolvedValue(undefined);
@@ -794,7 +803,7 @@ describe("aso-auth-service session reuse and keychain flow", () => {
     jest.spyOn(asoKeychainService, "isAvailable").mockResolvedValue(true);
     jest.spyOn(asoKeychainService, "loadCredentials").mockResolvedValue(null);
     const saveCredentials = jest.spyOn(asoKeychainService, "saveCredentials").mockResolvedValue(undefined);
-    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue([]);
+    jest.spyOn(asoCookieStoreService, "loadCookies").mockResolvedValue(apiCookies);
     jest.spyOn(asoCookieStoreService, "saveCookies").mockResolvedValue(undefined);
     jest.spyOn(AsoAuthEngine.prototype, "ensureAuthenticated").mockResolvedValue(undefined);
 

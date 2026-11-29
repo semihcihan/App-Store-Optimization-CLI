@@ -35,7 +35,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - `PROMPT_CHANGED` (409) when an auth or setup answer targets an earlier prompt
 - `INVALID_PROMPT_RESPONSE` (400) when the payload does not match the active prompt
 - `REFRESH_CHANGED` (409) when a stop targets a different run or a client sends a stale auth resume
-- `RETRY_CHANGED` (409) when an action or retry reference has expired or already been claimed
+- `RETRY_CHANGED` (409) when a foreground action reference is invalid or expired, or an existing failed-keyword retry ID has already been used
 - `INTERNAL_ERROR`
 
 ## Retry Policy
@@ -46,7 +46,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - Auth records cooldowns against the host that returned the response and checks each redirect destination before sending. Required auth requests surface the deadline immediately unless legacy sign-in can retry within its wait budget.
 - An exhausted popularity batch returning `429` or a response with an active retry deadline records retryable failures without individual requests. Otherwise individual isolation requests run once each. A `429` or active retry deadline during isolation keeps completed successes and defers the remaining keywords with zero attempts.
 - A popularity response ending at a recognized Apple sign-in URL triggers recovery, including a successful HTTP response containing the sign-in page. After an exhausted `503` without a deadline, the service probes App Ads through its redirects. Confirmed sign-in triggers recovery. An inconclusive probe keeps the upstream failure unless a saved-session renewal establishes usable popularity access.
-- Keyword operations recover at most once through saved-session renewal and once through a credential sign-in sequence. Replays use cookies scoped to the original popularity URL. Persistent rejection ends the operation before further isolation or batch work. Known Primary App ID access errors follow setup, and an active `429` or `503` deadline defers work without starting sign-in.
+- Keyword operations recover once through saved-session renewal and once through a credential sign-in sequence as needed. A shared cookie renewal leaves the credential attempt available. Replays use cookies scoped to the original popularity URL. Persistent rejection ends the operation before further isolation or batch work. Known Primary App ID access errors follow setup. An active `429` or `503` deadline from popularity or cookie renewal defers work before credential lookup or prompts.
 - Enrichment applies one bounded retry/backoff cycle for competitive keywords when top-5 difficulty docs are incomplete (`reasonCode=INSUFFICIENT_DOCS` when still unresolved).
 - When a required app document is still incomplete after cache and lookup fallbacks, enrichment preserves the upstream retry deadline and skips repeated lookups for that app in the current attempt.
 - When search fallback fails, enrichment preserves an active retry deadline from either search source.
@@ -54,7 +54,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - App-doc hydration falls back to country-specific iTunes Lookup for unavailable, malformed, or incomplete App Store lookup results. Search-identified Arcade apps use iTunes directly and never fall back to primary App Store lookup.
 - Background refresh retries transient batch errors once. When a keyword is deferred by an Apple retry deadline, the run pauses and retries only the deferred keywords in that batch. Deferred keywords stay pending while waiting, and Stop cancels the wait. Terminal outcomes count per keyword. Auth-required errors end the current run and stop remaining batches.
 - When Apple returns usable ranks without a result count, background refresh updates the ranks and retains the cached count. If Apple supplies a retry deadline for the missing count, the keyword stays pending until background refresh retries it. If the rank refresh fails, the keyword keeps its cached difficulty score and can be retried from the dashboard. A newer successful order refresh takes precedence over an in-flight background request.
-- The dashboard server shares active sign-in across keyword actions and background refresh. Foreground actions retain their captured targets across reload. Background refresh keeps the same run during sign-in and stops on terminal rejection.
+- The dashboard server shares active sign-in across keyword actions and background refresh. A foreground action reference can retrieve the original workflow's result across reload without running the mutation again. Background refresh keeps the same run during sign-in and stops on terminal rejection.
 - `keywordPipelineService` isolates terminal failures per keyword and stores normalized failure metadata in `aso_keyword_failures` via `keywordWriteRepository` (single write owner).
 
 ## Recovery Behavior
@@ -86,6 +86,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - `aso reset-credentials` attempts both stores. Empty stores succeed. Any deletion failure names the affected stores and exits nonzero.
 - `aso auth`:
   - Attempts cached-session reuse before full credential login.
+  - Requires cookies scoped to the Search Ads API before saving a credential session and reporting success.
   - Reuses saved credentials from macOS Keychain. Explicit invalid-password responses allow replacement. Account setup errors preserve the saved credentials.
   - Non-interactive commands return terminal sign-in guidance when Apple requires credentials or 2FA. Browser prompt handlers can answer the same challenges.
   - Keychain write failures are logged as warnings. A successful sign-in still saves the refreshed session.

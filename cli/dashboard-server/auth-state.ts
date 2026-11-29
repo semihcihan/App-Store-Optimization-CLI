@@ -1,4 +1,4 @@
-import type { ReAuthenticateOptions } from "../services/auth/aso-auth-service";
+import type { AsoSignInMethod, ReAuthenticateOptions } from "../services/auth/aso-auth-service";
 import { logger } from "../utils/logger";
 import { createDashboardPromptSession, type DashboardPromptState } from "./prompt-session";
 
@@ -8,8 +8,10 @@ export type DashboardAuthState = DashboardPromptState & {
 
 export type DashboardSignIn = {
   operationId: string;
-  result: Promise<unknown>;
+  result: Promise<AsoSignInMethod>;
 };
+
+export type ObserveDashboardSignIn = (signIn: DashboardSignIn) => DashboardSignIn["result"];
 
 type CreateDashboardAuthStateParams = {
   reAuthenticate: (options: ReAuthenticateOptions) => Promise<unknown>;
@@ -28,12 +30,14 @@ export function createDashboardAuthStateManager(params: CreateDashboardAuthState
   let signIn: DashboardSignIn | undefined;
   const activeSignIn = () => session.isInProgress() ? signIn : undefined;
   const start = (skipSavedSession = false) => session.start((promptHandler) => {
+    let reusedSavedSession = false;
     const result = params.reAuthenticate({
       onUserActionRequired: session.markPrompted,
+      onSavedSessionReused: () => { reusedSavedSession = true; },
       rememberCredentialsByDefault: true,
       promptHandler,
       ...(skipSavedSession && { skipSavedSession }),
-    });
+    }).then<AsoSignInMethod>(() => reusedSavedSession ? "saved-session" : "credentials");
     signIn = { operationId: session.getState().operationId!, result };
     return result;
   });
@@ -44,11 +48,16 @@ export function createDashboardAuthStateManager(params: CreateDashboardAuthState
     submitPromptResponse: session.submitPromptResponse,
     start,
     activeSignIn,
-    signInWithCredentials(): DashboardSignIn {
-      const active = activeSignIn();
-      if (active) return active;
+    async signInWithCredentials(observe: ObserveDashboardSignIn, signal?: AbortSignal): Promise<void> {
+      // An explicit sign-in may have started while popularity was checking its cookies.
+      let active = activeSignIn();
+      while (active) {
+        if (await observe(active) === "credentials") return;
+        signal?.throwIfAborted();
+        active = activeSignIn();
+      }
       start(true);
-      return signIn!;
+      await observe(signIn!);
     },
   };
 }

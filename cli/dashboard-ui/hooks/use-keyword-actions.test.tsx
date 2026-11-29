@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { useAuthFlow } from "./use-auth-flow";
 import { useKeywordActions } from "./use-keyword-actions";
 
@@ -23,6 +23,71 @@ const originalFetch = global.fetch;
 
 afterEach(() => {
   global.fetch = originalFetch;
+  sessionStorage.clear();
+});
+
+it("follows a credential prompt that starts before the browser observes cookie renewal completing", async () => {
+  const renewalStatus = deferredResponse();
+  const redirect = (operationId: string) => jsonResponse(409, {
+    success: false, errorCode: "AUTH_IN_PROGRESS", actionResumeId: "action", operationId,
+  });
+  const scope = { appId: "research", country: "US" };
+  const post = jest.fn<Promise<Response>, [unknown]>()
+    .mockResolvedValueOnce(redirect("renewal"))
+    .mockResolvedValueOnce(redirect("credentials"))
+    .mockResolvedValueOnce(jsonResponse(200, {
+      success: true, data: { requestedCount: 1, succeededCount: 1, failedCount: 0, scope },
+    }));
+  const prompt = { kind: "verification_code" as const, id: "code", title: "Verify", message: "Enter code", digits: 6 };
+  const pendingCredentials = jsonResponse(200, {
+    success: true,
+    data: { status: "in_progress", operationId: "credentials", canPrompt: true, pendingPrompt: prompt },
+  });
+  const readAuth = jest.fn<Promise<Response>, []>()
+    .mockResolvedValueOnce(authResponse("succeeded", "earlier"))
+    .mockReturnValueOnce(renewalStatus.response)
+    .mockResolvedValue(pendingCredentials);
+  global.fetch = (input, init) => {
+    switch (String(input)) {
+      case "/api/aso/keywords/force-refresh": return post(JSON.parse(String(init?.body)));
+      case "/api/aso/auth/status": return readAuth();
+      case "/api/aso/auth/respond": return Promise.resolve(authResponse("succeeded", "credentials"));
+      default: throw new Error(`Unhandled dashboard request: ${String(input)}`);
+    }
+  };
+
+  const showFeedback = jest.fn();
+  const { result } = renderHook(() => {
+    const auth = useAuthFlow();
+    const actions = useKeywordActions({
+      requestReauthentication: auth.requestKeywordReauthentication,
+      openSetupForAccessError: () => false,
+      refreshKeywords: jest.fn(async () => {}),
+      reloadApps: jest.fn(async () => {}),
+      clearSubmittedInput: jest.fn(),
+      showFeedback,
+    });
+    return { actions, auth };
+  });
+
+  await act(async () => {
+    void result.current.actions.submit({ kind: "force-refresh", target: { ...scope, keywords: ["target"] } });
+  });
+  await waitFor(() => expect(readAuth).toHaveBeenCalledTimes(2));
+  await act(async () => renewalStatus.finish(pendingCredentials));
+  expect(result.current.auth.authPendingPrompt).toEqual(prompt);
+  expect(result.current.actions.forceRefreshBusy).toBe(true);
+  expect(sessionStorage.getItem("aso-pending-keyword-action:force-refresh")).toBe("action");
+  await act(async () => result.current.auth.submitAuthPromptResponse({ kind: prompt.kind, code: "123456" }));
+
+  expect(post.mock.calls).toEqual([
+    [{ ...scope, keywords: ["target"] }],
+    [{ actionResumeId: "action" }],
+    [{ actionResumeId: "action" }],
+  ]);
+  expect(showFeedback).toHaveBeenLastCalledWith({ success: "Force refreshed 1 keyword." });
+  expect(result.current.actions.forceRefreshBusy).toBe(false);
+  expect(sessionStorage.getItem("aso-pending-keyword-action:force-refresh")).toBeNull();
 });
 
 it.each(["matching sign-in", "superseded sign-in", "manual sign-in restart"])(

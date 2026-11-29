@@ -63,6 +63,16 @@ export function useAuthFlow() {
   const applyAuthState = useCallback((data: DashboardAuthStatusPayload) => {
     setStatusRead(true);
     let request = signIn.current;
+    if (data.status === "in_progress" && request?.operationId &&
+        request.operationId !== data.operationId) {
+      request.complete(false);
+      request = createSignIn();
+      signIn.current = request;
+      shownPromptId.current = null;
+      setAuthPendingPrompt(null);
+      setAuthStatusError("");
+      setIsAwaitingAuthPromptAdvance(false);
+    }
     if (!request) {
       if (data.status !== "in_progress") return;
       request = createSignIn();
@@ -184,8 +194,8 @@ export function useAuthFlow() {
         active.settleOnFailure ||= settleOnFailure;
         return active.result;
       }
-      if (active.operationId) return Promise.resolve(false);
-      // The start request can still be pending when a keyword response names its operation.
+      if (active.operationId && !settleOnFailure) return Promise.resolve(false);
+      // Wait for the status poll to settle the current operation before following another one.
       return active.result.then((succeeded) => succeeded && active.observedOperationIds.has(operationId));
     }
     if (operationId && operationId === lastSucceededOperationId.current) {

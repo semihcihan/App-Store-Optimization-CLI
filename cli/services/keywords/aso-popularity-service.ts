@@ -1,6 +1,6 @@
 import { ContextualError } from "../../utils/error-handling-helpers";
 import { logger } from "../../utils/logger";
-import { asoAuthService } from "../auth/aso-auth-service";
+import { asoAuthService, type AsoSignInMethod } from "../auth/aso-auth-service";
 import { APPLE_POPULARITY_URL } from "../../shared/aso-apple-endpoints";
 import { AppleRetryCooldownError } from "../runtime/apple-retry-cooldown";
 import { getConfiguredAsoAdamId } from "./aso-adam-id-service";
@@ -40,7 +40,7 @@ export class PopularityAuthRecovery {
 
   constructor(
     readonly signIn: () => Promise<unknown> = () => asoAuthService.reAuthenticate({ skipSavedSession: true }),
-    readonly activeSignIn?: () => Promise<unknown> | undefined
+    readonly activeSignIn?: () => Promise<AsoSignInMethod> | undefined
   ) {}
 }
 
@@ -195,20 +195,19 @@ export class AsoPopularityService {
       recovery.triedSignIn
     );
 
-    const awaitSignIn = async (pending: Promise<unknown>) => {
+    const awaitSignIn = async <T>(pending: Promise<T>): Promise<T> => {
       const signal = recovery.signal;
       let abort: (() => void) | undefined;
       try {
         if (!signal) {
-          await pending;
-          return;
+          return await pending;
         }
         const stopped = new Promise<never>((_, reject) => {
           abort = () => reject(signal.reason);
           if (signal.aborted) abort();
           else signal.addEventListener("abort", abort, { once: true });
         });
-        await Promise.race([pending, stopped]);
+        return await Promise.race([pending, stopped]);
       } catch (error) {
         if (signal?.aborted || error instanceof AppleRetryCooldownError) throw error;
         throw new AsoAuthReauthRequiredError(
@@ -260,16 +259,23 @@ export class AsoPopularityService {
       if (!recovery.triedSignIn && canSignIn) {
         const pending = recovery.activeSignIn?.();
         if (pending) {
-          recovery.triedSignIn = true;
-          await awaitSignIn(pending);
+          const method = await awaitSignIn(pending);
+          recovery.triedSignIn = method === "credentials";
+          recovery.triedRenewal ||= method === "saved-session";
         }
       }
       let response = await readCookieHeader() ? await request(stage, maxAttempts) : undefined;
       let rejected = !response || await requiresSignIn(response);
       const shouldRenew = rejected ? canSignIn : response?.statusCode === 503 && !hasCooldown(response);
       if (shouldRenew && !recovery.triedRenewal && !recovery.triedSignIn) {
+        let renewed: string | null;
+        try {
+          renewed = await asoAuthService.refreshSavedAppAdsSession(APPLE_POPULARITY_URL, cookieHeader);
+        } catch (error) {
+          if (!(error instanceof AppleRetryCooldownError)) throw error;
+          return { statusCode: error.statusCode, retryAt: error.retryAt, data: {}, attempts: response?.attempts ?? 0 };
+        }
         recovery.triedRenewal = true;
-        const renewed = await asoAuthService.refreshSavedAppAdsSession(APPLE_POPULARITY_URL, cookieHeader);
         if (renewed && await readCookieHeader()) {
           response = await request(`${stage}-post-session-refresh`, 1);
           rejected = await requiresSignIn(response, rejected);

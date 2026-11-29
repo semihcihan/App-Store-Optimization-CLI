@@ -78,6 +78,7 @@ function requestJson(params: {
   method: string;
   path: string;
   body?: unknown;
+  disconnect?: AbortSignal;
 }): Promise<{ statusCode: number; body: any }> {
   const handler = createServerRequestHandler();
   const payload = params.body ? JSON.stringify(params.body) : "";
@@ -120,6 +121,10 @@ function requestJson(params: {
         body: raw ? JSON.parse(raw) : null,
       });
     });
+    if (params.disconnect) {
+      res.on("close", () => resolve({ statusCode: 0, body: null }));
+      params.disconnect.addEventListener("abort", () => res.destroy(), { once: true });
+    }
 
     handler(req, res);
 
@@ -571,7 +576,7 @@ describe("dashboard keyword workflows and routes", () => {
     }
   });
 
-  it("shares sign-in across captured actions and allows each result to be claimed once", async () => {
+  it("shares sign-in across captured actions and returns the same result to both tabs", async () => {
     const prompt = { kind: "verification_code" as const, title: "Verification", message: "Enter your code", digits: 6 };
     const auth = jest.mocked(asoAuthService.reAuthenticate);
     auth.mockImplementationOnce(async (options) => {
@@ -610,13 +615,90 @@ describe("dashboard keyword workflows and routes", () => {
     expect((await post("/api/aso/auth/respond", answer)).statusCode).toBe(202);
     expect((await post("/api/aso/auth/respond", answer)).body.errorCode).toBe("PROMPT_CHANGED");
     const results = await Promise.all([post(addPath, resumeAdd), post(addPath, resumeAdd)]);
-    expect(results.map(({ body }) => body.errorCode).sort()).toEqual(["APP_CHANGED", "RETRY_CHANGED"]);
+    expect(results.map(({ body }) => body.errorCode)).toEqual(["APP_CHANGED", "APP_CHANGED"]);
     expect(listByApp("app-1", "US")).toEqual([]);
     expect(mockFetchKeywordStage).toHaveBeenCalledTimes(1);
     expect((await post(forcePath, resumeForce)).body.errorCode).toBe("AUTH_RECOVERY_FAILED");
     expect((await post(forcePath, { appId: "app-2", country: "US", keywords: ["force target"] })).statusCode).toBe(200);
     expect(mockForceRefresh).toHaveBeenCalledTimes(2);
     expect(auth).toHaveBeenCalledTimes(1);
+  });
+
+  it("follows a second sign-in and recovers a disconnected Force Refresh response", async () => {
+    const prompt = { kind: "verification_code" as const, title: "Verification", message: "Enter your code", digits: 6 };
+    let finishRenewal!: () => void;
+    const renewal = new Promise<void>((resolve) => { finishRenewal = resolve; });
+    const auth = jest.mocked(asoAuthService.reAuthenticate);
+    auth.mockImplementationOnce(async (options) => {
+      await renewal;
+      options?.onSavedSessionReused?.();
+      return "renewed";
+    }).mockImplementationOnce(async (options) => {
+      await options?.promptHandler?.prompt(prompt);
+      return "signed in";
+    });
+
+    let announceRenewed!: () => void;
+    const renewed = new Promise<void>((resolve) => { announceRenewed = resolve; });
+    let startCredentials!: () => void;
+    const credentials = new Promise<void>((resolve) => { startCredentials = resolve; });
+    let announceEnrichment!: () => void;
+    const enriching = new Promise<void>((resolve) => { announceEnrichment = resolve; });
+    let finishEnrichment!: () => void;
+    const enrichment = new Promise<void>((resolve) => { finishEnrichment = resolve; });
+    mockForceRefresh.mockImplementationOnce(async (_country, _keywords, options) => {
+      const recovery = options!.authRecovery!;
+      expect(await recovery.activeSignIn?.()).toBe("saved-session");
+      announceRenewed();
+      await credentials;
+      await recovery.signIn();
+      announceEnrichment();
+      await enrichment;
+      return { items: [], failedKeywords: [], filteredOut: [] };
+    });
+
+    createAppKeywords("app-1", ["force target"], "US");
+    const path = "/api/aso/keywords/force-refresh";
+    const post = (path: string, body: unknown) => requestJson({ method: "POST", path, body });
+    await post("/api/aso/auth/start", {});
+    const action = await post(path, { appId: "app-1", country: "US", keywords: ["force target"] });
+    expect(action.body.errorCode).toBe("AUTH_IN_PROGRESS");
+    const body = { actionResumeId: action.body.actionResumeId };
+
+    try {
+      finishRenewal();
+      await renewed;
+      const resume = post(path, body);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      startCredentials();
+      const second = await resume;
+      expect(second.body).toMatchObject({ ...body, errorCode: "AUTH_IN_PROGRESS" });
+      expect(second.body.operationId).not.toBe(action.body.operationId);
+      const state = (await requestJson({ method: "GET", path: "/api/aso/auth/status" })).body.data;
+      expect(state.operationId).toBe(second.body.operationId);
+      await post("/api/aso/auth/respond", { kind: prompt.kind, promptId: state.pendingPrompt.id, code: "123456" });
+      await enriching;
+
+      const disconnected = new AbortController();
+      const original = requestJson({ method: "POST", path, body, disconnect: disconnected.signal });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      disconnected.abort();
+      expect((await original).statusCode).toBe(0);
+      const reloaded = post(path, body);
+      finishEnrichment();
+      const result = await reloaded;
+      expect(result).toMatchObject({
+        statusCode: 200,
+        body: { success: true, data: { requestedCount: 1, scope: { appId: "app-1", country: "US" } } },
+      });
+      expect(await post(path, body)).toEqual(result);
+      expect(mockForceRefresh).toHaveBeenCalledTimes(1);
+      expect(auth).toHaveBeenCalledTimes(2);
+      expect(auth).toHaveBeenLastCalledWith(expect.objectContaining({ skipSavedSession: true }));
+    } finally {
+      startCredentials();
+      finishEnrichment();
+    }
   });
 
   it.each(["success", "failure"] as const)("releases the force-refresh slot after %s", async (outcome) => {

@@ -90,8 +90,11 @@ export type ReauthUserActionReason =
   | "remember_credentials"
   | "two_factor";
 
+export type AsoSignInMethod = "saved-session" | "credentials";
+
 export type ReAuthenticateOptions = {
   onUserActionRequired?: (reason: ReauthUserActionReason) => void;
+  onSavedSessionReused?: () => void;
   forcePromptCredentials?: boolean;
   skipSavedSession?: boolean;
   silent?: boolean;
@@ -1954,7 +1957,7 @@ export class AsoAuthService {
         errorCode: typeof code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : undefined,
         status: typeof status === "number" ? status : undefined,
       });
-      if (error instanceof AppleRetryCooldownError && mode === "sign-in") throw error;
+      if (error instanceof AppleRetryCooldownError) throw error;
       return null;
     }
   }
@@ -1976,6 +1979,7 @@ export class AsoAuthService {
       const jar = await this.reuseSavedAppAdsSession("sign-in");
       const cookieHeader = jar?.toCookieHeaderFor(APPLE_POPULARITY_URL);
       if (cookieHeader) {
+        options?.onSavedSessionReused?.();
         logger.info("Apple authentication successful.");
         return cookieHeader;
       }
@@ -2012,6 +2016,10 @@ export class AsoAuthService {
           options?.promptHandler || hasInteractiveTerminal() ? promptUser : undefined
         );
         await engine.ensureAuthenticated(credentials);
+        const cookieHeader = jar.toCookieHeaderFor(APPLE_POPULARITY_URL);
+        if (!cookieHeader) {
+          throw new Error("Apple sign-in did not establish a Search Ads API session. Sign in to Apple Search Ads in a browser, verify account access, then retry 'aso auth'.");
+        }
 
         if (spinner) spinner.text = "Saving refreshed Apple session...";
         const storedCookies = jar.toStoredCookies();
@@ -2020,7 +2028,7 @@ export class AsoAuthService {
           `[aso-auth] Saved ${storedCookies.length} cookies using mode=${mode}`
         );
         spinner?.succeed("Apple authentication successful.");
-        return jar.toCookieHeaderFor(APPLE_POPULARITY_URL);
+        return cookieHeader;
       };
 
       const promptForCredentials = async (): Promise<{

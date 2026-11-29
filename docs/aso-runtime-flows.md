@@ -166,12 +166,12 @@ The dashboard server runs one selected force-refresh request at a time. An overl
 5. A failed forced setup can be retried in forced mode. A successful setup persists the value through the same resolver used by the CLI and activates it for the current dashboard process. A background refresh blocked on app access restarts once with the corrected ID, including in manual mode. Otherwise, setup completion starts refresh if startup mode is selected.
 
 ## Flow C: Dashboard Reauthentication
-1. A live popularity request can start or join one server-owned Apple sign-in after saved-session recovery. Cached metrics, public-data retries, and local edits can progress during sign-in.
+1. A live popularity request can start or join a server-owned Apple sign-in. If a joined sign-in only renews cookies, the request can still use its one credential attempt if Apple rejects the renewed session. Cached metrics, public-data retries, and local edits can progress during sign-in.
 2. The dashboard auth service exposes a single prompt session through `GET /api/aso/auth/status`. The browser reads status on mount and follows the matching operation until it finishes.
    - The server also accepts an explicit sign-in through `POST /api/aso/auth/start`. It uses a saved session first.
    - Sign-in computations and store operations run asynchronously. Cookie publication is atomic. A renewal that overlaps a newer sign-in uses the newer cookies.
 3. The browser answers credentials, Keychain-save confirmation, 2FA method, trusted phone, or verification code through `POST /api/aso/auth/respond`. The server checks the active prompt ID and rejects stale answers. Keychain-save confirmation is preselected when available.
-4. The server keeps each foreground action's original app, country, and keyword selection while sign-in is pending. The action response includes `operationId` and `actionResumeId`. The browser retains only the action reference for reload and claims the original result through the same action endpoint. Each reference is claimable once across tabs.
+4. The server keeps each foreground action's original app, country, and keyword selection while sign-in is pending. The action response includes `operationId` and `actionResumeId`. The browser retains the action reference across reloads and uses the same action endpoint to follow any subsequent credential prompt and retrieve the original result. The action runs once. The server retains up to 32 completed results for five minutes after completion.
 5. The popularity request runs again with API-scoped cookies after sign-in. Continued rejection ends the action and leaves the normal manual retry available.
 6. The shared banner displays silent sign-in progress. The auth dialog shows requested input and sign-in errors.
 
@@ -294,7 +294,7 @@ Accepted row fields:
 3. If cached session is invalid:
    - Use saved credentials when macOS Keychain is available.
    - Prompt for missing credentials or a replacement after Apple explicitly rejects the saved password. Account setup errors preserve saved credentials. Offer to remember credentials when macOS Keychain is available.
-4. Complete Apple login + 2FA as needed, save refreshed cookie/auth state, then exit.
+4. Complete Apple login and any required 2FA. Check that the resulting session has cookies scoped to the Search Ads API before saving it and reporting success.
 5. Exit without dashboard startup, keyword fetch, or Primary App ID resolution.
 6. This uses the same auth service that powers dashboard browser prompts; only the prompt transport differs.
 

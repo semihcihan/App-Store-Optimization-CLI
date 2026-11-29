@@ -24,11 +24,12 @@ type KeywordAction = "add" | "retry" | "force-refresh";
 type PendingKeywordAction = {
   action: KeywordAction;
   scope: Pick<KeywordWorkflowInput, "appId" | "country" | "instanceId">;
-  operationId: string;
-  ready: boolean;
-  settled: boolean;
-  result: Promise<KeywordWorkflowResult<object>>;
+  read: () => Promise<DashboardSignIn | KeywordWorkflowResult<object>>;
+  expiresAt?: number;
 };
+
+const COMPLETED_ACTION_TTL_MS = 5 * 60_000;
+const MAX_COMPLETED_ACTIONS = 32;
 
 const backgroundErrorPaths = {
   "background-enrichment": "/aso/enrich",
@@ -71,17 +72,16 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       if (action && body.actionResumeId !== undefined) {
         const id = body.actionResumeId;
         const pending = typeof id === "string" ? pendingActions.get(id) : undefined;
-        if (!pending || pending.action !== action || typeof id !== "string") {
-          deps.sendApiError(res, 409, "RETRY_CHANGED", "This keyword action has expired or already resumed.");
+        const expired = pending?.expiresAt !== undefined && pending.expiresAt <= Date.now();
+        if (typeof id !== "string" || !pending || pending.action !== action || expired) {
+          if (typeof id === "string" && expired) pendingActions.delete(id);
+          deps.sendApiError(res, 409, "RETRY_CHANGED", "This keyword action has expired.");
           return;
         }
-        if (!pending.ready) {
-          sendSignInNeeded(res, id, pending.operationId);
-          return;
-        }
-        pendingActions.delete(id);
-        const result = await pending.result;
-        sendWorkflowResult(res, successStatus, result, pending.scope);
+        const outcome = await pending.read();
+        if (res.destroyed) return;
+        if ("operationId" in outcome) sendSignInNeeded(res, id, outcome.operationId);
+        else sendWorkflowResult(res, successStatus, outcome, pending.scope);
         return;
       }
 
@@ -142,40 +142,51 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
     res: http.ServerResponse, action: KeywordAction, input: KeywordWorkflowInput,
     execute: (input: KeywordWorkflowInput, authRecovery: PopularityAuthRecovery) => Promise<KeywordWorkflowResult<T>>
   ) {
-    let started!: (signIn: DashboardSignIn) => void;
-    const waiting = new Promise<DashboardSignIn>((resolve) => { started = resolve; });
+    let activeSignIn: DashboardSignIn | undefined;
+    let notifySignIn!: (signIn: DashboardSignIn) => void;
+    const waitForSignIn = () => new Promise<DashboardSignIn>((resolve) => { notifySignIn = resolve; });
+    let nextSignIn = waitForSignIn();
     const observeSignIn = (signIn: DashboardSignIn) => {
-      started(signIn);
+      activeSignIn = signIn;
+      notifySignIn(signIn);
+      nextSignIn = waitForSignIn();
+      const clearSignIn = () => {
+        if (activeSignIn === signIn) activeSignIn = undefined;
+      };
+      void signIn.result.then(clearSignIn, clearSignIn);
       return signIn.result;
     };
     const recovery = new PopularityAuthRecovery(
-      () => observeSignIn(deps.signInWithCredentials()),
+      () => deps.signInWithCredentials(observeSignIn),
       () => {
         const active = deps.activeSignIn();
         return active && observeSignIn(active);
       }
     );
     const result = execute(input, recovery);
-    const first = await Promise.race([waiting, result]);
+    const read = () => activeSignIn ? Promise.resolve(activeSignIn) : Promise.race([nextSignIn, result]);
+    const first = await read();
     if ("ok" in first) return first;
 
     const { appId, instanceId, country } = input;
     const id = randomUUID();
-    const pending: PendingKeywordAction = {
-      action, scope: { appId, instanceId, country }, operationId: first.operationId, ready: false, settled: false, result,
-    };
-    // The original workflow owns the result even if its browser connection is replaced.
+    const pending: PendingKeywordAction = { action, scope: { appId, instanceId, country }, read };
+    pendingActions.set(id, pending);
     const markSettled = () => {
-      pending.settled = true;
-      if (pendingActions.size <= 32) return;
-      const oldest = Array.from(pendingActions).find(([, action]) => action.settled);
-      if (oldest) pendingActions.delete(oldest[0]);
+      const now = Date.now();
+      const completed: string[] = [];
+      for (const [actionId, entry] of pendingActions) {
+        if (entry.expiresAt === undefined) continue;
+        if (entry.expiresAt <= now) pendingActions.delete(actionId);
+        else completed.push(actionId);
+      }
+      if (completed.length >= MAX_COMPLETED_ACTIONS) pendingActions.delete(completed[0]);
+      pending.expiresAt = now + COMPLETED_ACTION_TTL_MS;
+      pendingActions.delete(id);
+      pendingActions.set(id, pending);
     };
     void result.then(markSettled, markSettled);
-    const markReady = () => { pending.ready = true; };
-    void first.result.then(markReady, markReady);
-    pendingActions.set(id, pending);
-    sendSignInNeeded(res, id, pending.operationId);
+    sendSignInNeeded(res, id, first.operationId);
   }
 
   async function captureKeywordEdit(app: AppTarget, country: string, keyword: string, associationId?: string) {

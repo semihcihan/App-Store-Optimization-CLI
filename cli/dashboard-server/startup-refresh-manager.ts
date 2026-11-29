@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PopularityAuthRecovery } from "../services/keywords/aso-popularity-service";
-import type { DashboardSignIn } from "./auth-state";
+import type { ObserveDashboardSignIn } from "./auth-state";
 import type { KeywordRefreshItem } from "../db/keyword-refresh-candidates";
 import { normalizeKeyword } from "../shared/aso-keyword-utils";
 import { getKeywordCooldownDeadline, type FailedKeyword } from "../shared/aso-keyword-types";
@@ -66,7 +66,7 @@ type StartupRefreshDeps = {
     authRecovery?: PopularityAuthRecovery
   ) => Promise<RefreshBatchResult>;
   isForegroundBusy: () => boolean;
-  createAuthRecovery?: (observeSignIn: (signIn: DashboardSignIn) => Promise<unknown>) => PopularityAuthRecovery;
+  createAuthRecovery?: (observeSignIn: ObserveDashboardSignIn, signal: AbortSignal) => PopularityAuthRecovery;
   reportError?: (error: unknown, metadata: Record<string, unknown>) => void;
   isAuthReauthRequiredError?: (error: unknown) => boolean;
   nowMs?: () => number;
@@ -299,7 +299,7 @@ export function createStartupRefreshManager(
     if (runPromise) return false;
     stopController = new AbortController();
     const signal = stopController.signal;
-    const observeSignIn = async (signIn: DashboardSignIn) => {
+    const observeSignIn: ObserveDashboardSignIn = async (signIn) => {
       state.authOperationId = signIn.operationId;
       try {
         return await signIn.result;
@@ -307,7 +307,7 @@ export function createStartupRefreshManager(
         if (stopController.signal === signal) delete state.authOperationId;
       }
     };
-    authRecovery = deps.createAuthRecovery?.(observeSignIn);
+    authRecovery = deps.createAuthRecovery?.(observeSignIn, signal);
     if (authRecovery) {
       if (previousRecovery) {
         authRecovery.triedRenewal = previousRecovery.triedRenewal;

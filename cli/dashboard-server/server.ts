@@ -123,8 +123,8 @@ const startupRefreshManager = createStartupRefreshManager({
   },
   enrichKeywords: (country, items, authRecovery) =>
     withDashboardDbWrites(true, () => keywordPipelineService.refreshStartup(country, items, { authRecovery })),
-  createAuthRecovery: (observeSignIn) => new PopularityAuthRecovery(
-    () => observeSignIn(dashboardAuthStateManager.signInWithCredentials()),
+  createAuthRecovery: (observeSignIn, signal) => new PopularityAuthRecovery(
+    () => dashboardAuthStateManager.signInWithCredentials(observeSignIn, signal),
     () => {
       const active = dashboardAuthStateManager.activeSignIn();
       return active && observeSignIn(active);
