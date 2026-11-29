@@ -122,6 +122,25 @@ describe("app-scoped database writes", () => {
       expect.objectContaining({ keyword: "same", notes: "", isFavorite: false }),
     ]));
     expect(listByApp(id, "CA")).toHaveLength(1);
+
+    const orderExpiresAt = "2000-01-01T00:00:00.000Z";
+    keywordWriteRepository.upsertKeywordItems(country, ["same", "retained"].map((keyword) => ({
+      keyword,
+      popularity: 23,
+      difficultyScore: 24,
+      minDifficultyScore: 10,
+      appCount: 2,
+      keywordMatch: "none",
+      orderedAppIds: [id],
+      orderExpiresAt,
+    })));
+    executeDashboardDbTask("commitOrderRefresh", [country, ["same", "retained"].map((keyword) => ({
+      keyword,
+      previousOrderExpiresAt: orderExpiresAt,
+      order: { appCount: 3, orderedAppIds: [id], capturedAt: "2026-04-13T00:00:00.000Z" },
+    }))], app, { country, targets });
+    expect(getKeyword(country, "same")?.appCount).toBe(2);
+    expect(getKeyword(country, "retained")?.appCount).toBe(3);
   });
 
   it("clears only order failures when a scoped rank write succeeds", () => {

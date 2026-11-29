@@ -49,7 +49,7 @@ type KeywordWriteItem = {
   popularityExpiresAt?: string;
 };
 
-export type BackgroundOrderOutcome = {
+export type OrderRefreshOutcome = {
   keyword: string;
   previousOrderExpiresAt: string;
   order?: {
@@ -225,7 +225,7 @@ export class KeywordWriteRepository {
     );
   }
 
-  commitBackgroundOrders(country: string, outcomes: BackgroundOrderOutcome[]): {
+  commitOrderRefresh(country: string, outcomes: OrderRefreshOutcome[]): {
     items: StoredAsoKeyword[];
     failedKeywords: FailedKeyword[];
   } {
@@ -265,9 +265,9 @@ export class KeywordWriteRepository {
           });
         }
       }
-      this.upsertKeywordItems(country, writes, { clearOrderFailures: true });
+      this.upsertKeywordItems(country, writes);
       this.persistFailures(country, terminalFailures);
-      this.clearFailures(country, completed);
+      deleteKeywordFailures(country, completed, "order");
       return { items: getKeywords(country, [...completed, ...superseded]), failedKeywords };
     }).immediate();
   }

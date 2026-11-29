@@ -61,6 +61,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
    - When the same top app id keeps returning incomplete lookup docs, enrichment applies a short in-process cooldown before trying that id again for nearby keywords.
    - During enrichment, brand classification is computed as `isBrandKeyword` from top-doc publisher signals (`publisherName`) after hydration/backfill; this is a flag only and does not adjust difficulty scores.
 6. Refresh order-only keywords and persist updated `orderedAppIds` + `appCount` without refetching popularity.
+   - A successful rank-only refresh clears the order failure and preserves failed popularity or enrichment. Reading a cache hit preserves the existing failure status.
    - Order refresh may include lightweight app metadata from search-page parsing, but Flow A persists only keyword order fields in this step; competitor doc cache (`aso_apps`) is hydrated later by Flow E endpoints when docs are missing/expired.
 7. Association write policy (`app_keywords`):
    - `--no-associate`: skip association writes.
@@ -132,6 +133,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 4. While sign-in is auto-starting or silently in progress, the dashboard shows the check in the shared banner when no keyword request is running. Interactive sign-in and sign-in failures show the auth dialog.
 5. Recheck captured associations before committing metric and failure writes. Return aggregate `{ retriedCount, succeededCount, failedCount }` from the final persisted failure state for matching associations the pipeline retried. Report associations that changed or already recovered in `skippedCount`. `searchAdsUnavailable=true` identifies an HTTP `503` while fetching popularity.
 6. Clear failed status for keywords that succeeded.
+   - When Apple supplies ranks and a retry deadline for the missing count, save the ranks and keep the cached count, order expiry, and failure status. The user can retry with **Refresh failed keywords**.
 7. Dashboard UI shows the retry action only when current keyword rows include failed entries. If the retry returns a count of zero, the dashboard reloads the list and shows **The keyword list has been refreshed.**
 
 ## Flow B3: Dashboard Keyword Favorites (`POST /api/aso/keywords/favorite`)

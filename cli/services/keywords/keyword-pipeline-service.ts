@@ -39,7 +39,7 @@ import { getAsoResilienceConfig } from "../../shared/aso-resilience";
 import { writeKeywordData } from "../../db/write-dispatch";
 import { getKeywordCooldownDeadline } from "../../shared/aso-keyword-types";
 import { AllKeywordsFailedError, summarizeFailedKeywords } from "./keyword-failure-summary";
-import type { BackgroundOrderOutcome } from "./keyword-write-repository";
+import type { OrderRefreshOutcome } from "./keyword-write-repository";
 
 export { AllKeywordsFailedError } from "./keyword-failure-summary";
 
@@ -631,8 +631,7 @@ export class KeywordPipelineService {
       ])
     );
     const refreshed: AsoKeywordItem[] = [];
-    const failedKeywords: FailedKeyword[] = [];
-    const backgroundOrders: BackgroundOrderOutcome[] = [];
+    const orderOutcomes: OrderRefreshOutcome[] = [];
     const positionCapturedAtByKeyword = new Map<string, string>();
     const reportFailures = options.reportFailures || options.deferCooldowns;
 
@@ -651,16 +650,11 @@ export class KeywordPipelineService {
           : await refreshAsoKeywordOrderLocal(country, keyword);
       } catch (error) {
         if (reportFailures) {
-          const failure = toKeywordFailureFromError(keyword, error, "order");
-          if (options.deferCooldowns) {
-            backgroundOrders.push({
-              keyword,
-              previousOrderExpiresAt: existing.orderExpiresAt,
-              failure,
-            });
-          } else {
-            failedKeywords.push(failure);
-          }
+          orderOutcomes.push({
+            keyword,
+            previousOrderExpiresAt: existing.orderExpiresAt,
+            failure: toKeywordFailureFromError(keyword, error, "order"),
+          });
         }
         logger.debug(
           `[keyword-pipeline] order refresh skipped keyword=${keyword} reason=${String(error)}`
@@ -675,8 +669,8 @@ export class KeywordPipelineService {
         continue;
       }
       const positionCapturedAt = new Date().toISOString();
-      if (options.deferCooldowns) {
-        backgroundOrders.push({
+      if (reportFailures) {
+        orderOutcomes.push({
           keyword,
           previousOrderExpiresAt: existing.orderExpiresAt,
           order: {
@@ -712,15 +706,13 @@ export class KeywordPipelineService {
       positionCapturedAtByKeyword.set(existing.normalizedKeyword, positionCapturedAt);
     }
 
-    if (options.deferCooldowns) {
-      if (backgroundOrders.length > 0) {
-        const committed = await writeKeywordData("commitBackgroundOrders", country, backgroundOrders);
-        refreshed.push(
-          ...committed.items.filter(isCompleteStoredAsoKeyword).map(toAsoKeywordItem)
-        );
-        failedKeywords.push(...committed.failedKeywords);
-      }
-      return { items: refreshed, failedKeywords };
+    if (reportFailures) {
+      if (orderOutcomes.length === 0) return { items: refreshed, failedKeywords: [] };
+      const committed = await writeKeywordData("commitOrderRefresh", country, orderOutcomes);
+      return {
+        items: [...refreshed, ...committed.items.filter(isCompleteStoredAsoKeyword).map(toAsoKeywordItem)],
+        failedKeywords: committed.failedKeywords,
+      };
     }
 
     if (refreshed.length > 0) {
@@ -748,7 +740,7 @@ export class KeywordPipelineService {
       );
     }
 
-    return { items: refreshed, failedKeywords };
+    return { items: refreshed, failedKeywords: [] };
   }
 
   async refreshStartup(
@@ -897,15 +889,6 @@ export class KeywordPipelineService {
     const metricFailures = [...popularityFailures, ...enrichedResult.failedKeywords];
     const failedKeywords = [...metricFailures, ...orderResult.failedKeywords];
     await writeKeywordData("persistFailures", country, failuresToPersist(metricFailures, options));
-    const committedOrderKeywords = options?.deferCooldowns
-      ? new Set(orderResult.items.map(({ keyword }) => keyword))
-      : undefined;
-    await writeKeywordData(
-      "clearFailures",
-      country,
-      items.map(({ keyword }) => keyword)
-        .filter((keyword) => !committedOrderKeywords?.has(keyword))
-    );
     if (failedKeywords.length > 0) {
       logger.debug(
         `[keyword-pipeline] failed keywords count=${failedKeywords.length} details=${summarizeFailedKeywords(
@@ -954,8 +937,7 @@ export class KeywordPipelineService {
       searchAdsUnavailable ||= hasSearchAdsUnavailableFailure(refreshed.failedKeywords);
       await this.enrichAndPersist(country, enrichmentRetries);
       if (orderRetries.length > 0) {
-        const order = await this.collectOrderRefresh(country, orderRetries, { reportFailures: true });
-        await writeKeywordData("persistFailures", country, order.failedKeywords);
+        await this.collectOrderRefresh(country, orderRetries, { reportFailures: true });
       }
     }
     return { retriedKeywords, ...(searchAdsUnavailable && { searchAdsUnavailable }) };

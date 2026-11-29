@@ -196,7 +196,7 @@ const lanes: Record<DashboardDbTaskName, DashboardDbLane> = {
   updateOwnedAppSnapshots: writes,
   clearFailures: writes,
   persistFailures: writes,
-  commitBackgroundOrders: writes,
+  commitOrderRefresh: writes,
   persistPendingEnrichmentFailures: writes,
   upsertPopularityOnly: writes,
   upsertKeywordItems: writes,

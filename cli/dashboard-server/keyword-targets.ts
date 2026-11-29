@@ -13,6 +13,7 @@ export type KeywordTargets = { country: string; targets: KeywordTarget[] };
 
 export const scopedKeywordWrites = new Set<string>([
   "clearFailures",
+  "commitOrderRefresh",
   "persistFailures",
   "persistPendingEnrichmentFailures",
   "upsertPopularityOnly",

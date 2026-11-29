@@ -224,6 +224,87 @@ describe("keyword-pipeline-service", () => {
     expect(mockEnrichAsoKeywordsLocal).not.toHaveBeenCalled();
   });
 
+  it.each(["startup", "CLI"])("preserves a popularity failure after a %s rank refresh", async (entry) => {
+    upsertKeywords("US", [staleRankedKeyword]);
+    createAppKeyword("app-1", "ranked", "US");
+    mockFetchKeywordPopularitiesWithFailures.mockResolvedValueOnce({
+      popularities: {},
+      failedKeywords: [{
+        keyword: "ranked",
+        stage: "popularity",
+        reasonCode: "NETWORK_ERROR",
+        message: "Search Ads unavailable.",
+        retryable: true,
+        attempts: 1,
+      }],
+    });
+    await keywordPipelineService.forceRefresh("US", ["ranked"]);
+    const failures = listKeywordFailuresForApp("app-1", "US");
+    expect(failures).toEqual([expect.objectContaining({ stage: "popularity" })]);
+
+    mockLookupAsoCacheLocal.mockResolvedValueOnce({ hits: [], misses: ["ranked"] });
+    mockRefreshAsoKeywordOrderLocal.mockResolvedValueOnce({
+      keyword: "ranked",
+      normalizedKeyword: "ranked",
+      appCount: 165,
+      orderedAppIds: ["app-1", "app-2"],
+    });
+    const refreshed = entry === "startup"
+      ? await keywordPipelineService.refreshStartup("US", [{ keyword: "ranked", popularity: 50 }])
+      : await keywordPipelineService.run("US", ["ranked"]);
+    expect(refreshed.items).toEqual([expect.objectContaining({ appCount: 165 })]);
+    expect(listKeywordFailuresForApp("app-1", "US")).toEqual(failures);
+
+    mockLookupAsoCacheLocal.mockResolvedValueOnce({ hits: refreshed.items, misses: [] });
+    await keywordPipelineService.run("US", ["ranked"]);
+    expect(listKeywordFailuresForApp("app-1", "US")).toEqual(failures);
+    expect(mockFetchKeywordPopularitiesWithFailures).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a manual rank retry failed until Apple supplies the deferred count", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2026-04-13T00:00:00.000Z"));
+    const retryAt = Date.now() + 60_000;
+    const order = {
+      keyword: "ranked",
+      normalizedKeyword: "ranked",
+      orderedAppIds: ["app-1", "app-2"],
+    };
+    upsertKeywords("US", [staleRankedKeyword]);
+    createAppKeyword("app-1", "ranked", "US");
+    upsertKeywordFailures("US", [{
+      keyword: "ranked",
+      stage: "order",
+      reasonCode: "ORDER_REFRESH_FAILED",
+      message: "App Store ranks unavailable.",
+      retryable: true,
+      attempts: 1,
+    }]);
+    const failures = listKeywordFailuresForApp("app-1", "US");
+    mockRefreshAsoKeywordOrderLocal
+      .mockResolvedValueOnce({ ...order, appCount: null, retryCooldown: new AppleRetryCooldownError(429, retryAt) })
+      .mockResolvedValueOnce({ ...order, appCount: 165 });
+
+    await expect(keywordPipelineService.retryFailed("app-1", "US")).resolves.toEqual({
+      retriedCount: 1, succeededCount: 0, failedCount: 1,
+    });
+    expect(getKeyword("US", "ranked")).toMatchObject({
+      appCount: 150,
+      difficultyScore: 24,
+      orderedAppIds: order.orderedAppIds,
+      orderExpiresAt: staleRankedKeyword.orderExpiresAt,
+    });
+    expect(listKeywordFailuresForApp("app-1", "US")).toEqual(failures);
+
+    jest.setSystemTime(retryAt);
+    await expect(keywordPipelineService.retryFailed("app-1", "US")).resolves.toEqual({
+      retriedCount: 1, succeededCount: 1, failedCount: 0,
+    });
+    expect(getKeyword("US", "ranked")?.appCount).toBe(165);
+    expect(Date.parse(getKeyword("US", "ranked")!.orderExpiresAt)).toBeGreaterThan(retryAt);
+    expect(listKeywordFailuresForApp("app-1", "US")).toEqual([]);
+  });
+
   it("caches partial startup ranks and retries the count after Apple's deadline", async () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date("2026-04-13T00:00:00.000Z"));
