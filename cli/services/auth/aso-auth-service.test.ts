@@ -265,12 +265,12 @@ describe("aso-auth-service legacy parity edge handling", () => {
     expect(reportContractSpy).not.toHaveBeenCalled();
   });
 
-  it("maps itctx cookie responses to explicit account-access error", async () => {
+  it.each([403, 500])("maps itctx cookie responses to explicit account-access error (HTTP %i)", async (status) => {
     const engine = createEngine();
 
     await expect(
       (engine as any).handlePostLoginResponse({
-        status: 500,
+        status,
         data: {},
         headers: { "set-cookie": ["itctx=some-value; Path=/"] },
       })
@@ -280,7 +280,7 @@ describe("aso-auth-service legacy parity edge handling", () => {
     });
     await expect(
       (engine as any).handlePostLoginResponse({
-        status: 500,
+        status,
         data: {},
         headers: { "set-cookie": ["itctx=some-value; Path=/"] },
       })
@@ -675,7 +675,7 @@ describe("aso-auth-service session reuse and keychain flow", () => {
     jest.restoreAllMocks();
   });
 
-  it("reuses an existing valid session before keychain/prompt auth", async () => {
+  it("reuses an API-scoped session before keychain/prompt auth", async () => {
     const service = new AsoAuthService();
     const establishSpy = jest
       .spyOn(AsoAuthEngine.prototype, "establishAppAdsSession")
@@ -695,8 +695,8 @@ describe("aso-auth-service session reuse and keychain flow", () => {
         {
           name: "appads",
           value: "1",
-          domain: "app.searchads.apple.com",
-          path: "/",
+          domain: "app-ads.apple.com",
+          path: "/cm/api",
           expires: -1,
           httpOnly: true,
           secure: true,
@@ -828,7 +828,7 @@ describe("aso-auth-service session reuse and keychain flow", () => {
       {
         name: "appads",
         value: "1",
-        domain: "app.searchads.apple.com",
+        domain: "app-ads.apple.com",
         path: "/",
         expires: -1,
         httpOnly: true,
@@ -1161,7 +1161,7 @@ describe("aso-auth-service 2FA method handling", () => {
       .mockResolvedValueOnce({
         status: 204,
         data: {},
-        headers: {},
+        headers: { scnt: "rotated-scnt", "x-apple-id-session-id": "rotated-session" },
       })
       .mockResolvedValueOnce({
         status: 204,
@@ -1185,6 +1185,13 @@ describe("aso-auth-service 2FA method handling", () => {
     expect(
       calledUrls.some((url) => url.endsWith("/verify/trusteddevice/securitycode"))
     ).toBe(true);
+    expect(request).toHaveBeenLastCalledWith(expect.objectContaining({
+      url: expect.stringContaining("/2sv/trust"),
+      headers: expect.objectContaining({
+        scnt: "rotated-scnt",
+        "X-Apple-Id-Session-Id": "rotated-session",
+      }),
+    }));
     expect(calledUrls.some((url) => url.endsWith("/verify/phone"))).toBe(false);
     const secondPromptQuestions = promptSpy.mock.calls[1][0] as Array<{
       message?: string;

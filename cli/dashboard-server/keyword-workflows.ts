@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { getOwnedAppById } from "../db/owned-apps";
 import { normalizeKeyword } from "../domain/keywords/policy";
-import { isAsoAuthReauthRequiredError } from "../services/keywords/aso-popularity-service";
+import { AsoAuthReauthRequiredError, isAsoAuthReauthRequiredError, type PopularityAuthRecovery } from "../services/keywords/aso-popularity-service";
 import { keywordPipelineService, type PendingKeywordPopularityItem } from "../services/keywords/keyword-pipeline-service";
 import { ASO_MAX_KEYWORDS, ASO_MAX_KEYWORDS_PER_REQUEST_ERROR } from "../shared/aso-keyword-limits";
 import { hasSearchAdsUnavailableFailure } from "../shared/aso-keyword-utils";
@@ -20,9 +20,8 @@ export type RetryKeywordsInput = KeywordAppInput & { retryResumeId?: string };
 
 type AuthResumeDetails = { removalIds?: Record<string, string | null>; retryResumeId?: string };
 type KeywordWorkflowFailure = { ok: false; message: string } & (
-  | { code: "INVALID_REQUEST" | "RETRY_CHANGED" | "FORCE_REFRESH_BUSY" }
+  | { code: "INVALID_REQUEST" | "RETRY_CHANGED" | "FORCE_REFRESH_BUSY" | "AUTH_RECOVERY_FAILED" }
   | ({ code: "AUTH_REQUIRED" } & AuthResumeDetails)
-  | ({ code: "AUTH_IN_PROGRESS"; operationId: string } & AuthResumeDetails)
 );
 export type KeywordWorkflowResult<T> = { ok: true; data: T } | KeywordWorkflowFailure;
 
@@ -38,7 +37,6 @@ type BackgroundErrorDetails = { country: string } & (
 );
 
 type KeywordWorkflowDeps = {
-  activeDashboardAuthId: () => string | null;
   reportBackgroundError: (error: unknown, details: BackgroundErrorDetails) => void;
 };
 
@@ -51,21 +49,19 @@ function validateKeywords(keywords: string[], enforceBatchLimit: boolean): Keywo
   }
 }
 
-function authRequired(details: AuthResumeDetails = {}): KeywordWorkflowFailure {
+function authRequired(error: unknown, details: AuthResumeDetails = {}): KeywordWorkflowFailure {
+  if (error instanceof AsoAuthReauthRequiredError && error.terminal) {
+    return {
+      ok: false,
+      code: "AUTH_RECOVERY_FAILED",
+      message: "Apple Search Ads sign-in did not restore access. Check your Apple Ads account and retry the keyword action.",
+    };
+  }
+
   return {
     ok: false,
     code: "AUTH_REQUIRED",
     message: "Apple Search Ads session expired. Reauthenticate from the dashboard and retry.",
-    ...details,
-  };
-}
-
-function authInProgress(operationId: string, details: AuthResumeDetails = {}): KeywordWorkflowFailure {
-  return {
-    ok: false,
-    code: "AUTH_IN_PROGRESS",
-    message: "Reauthentication is in progress. Finish it and retry.",
-    operationId,
     ...details,
   };
 }
@@ -108,7 +104,7 @@ export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
     };
   }
 
-  async function retryFailed({ appId, instanceId, country, retryResumeId }: RetryKeywordsInput): Promise<KeywordWorkflowResult<RetryCounts & BatchDetails>> {
+  async function retryFailed({ appId, instanceId, country, retryResumeId }: RetryKeywordsInput, authRecovery?: PopularityAuthRecovery): Promise<KeywordWorkflowResult<RetryCounts & BatchDetails>> {
     const app = resolveAppTarget(appId, instanceId);
     const saved = retryResumeId === undefined ? undefined : pendingRetries.get(retryResumeId);
     if (retryResumeId !== undefined &&
@@ -121,11 +117,6 @@ export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
     try {
       const failedTargets = await runDashboardDbTask("readFailedKeywordTargets", [appId, country], { app });
       scope ??= { country, targets: failedTargets };
-      const operationId = deps.activeDashboardAuthId();
-      if (operationId && scope.targets.length > 0) {
-        return authInProgress(operationId, { retryResumeId: retryResumeId ?? rememberRetry(app, scope) });
-      }
-
       const failedByKeyword = new Map(failedTargets.map((target) => [target.keyword, target.associationId]));
       const active = saved
         ? { country, targets: scope.targets.filter((target) => failedByKeyword.get(target.keyword) === target.associationId) }
@@ -135,7 +126,8 @@ export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
         return { ok: false, code: "RETRY_CHANGED", message: "This keyword retry has already resumed." };
       }
       const retryResult = await withDashboardDbWrites(false, () =>
-        keywordPipelineService.retryKeywordMetrics(country, active.targets.map(({ keyword }) => keyword)), app, active
+        keywordPipelineService.retryKeywordMetrics(country, active.targets.map(({ keyword }) => keyword),
+          ...(authRecovery ? [{ authRecovery }] : [])), app, active
       );
       const retried = {
         country,
@@ -152,14 +144,14 @@ export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
         },
       };
     } catch (error) {
-      if (scope && isAsoAuthReauthRequiredError(error)) return authRequired({ retryResumeId: rememberRetry(app, scope) });
+      if (scope && isAsoAuthReauthRequiredError(error)) return authRequired(error, { retryResumeId: rememberRetry(app, scope) });
       throw error;
     } finally {
       release?.();
     }
   }
 
-  async function forceRefresh(input: SelectedKeywordsInput): Promise<KeywordWorkflowResult<ForceRefreshCounts & BatchDetails>> {
+  async function forceRefresh(input: SelectedKeywordsInput, authRecovery?: PopularityAuthRecovery): Promise<KeywordWorkflowResult<ForceRefreshCounts & BatchDetails>> {
     const { appId, instanceId, country, associationIds } = input;
     const keywords = keywordPipelineService.normalizeKeywords(input.keywords);
     const invalid = validateKeywords(keywords, true);
@@ -167,9 +159,6 @@ export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
     if (forceRefreshInProgress) {
       return { ok: false, code: "FORCE_REFRESH_BUSY", message: "A force refresh is already running. Try again when it finishes." };
     }
-    const operationId = deps.activeDashboardAuthId();
-    if (operationId) return authInProgress(operationId);
-
     const app = resolveAppTarget(appId, instanceId);
     forceRefreshInProgress = true;
     let release: (() => void) | undefined;
@@ -180,9 +169,7 @@ export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
       const scope = { country, targets };
       release = claimKeywordMetrics(app, scope);
       const result = await withDashboardDbWrites(false, () =>
-        keywordPipelineService.forceRefresh(country, targets.map(({ keyword }) => keyword), {
-          allowInteractiveAuthRecovery: false,
-        }), app, scope
+        keywordPipelineService.forceRefresh(country, targets.map(({ keyword }) => keyword), authRecovery ? { authRecovery } : { allowInteractiveAuthRecovery: false }), app, scope
       );
       const active = await runDashboardDbTask("matchingKeywordTargets", [appId, scope], { app });
       const activeKeywords = new Set(active.map(({ keyword }) => keyword));
@@ -200,7 +187,7 @@ export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
         },
       };
     } catch (error) {
-      if (isAsoAuthReauthRequiredError(error)) return authRequired();
+      if (isAsoAuthReauthRequiredError(error)) return authRequired(error);
       throw error;
     } finally {
       release?.();
@@ -237,7 +224,7 @@ export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
     }
   }
 
-  async function add(input: AddKeywordsInput): Promise<KeywordWorkflowResult<AddCounts & BatchDetails> & { backgroundDone?: Promise<void> }> {
+  async function add(input: AddKeywordsInput, authRecovery?: PopularityAuthRecovery): Promise<KeywordWorkflowResult<AddCounts & BatchDetails> & { backgroundDone?: Promise<void> }> {
     const { appId, instanceId, country } = input;
     const keywords = keywordPipelineService.normalizeKeywords(input.keywords);
     const invalid = validateKeywords(keywords, true);
@@ -259,9 +246,6 @@ export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
     }
 
     const removalIds = Object.fromEntries(targets.map(({ keyword, removalId }) => [keyword, removalId]));
-    const operationId = deps.activeDashboardAuthId();
-    if (operationId) return authInProgress(operationId, { removalIds });
-
     const scope = { country, targets };
     let release: (() => void) | undefined;
     let backgroundDone: Promise<void> | undefined;
@@ -269,7 +253,7 @@ export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
       release = claimKeywordMetrics(app, scope);
       const keywordsToAdd = targets.map(({ keyword }) => keyword);
       const stage = await withDashboardDbWrites(false, () =>
-        keywordPipelineService.runPopularityStage(country, keywordsToAdd, { allowInteractiveAuthRecovery: false }), app, scope
+        keywordPipelineService.runPopularityStage(country, keywordsToAdd, authRecovery ? { authRecovery } : { allowInteractiveAuthRecovery: false }), app, scope
       );
       const created = await runDashboardDbTask("commitKeywordAdd", [appId, scope], { app });
       const createdKeywords = new Set(created.map(({ keyword }) => keyword));
@@ -307,7 +291,7 @@ export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
         backgroundDone,
       };
     } catch (error) {
-      if (isAsoAuthReauthRequiredError(error)) return authRequired({ removalIds });
+      if (isAsoAuthReauthRequiredError(error)) return authRequired(error, { removalIds });
       throw error;
     } finally {
       // Once an add is accepted, its claim lasts through enrichment and failure persistence.

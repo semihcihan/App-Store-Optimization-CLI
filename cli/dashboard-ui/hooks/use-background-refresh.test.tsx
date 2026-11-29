@@ -14,7 +14,7 @@ function response(status: number, body: unknown): Response {
 function refreshStatus(
   runId: string,
   status: "running" | "completed" | "failed" | "stopped",
-  options: { stopRequested?: boolean; requiresReauthentication?: boolean } = {}
+  options: { stopRequested?: boolean; requiresReauthentication?: boolean; authOperationId?: string; errorCode?: string } = {}
 ) {
   return response(200, {
     success: true,
@@ -25,16 +25,17 @@ function refreshStatus(
   });
 }
 
-function renderRefresh(requestReauthentication = jest.fn(async () => false)) {
+function renderRefresh(observeSignIn = jest.fn(async (_id: string) => true)) {
   const onRunCompleted = jest.fn(async () => {});
   const showError = jest.fn();
+  const openSetupForAccessError = jest.fn(() => true);
   const hook = renderHook(() => useBackgroundRefresh({
-    authStatus: "in_progress",
-    requestReauthentication,
+    observeSignIn,
+    openSetupForAccessError,
     onRunCompleted,
     showError,
   }));
-  return { ...hook, onRunCompleted, showError };
+  return { ...hook, onRunCompleted, showError, openSetupForAccessError };
 }
 
 const originalFetch = global.fetch;
@@ -117,29 +118,44 @@ it("reconciles a superseded stop and stops only the run the control was rendered
   expect(onRunCompleted).not.toHaveBeenCalled();
 });
 
-it("resumes only the current failed run when two runs joined the same sign-in", async () => {
-  const signIn = deferred<boolean>();
-  const requestReauthentication = jest.fn(() => signIn.promise);
-  const readStatus = jest.fn<Promise<Response>, []>()
-    .mockResolvedValueOnce(refreshStatus("first", "failed", { requiresReauthentication: true }))
-    .mockResolvedValueOnce(refreshStatus("second", "failed", { requiresReauthentication: true }))
-    .mockResolvedValue(refreshStatus("resumed", "running"));
-  const postResume = jest.fn(async (_path: string) => refreshStatus("resumed", "running"));
-  global.fetch = async (input) => {
-    if (input === "/api/aso/refresh-status") return readStatus();
-    if (String(input).startsWith("/api/aso/refresh/start?")) return postResume(String(input));
+it("joins only the server's pending sign-in and never starts a replacement run", async () => {
+  const observeSignIn = jest.fn(async (_id: string) => true);
+  const getStatus = jest.fn<Promise<Response>, []>()
+    .mockResolvedValueOnce(refreshStatus("original", "running", { authOperationId: "sign-in" }))
+    .mockResolvedValueOnce(refreshStatus("original", "failed", { requiresReauthentication: true }));
+  global.fetch = jest.fn(async (input) => {
+    if (input === "/api/aso/refresh-status") return getStatus();
     throw new Error(`Unexpected request: ${String(input)}`);
-  };
-  const { result } = renderRefresh(requestReauthentication);
+  });
+  const { result } = renderRefresh(observeSignIn);
   await act(async () => {});
-  expect(requestReauthentication).toHaveBeenCalledTimes(1);
-  expect(result.current.blockedBySignIn).toBe(true);
-  expect(result.current.getBanner(false)).toMatchObject({ text: "Reauthenticating with Apple..." });
-
+  expect(observeSignIn).toHaveBeenCalledWith("sign-in");
+  expect(result.current.getBanner(false)?.text).toBe("Reauthenticating with Apple...");
   await act(async () => jest.advanceTimersByTimeAsync(10_000));
-  expect(requestReauthentication).toHaveBeenCalledTimes(2);
-  await act(async () => signIn.finish(true));
+  expect(observeSignIn).toHaveBeenCalledTimes(1);
+  expect(result.current.getBanner(false)).toMatchObject({ tone: "error", canRetry: true });
+  expect(result.current.settingsAction).toBe("start");
+});
 
-  expect(postResume.mock.calls).toEqual([["/api/aso/refresh/start?resumeRunId=second"]]);
-  expect(result.current).toMatchObject({ blockedBySignIn: false, settingsStatus: "Refreshing", settingsAction: "stop" });
+it("opens Primary App ID setup once and observes the server's resumed refresh", async () => {
+  const getStatus = jest.fn<Promise<Response>, []>()
+    .mockResolvedValueOnce(refreshStatus("original", "failed", { errorCode: "PRIMARY_APP_ID_RECONFIGURE_REQUIRED" }))
+    .mockResolvedValueOnce(refreshStatus("original", "failed", { errorCode: "PRIMARY_APP_ID_RECONFIGURE_REQUIRED" }))
+    .mockResolvedValueOnce(refreshStatus("resumed", "running"))
+    .mockResolvedValueOnce(refreshStatus("resumed", "completed"));
+  global.fetch = jest.fn(async (input) => {
+    if (input === "/api/aso/refresh-status") return getStatus();
+    throw new Error(`Unexpected request: ${String(input)}`);
+  });
+  const { result, openSetupForAccessError, onRunCompleted } = renderRefresh();
+  await act(async () => {});
+  expect(openSetupForAccessError).toHaveBeenCalledWith(expect.objectContaining({
+    errorCode: "PRIMARY_APP_ID_RECONFIGURE_REQUIRED",
+  }));
+  await act(async () => jest.advanceTimersByTimeAsync(10_000));
+  expect(openSetupForAccessError).toHaveBeenCalledTimes(1);
+  await act(async () => jest.advanceTimersByTimeAsync(10_000));
+  expect(result.current.settingsAction).toBe("stop");
+  await act(async () => jest.advanceTimersByTimeAsync(10_000));
+  expect(onRunCompleted).toHaveBeenCalledTimes(1);
 });

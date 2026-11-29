@@ -65,9 +65,6 @@ import {
 } from "../services/keywords/aso-research-keyword-service";
 import { listByApp } from "../db/app-keywords";
 
-const STDOUT_INTERACTIVE_AUTH_REQUIRED_MESSAGE =
-  "This run needs interactive Apple Search Ads reauthentication. Run 'aso auth' in a terminal, then retry this command with --stdout.";
-
 describe("aso command", () => {
   const mockLogger = jest.mocked(logger);
   const consoleLogSpy = jest.spyOn(console, "log").mockImplementation(() => {});
@@ -113,6 +110,23 @@ describe("aso command", () => {
     expect(startDashboard).not.toHaveBeenCalled();
     expect(keywordPipelineService.run).not.toHaveBeenCalled();
     expect(resolveAsoAdamId).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [true, false, "macOS Keychain credentials"],
+    [false, true, "local Apple Search Ads cookies"],
+    [true, true, "macOS Keychain credentials and local Apple Search Ads cookies"],
+  ])("reports a partial reset and allows retry (Keychain=%s, cookies=%s)", async (keychain, cookies, store) => {
+    if (keychain) jest.mocked(asoKeychainService.clearCredentials).mockRejectedValueOnce(new Error("denied"));
+    if (cookies) jest.mocked(asoCookieStoreService.clearCookies).mockRejectedValueOnce(new Error("denied"));
+    const reset = () => asoCommand.handler({ _: [], $0: "aso", subcommand: "reset-credentials" });
+    await expect(reset()).rejects.toThrow(`Could not remove ${store}`);
+    expect(asoKeychainService.clearCredentials).toHaveBeenCalledTimes(1);
+    expect(asoCookieStoreService.clearCookies).toHaveBeenCalledTimes(1);
+    expect(mockLogger.info).not.toHaveBeenCalled();
+
+    await expect(reset()).resolves.toBeUndefined();
+    expect(mockLogger.info).toHaveBeenCalledTimes(1);
   });
 
   it("fetches keywords in `aso keywords` mode and persists requested keywords when no filters", async () => {
@@ -302,7 +316,7 @@ describe("aso command", () => {
     } as any);
 
     expect(keywordPipelineService.run).toHaveBeenCalledWith("US", ["term"], {
-      allowInteractiveAuthRecovery: false,
+      authRecovery: expect.objectContaining({ signIn: expect.any(Function) }),
       filters: {
         minPopularity: 12,
         maxDifficulty: 33,
@@ -402,7 +416,7 @@ describe("aso command", () => {
     };
     expect(listByApp).toHaveBeenCalledWith("research", "US");
     expect(keywordPipelineService.run).toHaveBeenCalledWith("US", ["new"], {
-      allowInteractiveAuthRecovery: false,
+      authRecovery: expect.objectContaining({ signIn: expect.any(Function) }),
       filters: {
         minPopularity: undefined,
         maxDifficulty: undefined,
@@ -491,73 +505,19 @@ describe("aso command", () => {
     );
   });
 
-  it("reauthenticates silently and retries once in --stdout mode on auth-required error", async () => {
+  it("leaves terminal auth failures to the shared recovery path", async () => {
     const authRequiredError = Object.assign(new Error("auth required"), {
       code: "ASO_AUTH_REAUTH_REQUIRED",
     });
     jest.mocked(keywordPipelineService.parseKeywords).mockReturnValue(["term"]);
-    jest
-      .mocked(keywordPipelineService.run)
-      .mockRejectedValueOnce(authRequiredError)
-      .mockResolvedValueOnce({
-        items: [{ keyword: "term", popularity: 42 }],
-        failedKeywords: [],
-        filteredOut: [],
-      } as any);
-
-    await asoCommand.handler?.({
+    jest.mocked(keywordPipelineService.run).mockRejectedValueOnce(authRequiredError);
+    await expect(asoCommand.handler?.({
       subcommand: "keywords",
       country: "US",
       stdout: true,
       terms: "term",
-    } as any);
-
-    expect(asoAuthService.reAuthenticate).toHaveBeenCalledTimes(1);
-    expect(asoAuthService.reAuthenticate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        onUserActionRequired: expect.any(Function),
-      })
-    );
-    expect(keywordPipelineService.run).toHaveBeenNthCalledWith(1, "US", ["term"], {
-      allowInteractiveAuthRecovery: false,
-      filters: {
-        minPopularity: undefined,
-        maxDifficulty: undefined,
-      },
-    });
-    expect(keywordPipelineService.run).toHaveBeenNthCalledWith(2, "US", ["term"], {
-      allowInteractiveAuthRecovery: false,
-      filters: {
-        minPopularity: undefined,
-        maxDifficulty: undefined,
-      },
-    });
-  });
-
-  it("fails with actionable message when --stdout reauth requires user interaction", async () => {
-    const authRequiredError = Object.assign(new Error("auth required"), {
-      code: "ASO_AUTH_REAUTH_REQUIRED",
-    });
-    jest.mocked(keywordPipelineService.parseKeywords).mockReturnValue(["term"]);
-    jest
-      .mocked(keywordPipelineService.run)
-      .mockRejectedValueOnce(authRequiredError);
-    jest
-      .mocked(asoAuthService.reAuthenticate)
-      .mockImplementation(async (options?: any) => {
-        options?.onUserActionRequired?.("credentials");
-        return "cookie=value";
-      });
-
-    await expect(
-      asoCommand.handler?.({
-        subcommand: "keywords",
-        country: "US",
-        stdout: true,
-        terms: "term",
-      } as any)
-    ).rejects.toThrow(STDOUT_INTERACTIVE_AUTH_REQUIRED_MESSAGE);
-
+    } as any)).rejects.toBe(authRequiredError);
     expect(keywordPipelineService.run).toHaveBeenCalledTimes(1);
+    expect(asoAuthService.reAuthenticate).not.toHaveBeenCalled();
   });
 });

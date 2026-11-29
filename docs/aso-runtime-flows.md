@@ -18,9 +18,9 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 - `aso`: resolve Primary App ID, start dashboard server (`127.0.0.1:3456` by default, configurable through `ASO_DASHBOARD_HOST` and `ASO_DASHBOARD_PORT`, with auto-fallback to a free port when occupied), start startup refresh manager.
 - `aso keywords "..."`: run full keyword pipeline and print envelope result (`items`, `failedKeywords`, `filteredOut`); accepted/filtered rows include brand classification (`isBrandKeyword`) when available.
 - `aso keywords "..." --exclude-existing`: skip keywords already associated with the target app/country before metric evaluation and report them as `filteredOut(already_associated)`.
-- `aso keywords "..." --stdout`: machine-friendly mode; emits JSON-only stdout, attempts silent reauth, and fails when interactive user input is required.
+- `aso keywords "..." --stdout`: machine-friendly mode; emits JSON-only stdout, uses the shared recovery path with saved credentials and returns guidance when Apple requires input.
 - `aso auth`: run only Apple Search Ads reauthentication.
-- `aso reset-credentials`: clear saved ASO keychain credentials and local cookies.
+- `aso reset-credentials` attempts to clear macOS Keychain credentials and local Apple Ads cookies and names any store it could not clear.
 - Any `aso` process start emits PostHog `cli_started` telemetry using a persisted user id at `~/.aso/config.json` (`userId`), then flushes telemetry on normal/error exits.
 - MCP `aso_evaluate_keywords`: accept explicit keywords (max 100), run `aso keywords "<comma-separated-keywords>" --stdout`, return evaluated keyword results.
 - Dashboard API mutations: app add (single-item POST; UI may batch multiple selections), app delete, keyword add/delete, keyword favorite toggle, keyword notes update, auth start/respond, setup start/respond, refresh start/stop, dashboard settings update.
@@ -47,6 +47,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 2. Cache lookup (`/aso/cache-lookup`).
 3. Classify misses:
    - popularity missing/expired -> fetch popularity from Search Ads, then full enrich.
+   - live popularity selects cookies for the API URL on every attempt. After a rejection, the operation tries saved-session renewal and repeats the same batch, then starts or joins at most one credential sign-in if Apple still requires it. Continued rejection ends the operation before keyword isolation.
    - popularity requests use bounded batch retries (default: 2 total attempts). Search Ads deadlines from `Retry-After` on `429` or `503` are shared by CLI and dashboard processes using the same SQLite database. A terminal `429` or active retry deadline ends keyword isolation and persists retryable failures for unfinished keywords.
    - popularity fresh + difficulty/order incomplete -> full enrich with cached popularity.
    - popularity fresh + difficulty complete + order expired -> order-only refresh.
@@ -72,29 +73,26 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
    - rows above threshold are marked `filteredOut(high_difficulty)` and excluded from `items`.
 
 ### Flow A1: CLI Keyword Fetch in `--stdout` Mode
-1. Run Flow A with interactive auth recovery disabled.
-2. Resolve Primary App ID without prompting.
-3. Primary App ID precedence: `--primary-app-id` -> `ASO_PRIMARY_APP_ID` -> saved local Primary App ID.
-4. If no Primary App ID is available from that chain, fail with guidance to set `ASO_PRIMARY_APP_ID`, use `aso --primary-app-id <id>`, or interactive `aso`.
-5. If auth is required, try `asoAuthService.reAuthenticate` once with an `onUserActionRequired` hook that aborts.
-6. Retry Flow A once after successful silent reauth.
-7. If user input is required, fail with guidance to run `aso auth` and retry.
-8. In raw CLI `--stdout` mode, keep the same association policy as Flow A (including `--no-associate`), and skip save logs so stdout stays JSON-only.
-9. Success output envelope is machine-parseable JSON: `items`, `failedKeywords`, `filteredOut` with exit code `0`.
+1. Run Flow A with the same saved-session and credential recovery allowance. Use saved credentials silently.
+2. Resolve Primary App ID without prompting. Precedence is `--primary-app-id`, `ASO_PRIMARY_APP_ID`, then the locally saved value.
+3. If Primary App ID is missing, return guidance to set it through the flag, environment variable, or interactive setup.
+4. If Apple requires user input, exit with guidance to run `aso auth` in a terminal.
+5. Keep the same association policy as Flow A, including `--no-associate`. Stdout contains one JSON envelope on success or failure.
+6. Success exits with code `0` and returns `items`, `failedKeywords`, and `filteredOut`.
    - `--exclude-existing` adds skipped rows to `filteredOut` with `reason="already_associated"`.
-10. Failure output envelope is machine-parseable JSON on stdout:
+7. Failure output envelope is machine-parseable JSON on stdout:
     - `error.code` (`CLI_VALIDATION_ERROR` or `CLI_RUNTIME_ERROR`)
     - `error.message`
     - optional `error.help`
     - exactly one failure envelope is emitted per failed run.
     - parser/CLI-option failures emit `CLI_VALIDATION_ERROR`; command-execution failures (for example missing Primary App ID during handler execution) emit `CLI_RUNTIME_ERROR`.
-11. Suppress CLI startup update notifications and keep logger failure text off stdout so output remains machine-parseable JSON.
+8. Suppress CLI startup update notifications and keep logger failure text off stdout so output remains machine-parseable JSON.
 
 ## Flow B: Dashboard Add Keywords (`POST /api/aso/keywords`)
 1. Validate and normalize input.
    - Requests over `100` normalized keywords fail immediately before app-association lookups.
 2. Capture the selected app, country, and last deletion ID for each keyword without an existing association.
-3. Run stage-1 popularity pipeline with interactive auth recovery disabled.
+3. Run stage-1 popularity. A new association can reuse cached metrics during sign-in. A live popularity request can start or join shared recovery.
 4. Create each association only if it is still absent and its last deletion ID matches the original request. The write worker checks these conditions and the app instance in one SQLite transaction. A delete during popularity fetch or reauthentication cancels that keyword in the pending batch.
 5. Return `201` with `{ cachedCount, pendingCount, failedCount }` for newly created associations and `skippedCount` when the original target changed. A popularity failure with HTTP `503` adds `searchAdsUnavailable=true` and tells the user to retry the failed keywords later.
 6. Persist any popularity-stage failures in `aso_keyword_failures`.
@@ -130,7 +128,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 ## Flow B2: Dashboard Retry Failed Keywords (`POST /api/aso/keywords/retry-failed`)
 1. Capture failed keyword associations for the selected app and country.
 2. Retry the failed metric stage in batches of up to `100` keywords. Popularity failures fetch fresh popularity and rerun enrichment. Enrichment failures reuse saved popularity while it is fresh and fetch it again once it expires. A successful retry saves any newly fetched score with a fresh popularity expiry. The last complete metrics remain available until replacement metrics are ready.
-3. If auth is invalid, return `AUTH_REQUIRED` or `AUTH_IN_PROGRESS` with a `retryResumeId` for the original associations. After sign-in, the dashboard submits that ID with the original app and country. The server consumes the ID once and retries only captured associations that still match and are still failed.
+3. Recover auth only when a failed stage needs live popularity. The server keeps the captured associations and progress across batches. If sign-in is in progress, the dashboard receives a one-use action reference for the result.
 4. While sign-in is auto-starting or silently in progress, the dashboard shows the check in the shared banner when no keyword request is running. Interactive sign-in and sign-in failures show the auth dialog.
 5. Recheck captured associations before committing metric and failure writes. Return aggregate `{ retriedCount, succeededCount, failedCount }` from the final persisted failure state for matching associations the pipeline retried. Report associations that changed or already recovered in `skippedCount`. `searchAdsUnavailable=true` identifies an HTTP `503` while fetching popularity.
 6. Clear failed status for keywords that succeeded.
@@ -155,7 +153,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 2. The pipeline bypasses keyword freshness/cache-hit classification and always requests popularity from Apple Search Ads.
 3. Every keyword with fresh popularity runs full enrichment, which fetches current result order and recomputes difficulty. Successful enrichment saves the refreshed row with a fresh popularity expiry. On failure, the last complete row remains available.
 4. The response waits for the pipeline so the dashboard can reload affected rows and report success, failure, and skipped counts. Each keyword write checks that the selected association still exists and matches the original ID.
-5. Auth-required responses use the shared dashboard reauthentication flow and resume the same selected-keyword request once after auth succeeds.
+5. A live popularity request can enter shared dashboard recovery. After sign-in, the server repeats the original popularity request and checks that the selected associations still match before committing writes.
 6. If keyword popularity remains unavailable with HTTP `503`, the response includes `searchAdsUnavailable=true` so the dashboard can explain the failure alongside its counts.
 
 The dashboard server runs one selected force-refresh request at a time. An overlapping request returns `409 FORCE_REFRESH_BUSY`, including when it targets different keywords or apps. Force Refresh uses the same browser action lifecycle as Add Keywords and Refresh failed keywords. It occupies the browser's Force Refresh slot during the request, sign-in, and resume, and keeps its original target if the active app changes. Copy and Delete remain available from the same menu while refresh progress stays visible. The per-keyword guard still handles conflicts with adds and retries.
@@ -165,22 +163,17 @@ The dashboard server runs one selected force-refresh request at a time. An overl
 2. If Primary App ID is already configured (`--primary-app-id` save, env, or saved local value), dashboard setup is skipped unless a later API call proves that the configured ID is inaccessible for the current Apple Ads account.
 3. If Primary App ID is missing, or if the dashboard receives `PRIMARY_APP_ID_RECONFIGURE_REQUIRED`, server starts a single-flight setup session and exposes its prompt state via `GET /api/aso/setup/status`.
 4. The setup status includes the setup operation ID and each prompt's own ID. The dashboard sends `promptId` with the chosen Primary App ID through `POST /api/aso/setup/respond`.
-5. A failed forced setup can be retried in forced mode. A successful setup persists the value through the same resolver used by the CLI and activates it for the current dashboard process. Startup refresh begins when the dashboard is configured for startup mode.
+5. A failed forced setup can be retried in forced mode. A successful setup persists the value through the same resolver used by the CLI and activates it for the current dashboard process. A background refresh blocked on app access restarts once with the corrected ID, including in manual mode. Otherwise, setup completion starts refresh if startup mode is selected.
 
 ## Flow C: Dashboard Reauthentication
-1. Add Keywords, Refresh failed keywords, and Force Refresh enter this flow when their request returns `AUTH_REQUIRED` or `AUTH_IN_PROGRESS`.
-2. Startup-refresh auth-required failures also enter this same flow automatically once, instead of waiting for a separate explicit auth action.
-3. The client joins an active sign-in or calls `POST /api/aso/auth/start` to start one.
-4. Server runs single-flight `asoAuthService.reAuthenticate()` with a dashboard prompt handler instead of a terminal-only prompt path.
-   - SIRP and Hashcash computations run in workers with a 60-second deadline per computation. Password derivation, Keychain and optional Ruby subprocesses, and session-file I/O are asynchronous, so status and unrelated routes can respond while sign-in is working.
-   - Keychain and Ruby commands time out after 30 seconds. Refreshed cookies are published atomically before the server reports sign-in success. A renewal saves its cookies only if the shared cookie file still matches the version it loaded. If another dashboard or CLI process has saved a newer session, renewal uses those cookies.
-5. The client polls `GET /api/aso/auth/status` for the operation ID it started or joined. All three status polls wait for the previous read to settle. Starting, stopping, or submitting an answer invalidates earlier reads for that flow. Auth prompt answers include `promptId` and go to `POST /api/aso/auth/respond`. The server rejects an answer for an earlier prompt, even when it was the same kind.
-6. Shared auth service can request browser-collected credentials, Keychain-save confirmation, 2FA method choice, trusted phone choice, and verification code without duplicating auth logic.
-   - The dashboard preselects **Save credentials in macOS Keychain** when Keychain is available. Clear the checkbox to sign in without saving the credentials.
-7. Success for the current sign-in resumes the pending actions once. Add, retry-failed, and selected refresh keep their original app, country, and keyword targets. Startup refresh sends `resumeRunId` to restart the failed run that requested sign-in, then discovers eligible keywords again.
-8. If that resumed mutation still returns an auth error, the client stops the automatic resume loop and leaves the user with the normal manual retry path.
-9. On failure, the dashboard auth modal offers recovery for keyword actions and startup refresh.
-10. The shared banner shows a silent sign-in check when no keyword request is running. Interactive sign-in and sign-in failures appear in the auth modal.
+1. A live popularity request can start or join one server-owned Apple sign-in after saved-session recovery. Cached metrics, public-data retries, and local edits can progress during sign-in.
+2. The dashboard auth service exposes a single prompt session through `GET /api/aso/auth/status`. The browser reads status on mount and follows the matching operation until it finishes.
+   - The server also accepts an explicit sign-in through `POST /api/aso/auth/start`. It uses a saved session first.
+   - Sign-in computations and store operations run asynchronously. Cookie publication is atomic. A renewal that overlaps a newer sign-in uses the newer cookies.
+3. The browser answers credentials, Keychain-save confirmation, 2FA method, trusted phone, or verification code through `POST /api/aso/auth/respond`. The server checks the active prompt ID and rejects stale answers. Keychain-save confirmation is preselected when available.
+4. The server keeps each foreground action's original app, country, and keyword selection while sign-in is pending. The action response includes `operationId` and `actionResumeId`. The browser retains only the action reference for reload and claims the original result through the same action endpoint. Each reference is claimable once across tabs.
+5. The popularity request runs again with API-scoped cookies after sign-in. Continued rejection ends the action and leaves the normal manual retry available.
+6. The shared banner displays silent sign-in progress. The auth dialog shows requested input and sign-in errors.
 
 ## Dashboard database access
 
@@ -201,15 +194,11 @@ The dashboard server runs one selected force-refresh request at a time. An overl
    - popularity TTL is stale
    - one or more required keyword metrics are missing
    - order TTL is stale (owned-associated keywords only; research-only keywords do not use order staleness as a refresh trigger)
-3. Run the same keyword pipeline used by CLI fetch in non-interactive mode. The refresh pauses before sending the next batch while a foreground mutation is active. A new run after reauthentication checks the current database again.
-   - Transient non-auth batch failures get one bounded retry.
-   - Exhausted `All keywords failed (...)` batch failures are not retried at startup-manager level.
-   - Auth-required failures skip retry and stop remaining startup batches for that run.
-4. Publish the current `runId` and refresh status via `GET /api/aso/refresh-status`, including whether the failure requires Search Ads reauthentication. The browser uses this same run for the banner and Settings controls. Start and stop supersede status reads that began before the command.
-5. Use `POST /api/aso/refresh/start` for a manual refresh or an auth resume. Manual completion feedback is shown only if the run returned by the manual start completes. An auth resume with a superseded `resumeRunId` receives `409 REFRESH_CHANGED`.
-6. Submit `{ runId }` via `POST /api/aso/refresh/stop`. A stop for an older run receives `409 REFRESH_CHANGED`, and the browser reads the current run again. A stop during candidate discovery prevents the first batch from starting. An active batch can finish before the manager marks the run stopped. If that batch requires reauthentication, the run is marked failed so the dashboard can recover it.
-7. A failed run that needs sign-in starts or joins the reauthentication flow used by keyword actions. The browser attempts one automatic resume for that run after the matching sign-in succeeds. Interactive prompts and sign-in failures appear in the shared auth modal.
-8. While refresh is paused on `requiresReauthentication=true`, dashboard keyword mutations (`Add Keywords`, `Retry Failed`) stay disabled until reauthentication succeeds.
+3. Run the shared keyword pipeline with one saved-session renewal and one credential sign-in allowance for the logical refresh. The refresh pauses before the next batch while a foreground mutation is active. Transient batch errors get one bounded retry, and active Apple retry deadlines defer their affected keywords.
+4. Publish the run ID and state through `GET /api/aso/refresh-status`. A pending Apple sign-in shares its `authOperationId` with the browser. When Apple needs input, the browser opens the existing auth dialog. Saved credentials can complete the refresh with the browser closed.
+5. Sign-in resumes the same batch in the same run. Persistent rejection ends the logical refresh and sets `requiresReauthentication=true`. Use `POST /api/aso/refresh/start` for a fresh explicit run. A stale auth resume receives `409 REFRESH_CHANGED`.
+6. Submit `{ runId }` via `POST /api/aso/refresh/stop`. A stop for an older run receives `409 REFRESH_CHANGED`. A stop during candidate discovery prevents the first batch from starting. A stop during sign-in releases the refresh and prevents that batch from replaying. An already active batch can finish at the next batch boundary.
+7. An inaccessible Primary App ID ends the run with `PRIMARY_APP_ID_RECONFIGURE_REQUIRED`. The browser opens setup. Saving the replacement starts one new run with the original recovery allowance.
 
 ## Flow E: App Doc Hydration
 - `GET /api/apps` (cached sidebar list):
@@ -301,10 +290,10 @@ Accepted row fields:
 
 ## Flow G: CLI Auth-Only (`aso auth`)
 1. Try reusing cached Apple session cookies first (non-interactive validation).
-2. If cached session is valid, refresh and save cookie/auth state, then exit.
+2. A renewed session is reusable when it contains cookies scoped to the Search Ads API. Save the renewed session and exit.
 3. If cached session is invalid:
    - Use saved credentials when macOS Keychain is available.
-   - Prompt for credentials when they are missing or invalid. Offer to remember them only when macOS Keychain is available.
+   - Prompt for missing credentials or a replacement after Apple explicitly rejects the saved password. Account setup errors preserve saved credentials. Offer to remember credentials when macOS Keychain is available.
 4. Complete Apple login + 2FA as needed, save refreshed cookie/auth state, then exit.
 5. Exit without dashboard startup, keyword fetch, or Primary App ID resolution.
 6. This uses the same auth service that powers dashboard browser prompts; only the prompt transport differs.
@@ -315,13 +304,12 @@ Accepted row fields:
 - Otherwise, default to trusted-device flow with optional SMS/phone selection.
 
 ## Flow H: Credential Reset (`aso reset-credentials`)
-1. Clear saved ASO credentials if macOS Keychain is available.
-2. Clear saved ASO cookies.
-3. Exit without dashboard startup, keyword fetch, or reauthentication.
+1. Attempt both removals, covering macOS Keychain credentials and local Apple Ads cookies.
+2. An empty store counts as cleared. A removal failure names the affected store and exits with a nonzero status. The command can be repeated after a partial reset.
 
 ## Prompt / TTY Contract
 - Shared services emit structured setup/auth prompts instead of hard-coding surface-specific UX.
 - CLI fulfills those prompts through an interactive terminal (`stdin` + `stdout` TTY).
 - Dashboard fulfills those prompts through local prompt-session APIs and browser modals.
 - When prompt-required auth runs in a non-interactive surface with no prompt handler (for example `--stdout`), auth fails with explicit actionable guidance.
-- `aso keywords --stdout` keeps machine-friendly behavior: JSON-only stdout (success envelope or failure envelope), silent session reuse only, and no interactive auth prompts.
+- `aso keywords --stdout` keeps machine-friendly behavior: JSON-only stdout (success envelope or failure envelope), silent session renewal and saved-credential sign-in, and zero interactive prompts.

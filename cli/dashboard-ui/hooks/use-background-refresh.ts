@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { apiWrite, getDashboardApiErrorCode, toActionableErrorMessage } from "../app-helpers";
-import type { DashboardAuthStatus } from "./use-auth-flow";
+import { DashboardApiError, apiWrite, getDashboardApiErrorCode, toActionableErrorMessage } from "../app-helpers";
 import { useStatusPoll } from "./use-status-poll";
 
 const REFRESH_STATUS_POLL_MS = 10_000;
@@ -12,6 +11,9 @@ type RefreshSnapshot = {
   startedAt: string | null;
   finishedAt: string | null;
   requiresReauthentication: boolean;
+  authOperationId?: string;
+  errorCode?: string;
+  lastError?: string | null;
   stopRequested?: boolean;
   retryAt?: number | null;
   counters: {
@@ -24,16 +26,15 @@ type RefreshSnapshot = {
 type RefreshRun = {
   snapshot: RefreshSnapshot;
   showCompletion: boolean;
-  recovery?: "sign-in" | "signed-in" | "unavailable";
 };
 
-type RefreshCommand = { kind: "start" } | { kind: "stop" | "resume"; runId: string };
+type RefreshCommand = { kind: "start" } | { kind: "stop"; runId: string };
 type RefreshView = { run: RefreshRun | null; command: RefreshCommand | null };
 type RefreshBanner = { text: string; tone: "muted" | "error"; canRetry?: boolean };
 
 type BackgroundRefreshOptions = {
-  authStatus: DashboardAuthStatus;
-  requestReauthentication: () => Promise<boolean>;
+  observeSignIn: (operationId: string) => Promise<boolean>;
+  openSetupForAccessError: (error: unknown) => boolean;
   onRunCompleted: () => Promise<unknown>;
   showError: (message: string) => void;
 };
@@ -42,36 +43,22 @@ function runKey(snapshot: RefreshSnapshot): string | null {
   return snapshot.runId ?? snapshot.startedAt ?? snapshot.finishedAt ?? null;
 }
 
-function blocksKeywordMutations(view: RefreshView, authStatus: DashboardAuthStatus): boolean {
-  if (!view.run?.snapshot.requiresReauthentication) return false;
-  if (view.command?.kind === "resume") return true;
-  return view.run.recovery !== "signed-in" && !(
-    view.run.recovery === "unavailable" && authStatus === "succeeded"
-  );
-}
-
 function getBanner(
   { run, command }: RefreshView,
-  authStatus: DashboardAuthStatus,
-  checkingKeywordSignIn: boolean,
-  blockedBySignIn: boolean
+  checkingKeywordSignIn: boolean
 ): RefreshBanner | null {
-  if (command?.kind === "resume") return { text: "Resuming background refresh...", tone: "muted" };
-  if (run?.recovery === "sign-in" && authStatus !== "failed") {
+  if (checkingKeywordSignIn) {
     return { text: "Reauthenticating with Apple...", tone: "muted" };
   }
-  if (checkingKeywordSignIn) {
-    return { text: "Reauthenticating with Apple...", tone: blockedBySignIn ? "error" : "muted" };
-  }
-  if (blockedBySignIn) return { text: "Apple reauthentication required.", tone: "error" };
   if (command?.kind === "start") return { text: "Refreshing local data in background...", tone: "muted" };
   if (!run) return null;
-  const { status, counters, retryAt, stopRequested } = run.snapshot;
+  const { status, counters, retryAt, stopRequested, authOperationId, errorCode, requiresReauthentication } = run.snapshot;
   if (status === "completed" && run.showCompletion) return { text: "Refreshed.", tone: "muted" };
   const { eligibleKeywordCount, refreshedKeywordCount, failedKeywordCount = 0 } = counters;
   const progress = eligibleKeywordCount > 0 ? `${refreshedKeywordCount}/${eligibleKeywordCount} keywords` : "";
   if (status === "running") {
     if (command?.kind === "stop" || stopRequested) return { text: "Stopping background refresh...", tone: "muted" };
+    if (authOperationId) return { text: "Reauthenticating with Apple...", tone: "muted" };
     if (retryAt != null) {
       const time = new Date(retryAt).toLocaleTimeString(undefined, {
         hour: "numeric", minute: "2-digit", second: "2-digit",
@@ -81,6 +68,12 @@ function getBanner(
     return { text: `Refreshing local data in background${progress ? ` (${progress})` : ""}...`, tone: "muted" };
   }
   if (status === "failed") {
+    if (errorCode === "PRIMARY_APP_ID_RECONFIGURE_REQUIRED") {
+      return { text: "Choose an accessible Primary App ID to resume background refresh.", tone: "error", canRetry: true };
+    }
+    if (requiresReauthentication) {
+      return { text: "Apple Search Ads sign-in failed. Retry background refresh when you’re ready to sign in.", tone: "error", canRetry: true };
+    }
     const text = failedKeywordCount > 0
       ? `Refreshed ${progress}. ${failedKeywordCount} failed.`
       : "Background refresh failed.";
@@ -90,11 +83,12 @@ function getBanner(
 }
 
 export function useBackgroundRefresh({
-  authStatus, requestReauthentication, onRunCompleted, showError,
+  observeSignIn, openSetupForAccessError, onRunCompleted, showError,
 }: BackgroundRefreshOptions) {
   const [view, setView] = useState<RefreshView>({ run: null, command: null });
   const current = useRef(view);
   const syncedCompletion = useRef<string | null>(null);
+  const requestedSetupForRun = useRef<string | null>(null);
 
   const publish = useCallback((next: RefreshView) => {
     current.current = next;
@@ -107,19 +101,13 @@ export function useBackgroundRefresh({
     const sameRun = key !== null && previous !== null && runKey(previous.snapshot) === key;
     const showCompletion = key !== null && (manualStart || (sameRun && previous.showCompletion)) &&
       (snapshot.status === "running" || snapshot.status === "completed");
-    const recovery = sameRun && snapshot.status === "failed" && snapshot.requiresReauthentication
-      ? previous.recovery
-      : undefined;
-    publish({
-      ...current.current,
-      run: { snapshot, showCompletion, recovery },
-    });
+    publish({ ...current.current, run: { snapshot, showCompletion } });
   }, [publish]);
 
   const snapshot = view.run?.snapshot;
   const beginCommand = useStatusPoll(
     "/api/aso/refresh-status",
-    !snapshot || snapshot.status === "idle" || snapshot.status === "running" || snapshot.requiresReauthentication,
+    !snapshot || snapshot.status === "idle" || snapshot.status === "running" || Boolean(snapshot.errorCode),
     REFRESH_STATUS_POLL_MS,
     observeStatus
   );
@@ -128,19 +116,19 @@ export function useBackgroundRefresh({
     const run = current.current.run;
     const snapshot = run?.snapshot;
     if (command.kind === "start") {
-      if (snapshot?.status === "running" || blocksKeywordMutations(current.current, authStatus)) return;
+      if (snapshot?.status === "running") return;
+      if (snapshot?.errorCode === "PRIMARY_APP_ID_RECONFIGURE_REQUIRED") {
+        openSetupForAccessError(new DashboardApiError(snapshot.lastError ?? "", 403, snapshot.errorCode));
+        return;
+      }
     } else {
       if (snapshot?.runId !== command.runId) return;
       if (command.kind === "stop" && (snapshot.status !== "running" || snapshot.stopRequested)) return;
-      if (command.kind === "resume" && run?.recovery !== "sign-in") return;
     }
 
     const finish = beginCommand();
     if (!finish) return;
-    publish({
-      command,
-      run: command.kind === "resume" && run ? { ...run, recovery: "signed-in" } : run,
-    });
+    publish({ command, run });
     try {
       if (command.kind === "stop") {
         const result = await apiWrite<RefreshSnapshot>("POST", "/api/aso/refresh/stop", { runId: command.runId });
@@ -148,11 +136,8 @@ export function useBackgroundRefresh({
           observeStatus(result);
         }
       } else {
-        const path = command.kind === "resume"
-          ? `/api/aso/refresh/start?resumeRunId=${encodeURIComponent(command.runId)}`
-          : "/api/aso/refresh/start";
-        const result = await apiWrite<RefreshSnapshot>("POST", path, {});
-        observeStatus(result, command.kind === "start");
+        const result = await apiWrite<RefreshSnapshot>("POST", "/api/aso/refresh/start", {});
+        observeStatus(result, true);
       }
     } catch (error) {
       // A superseded command leaves the last observation in place until the next status read.
@@ -165,25 +150,19 @@ export function useBackgroundRefresh({
       publish({ ...current.current, command: null });
       finish();
     }
-  }, [authStatus, beginCommand, observeStatus, publish, showError]);
+  }, [beginCommand, observeStatus, openSetupForAccessError, publish, showError]);
+
+  const authOperationId = snapshot?.authOperationId;
+  useEffect(() => {
+    if (authOperationId) void observeSignIn(authOperationId);
+  }, [authOperationId, observeSignIn]);
 
   useEffect(() => {
-    const run = current.current.run;
-    if (!run || run.recovery || run.snapshot.status !== "failed" || !run.snapshot.requiresReauthentication) return;
-    const { runId } = run.snapshot;
-    if (!runId) return;
-
-    publish({ ...current.current, run: { ...run, recovery: "sign-in" } });
-    void requestReauthentication().then((succeeded) => {
-      const latest = current.current.run;
-      if (!latest || latest.snapshot.runId !== runId || latest.recovery !== "sign-in") return;
-      if (succeeded) {
-        void runCommand({ kind: "resume", runId });
-      } else {
-        publish({ ...current.current, run: { ...latest, recovery: "unavailable" } });
-      }
-    });
-  }, [view.run, requestReauthentication, runCommand, publish]);
+    if (snapshot?.errorCode !== "PRIMARY_APP_ID_RECONFIGURE_REQUIRED" ||
+        !snapshot.runId || requestedSetupForRun.current === snapshot.runId) return;
+    requestedSetupForRun.current = snapshot.runId;
+    openSetupForAccessError(new DashboardApiError(snapshot.lastError ?? "", 403, snapshot.errorCode));
+  }, [snapshot, openSetupForAccessError]);
 
   const completedKey = snapshot?.status === "completed" ? runKey(snapshot) : null;
   useEffect(() => {
@@ -215,15 +194,13 @@ export function useBackgroundRefresh({
   const settingsAction = running && snapshot.runId && !stopping && !view.command
     ? "stop"
     : settingsStatus ? null : "start";
-  const blockedBySignIn = blocksKeywordMutations(view, authStatus);
   const settledDataKey = snapshot && !running &&
     (snapshot.counters.refreshedKeywordCount > 0 || (snapshot.counters.failedKeywordCount ?? 0) > 0)
     ? runKey(snapshot)
     : null;
 
   return {
-    getBanner: (checkingKeywordSignIn: boolean) => getBanner(view, authStatus, checkingKeywordSignIn, blockedBySignIn),
-    blockedBySignIn,
+    getBanner: (checkingKeywordSignIn: boolean) => getBanner(view, checkingKeywordSignIn),
     settingsStatus,
     settingsAction,
     settledDataKey,

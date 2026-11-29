@@ -6,6 +6,7 @@ import { logger } from "../../utils/logger";
 const SECURITY_PATH = "/usr/bin/security";
 const SERVICE_NAME = "aso.cli.apple";
 const ACCOUNT_NAME = "default";
+const ITEM_NOT_FOUND_EXIT_CODE = -25300 & 0xff; // errSecItemNotFound as a process exit status.
 
 export interface AppleLoginCredentials {
   appleId: string;
@@ -76,7 +77,7 @@ export class AsoKeychainService {
   }
 
   async clearCredentials(): Promise<void> {
-    if (!(await this.isAvailable())) return;
+    if (platform() !== "darwin") return;
     try {
       await runSecurityCommand([
         "delete-generic-password",
@@ -85,8 +86,8 @@ export class AsoKeychainService {
         "-a",
         ACCOUNT_NAME,
       ]);
-    } catch {
-      return;
+    } catch (error) {
+      if ((error as { code?: unknown })?.code !== ITEM_NOT_FOUND_EXIT_CODE) throw error;
     }
   }
 }

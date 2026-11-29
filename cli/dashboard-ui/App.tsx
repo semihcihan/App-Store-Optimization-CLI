@@ -17,8 +17,8 @@ export function App() {
   const auth = useAuthFlow();
   const setup = usePrimaryAppSetupFlow();
   const refresh = useBackgroundRefresh({
-    authStatus: auth.authStatus,
-    requestReauthentication: auth.requestRefreshReauthentication,
+    observeSignIn: auth.observeSignIn,
+    openSetupForAccessError: setup.openSetupModalForPrimaryAppAccessError,
     onRunCompleted: sidebar.loadApps,
     showError: feedback.setErrorText,
   });

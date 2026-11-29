@@ -127,9 +127,10 @@ export class AsoCookieStoreService {
 
   async clearCookies(): Promise<void> {
     try {
+      await fs.stat(path.dirname(this.cookiePath));
       await this.withWriteLock(() => fs.unlink(this.cookiePath));
-    } catch {
-      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
     }
   }
 }

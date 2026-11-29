@@ -47,6 +47,24 @@ describe("aso-apple-popularity-client", () => {
     delete process.env.ASO_RETRY_JITTER_FACTOR;
   });
 
+  it("preserves a followed sign-in destination and strips cookies on redirected paths", async () => {
+    mockPost.mockResolvedValueOnce({
+      status: 200,
+      headers: {},
+      data: "<html>Sign in</html>",
+      request: { res: { responseUrl: "https://idmsa.apple.com/IDMSWebAuth/signin" } },
+    });
+    await expect(requestPopularitiesWithKwsRetry(["term"], "api=fixture", "adam"))
+      .resolves.toMatchObject({ statusCode: 200, requiresSignIn: true });
+
+    const [, , config] = mockPost.mock.calls[0] as unknown as [
+      string, unknown, { beforeRedirect: (options: { href: string; headers: Record<string, string> }) => void },
+    ];
+    const headers = { Cookie: "api=fixture", Origin: "https://app-ads.apple.com" };
+    config.beforeRedirect({ href: "https://app-ads.apple.com/cm/app", headers });
+    expect(headers).toEqual({ Origin: "https://app-ads.apple.com" });
+  });
+
   it("retries KWS_NO_ORG_CONTENT_PROVIDERS once and succeeds", async () => {
     (mockPost as any)
       .mockResolvedValueOnce({

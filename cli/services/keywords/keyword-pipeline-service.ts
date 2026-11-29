@@ -1,6 +1,7 @@
 import { logger } from "../../utils/logger";
 import {
   asoPopularityService,
+  type FetchKeywordPopularitiesOptions,
   summarizeFailedPopularityKeywords,
 } from "./aso-popularity-service";
 import type {
@@ -56,16 +57,13 @@ export type KeywordPopularityStageResult = {
   filteredOut: FilteredKeyword[];
 };
 
-type KeywordPopularityStageOptions = {
-  allowInteractiveAuthRecovery?: boolean;
+type KeywordPopularityStageOptions = FetchKeywordPopularitiesOptions & {
   filters?: KeywordFilterOptions;
 };
 
 export type KeywordFetchOptions = KeywordPopularityStageOptions;
 
-export type ForceRefreshOptions = {
-  allowInteractiveAuthRecovery?: boolean;
-};
+export type ForceRefreshOptions = FetchKeywordPopularitiesOptions;
 
 export type KeywordFilterOptions = {
   minPopularity?: number;
@@ -461,14 +459,11 @@ export class KeywordPipelineService {
         `Cache misses requiring popularity fetch: ${classified.popularityFetchKeywords.length}. Fetching popularities locally...`
       );
       const popularityResult =
-        options?.allowInteractiveAuthRecovery === false
-          ? await asoPopularityService.fetchKeywordPopularitiesWithFailures(
-              classified.popularityFetchKeywords,
-              { allowInteractiveAuthRecovery: false }
-            )
-          : await asoPopularityService.fetchKeywordPopularitiesWithFailures(
-              classified.popularityFetchKeywords
-            );
+        await asoPopularityService.fetchKeywordPopularitiesWithFailures(
+          classified.popularityFetchKeywords,
+          ...(options?.authRecovery ? [{ authRecovery: options.authRecovery }] :
+            options?.allowInteractiveAuthRecovery === false ? [{ allowInteractiveAuthRecovery: false }] : [])
+        );
       const fetchedPopularityItems = classified.popularityFetchKeywords
         .filter((keyword) => popularityResult.popularities[keyword] != null)
         .map((keyword) => ({
@@ -758,13 +753,14 @@ export class KeywordPipelineService {
 
   async refreshStartup(
     country: string,
-    items: PendingKeywordPopularityItem[]
+    items: PendingKeywordPopularityItem[],
+    options: FetchKeywordPopularitiesOptions = { allowInteractiveAuthRecovery: false }
   ): Promise<Pick<KeywordFetchResult, "items" | "failedKeywords">> {
     const keywords = this.normalizeKeywords(items.map(({ keyword }) => keyword));
     if (keywords.length === 0) return this.createEmptyEnrichmentResult();
 
     return this.collectKeywordResults(country, keywords, {
-      allowInteractiveAuthRecovery: false,
+      ...options,
       deferCooldowns: true,
     });
   }
@@ -785,14 +781,10 @@ export class KeywordPipelineService {
     }
 
     const popularityResult =
-      options?.allowInteractiveAuthRecovery === false
-        ? await asoPopularityService.fetchKeywordPopularitiesWithFailures(
-            normalizedKeywords,
-            { allowInteractiveAuthRecovery: false }
-          )
-        : await asoPopularityService.fetchKeywordPopularitiesWithFailures(
-            normalizedKeywords
-          );
+      await asoPopularityService.fetchKeywordPopularitiesWithFailures(
+        normalizedKeywords,
+        ...(options ? [options] : [])
+      );
     const popularityFailureKeywords = new Set(
       popularityResult.failedKeywords.map((failure) =>
         normalizeKeyword(failure.keyword)
@@ -928,7 +920,11 @@ export class KeywordPipelineService {
     };
   }
 
-  async retryKeywordMetrics(country: string, keywords: string[]): Promise<{
+  async retryKeywordMetrics(
+    country: string,
+    keywords: string[],
+    options: FetchKeywordPopularitiesOptions = { allowInteractiveAuthRecovery: false }
+  ): Promise<{
     retriedKeywords: Set<string>;
     searchAdsUnavailable?: boolean;
   }> {
@@ -954,9 +950,7 @@ export class KeywordPipelineService {
         }
       }
 
-      const refreshed = await this.forceRefresh(country, popularityRetries, {
-        allowInteractiveAuthRecovery: false,
-      });
+      const refreshed = await this.forceRefresh(country, popularityRetries, options);
       searchAdsUnavailable ||= hasSearchAdsUnavailableFailure(refreshed.failedKeywords);
       await this.enrichAndPersist(country, enrichmentRetries);
       if (orderRetries.length > 0) {

@@ -63,12 +63,13 @@ export class DashboardApiError extends Error {
   removalIds?: Record<string, string | null>;
   operationId?: string;
   retryResumeId?: string;
+  actionResumeId?: string;
 
   constructor(
     message: string,
     status: number,
     errorCode?: string,
-    details?: { removalIds?: Record<string, string | null>; operationId?: string; retryResumeId?: string }
+    details?: { removalIds?: Record<string, string | null>; operationId?: string; retryResumeId?: string; actionResumeId?: string }
   ) {
     super(message);
     this.name = "DashboardApiError";
@@ -77,6 +78,7 @@ export class DashboardApiError extends Error {
     this.removalIds = details?.removalIds;
     this.operationId = details?.operationId;
     this.retryResumeId = details?.retryResumeId;
+    this.actionResumeId = details?.actionResumeId;
   }
 }
 

@@ -18,7 +18,7 @@ const DEFAULT_DASHBOARD_SETTINGS: DashboardSettings = {
 type DashboardSettingsDialogProps = {
   open: boolean;
   onClose: () => void;
-  refresh: Pick<ReturnType<typeof useBackgroundRefresh>, "settingsStatus" | "settingsAction" | "blockedBySignIn" | "start" | "stop">;
+  refresh: Pick<ReturnType<typeof useBackgroundRefresh>, "settingsStatus" | "settingsAction" | "start" | "stop">;
 };
 
 export function DashboardSettingsDialog({ open, onClose, refresh }: DashboardSettingsDialogProps) {
@@ -182,7 +182,6 @@ export function DashboardSettingsDialog({ open, onClose, refresh }: DashboardSet
                 id="settings-refresh-action"
                 type="button"
                 variant="outline"
-                disabled={refresh.blockedBySignIn}
                 onClick={() => {
                   void refresh.stop();
                 }}
@@ -194,7 +193,6 @@ export function DashboardSettingsDialog({ open, onClose, refresh }: DashboardSet
                 id="settings-refresh-action"
                 type="button"
                 variant="primary"
-                disabled={refresh.blockedBySignIn}
                 onClick={() => {
                   void refresh.start();
                 }}

@@ -1,4 +1,5 @@
 import * as http from "http";
+import type { DashboardSignIn } from "../auth-state";
 
 export type AsoApiAppDoc = {
   appId: string;
@@ -31,6 +32,7 @@ export type AsoRouteDeps = {
     error: unknown,
     metadata: Record<string, unknown>
   ) => void;
-  activeDashboardAuthId: () => string | null;
+  activeSignIn: () => DashboardSignIn | undefined;
+  signInWithCredentials: () => DashboardSignIn;
   isTruthyQueryParam: (value: string | undefined) => boolean;
 };

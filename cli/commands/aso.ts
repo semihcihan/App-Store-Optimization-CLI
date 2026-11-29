@@ -4,6 +4,7 @@ import { startDashboard } from "../dashboard-server";
 import { asoKeychainService } from "../services/auth/aso-keychain-service";
 import { asoCookieStoreService } from "../services/auth/aso-cookie-store-service";
 import { resolveAsoAdamId } from "../services/keywords/aso-adam-id-service";
+import { PopularityAuthRecovery } from "../services/keywords/aso-popularity-service";
 import { asoAuthService } from "../services/auth/aso-auth-service";
 import {
   resolveKeywordAssociationAppId,
@@ -26,17 +27,8 @@ import {
   normalizeCountry,
 } from "../domain/keywords/policy";
 
-const AUTH_REAUTH_REQUIRED_ERROR_CODE = "ASO_AUTH_REAUTH_REQUIRED";
 const STDOUT_INTERACTIVE_AUTH_REQUIRED_MESSAGE =
   "This run needs interactive Apple Search Ads reauthentication. Run 'aso auth' in a terminal, then retry this command with --stdout.";
-
-function isAuthReauthRequiredError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    (error as { code?: string }).code === AUTH_REAUTH_REQUIRED_ERROR_CODE
-  );
-}
 
 function parseOptionalThreshold(
   value: unknown,
@@ -74,34 +66,6 @@ function persistKeywordsToApp(
       appId: appId?.trim() || "research",
     }
   );
-}
-
-async function fetchKeywordsForStdout(
-  country: string,
-  keywords: string[],
-  filters: { minPopularity?: number; maxDifficulty?: number }
-): Promise<KeywordFetchResult> {
-  try {
-    return await keywordPipelineService.run(country, keywords, {
-      allowInteractiveAuthRecovery: false,
-      filters,
-    });
-  } catch (error) {
-    if (!isAuthReauthRequiredError(error)) {
-      throw error;
-    }
-  }
-
-  await asoAuthService.reAuthenticate({
-    onUserActionRequired: () => {
-      throw new Error(STDOUT_INTERACTIVE_AUTH_REQUIRED_MESSAGE);
-    },
-  });
-
-  return keywordPipelineService.run(country, keywords, {
-    allowInteractiveAuthRecovery: false,
-    filters,
-  });
 }
 
 function isExcludeExistingEnabled(argv: Record<string, unknown>): boolean {
@@ -173,9 +137,19 @@ async function runKeywordFetch(
     };
   }
 
-  return stdout
-    ? fetchKeywordsForStdout(country, keywords, filters)
-    : keywordPipelineService.run(country, keywords, { filters });
+  const authRecovery = stdout ? new PopularityAuthRecovery(() =>
+    asoAuthService.reAuthenticate({
+      skipSavedSession: true,
+      silent: true,
+      onUserActionRequired: () => {
+        throw new Error(STDOUT_INTERACTIVE_AUTH_REQUIRED_MESSAGE);
+      },
+    })
+  ) : undefined;
+  return keywordPipelineService.run(country, keywords, {
+    filters,
+    ...(authRecovery && { authRecovery }),
+  });
 }
 
 const asoCommand: CommandModule = {
@@ -249,8 +223,17 @@ const asoCommand: CommandModule = {
     const primaryAppId = argv["primary-app-id"] as string | undefined;
 
     if (subcommand === "reset-credentials") {
-      await asoKeychainService.clearCredentials();
-      await asoCookieStoreService.clearCookies();
+      const [keychain, cookies] = await Promise.allSettled([
+        asoKeychainService.clearCredentials(),
+        asoCookieStoreService.clearCookies(),
+      ]);
+      const failures = [
+        ...(keychain.status === "rejected" ? ["macOS Keychain credentials"] : []),
+        ...(cookies.status === "rejected" ? ["local Apple Search Ads cookies"] : []),
+      ];
+      if (failures.length) {
+        throw new Error(`Could not remove ${failures.join(" and ")}. Check access to the affected store and retry 'aso reset-credentials'.`);
+      }
       logger.info("Reset ASO credentials/cookies.");
       return;
     }

@@ -18,6 +18,7 @@ import {
   reportAppleContractChange,
   withAppleHttpTraceContext,
 } from "../keywords/apple-http-trace";
+import { APPLE_POPULARITY_URL, isAppleSignInUrl } from "../../shared/aso-apple-endpoints";
 import { ASO_ENV } from "../../shared/aso-env";
 import { getAppleRetryAfterMs } from "../../shared/aso-retry-delay";
 import { getAsoResilienceConfig } from "../../shared/aso-resilience";
@@ -92,6 +93,8 @@ export type ReauthUserActionReason =
 export type ReAuthenticateOptions = {
   onUserActionRequired?: (reason: ReauthUserActionReason) => void;
   forcePromptCredentials?: boolean;
+  skipSavedSession?: boolean;
+  silent?: boolean;
   resetStoredCredentials?: boolean;
   rememberCredentialsByDefault?: boolean;
   promptHandler?: AsoPromptHandler;
@@ -263,10 +266,6 @@ function hostMatchesDomain(host: string, cookieDomain: string): boolean {
 
 function nowInSeconds(): number {
   return Math.floor(Date.now() / 1000);
-}
-
-function toCookieHeader(cookies: StoredCookie[]): string {
-  return cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
 }
 
 function sleep(ms: number): Promise<void> {
@@ -459,11 +458,11 @@ function responseHasItctxCookie(response: AxiosResponse): boolean {
   ];
   if (Array.isArray(setCookie)) {
     return setCookie.some((entry) =>
-      String(entry).toLowerCase().includes("itctx")
+      /^\s*itctx=/i.test(String(entry))
     );
   }
   if (setCookie !== undefined && setCookie !== null) {
-    return String(setCookie).toLowerCase().includes("itctx");
+    return /^\s*itctx=/i.test(String(setCookie));
   }
   return false;
 }
@@ -505,7 +504,6 @@ function inferAppleAuthFailureReason(
   status: number,
   payload: unknown
 ): AppleAuthFailureReason {
-  if (status === 403) return "invalid_credentials";
   if (status === 409) return "two_factor_required";
   if (status === 412) return "upgrade_required";
   if (
@@ -652,7 +650,8 @@ class CookieJar {
     const validCookies = Array.from(this.byKey.values()).filter((cookie) => {
       if (cookie.expires > 0 && cookie.expires < now) return false;
       if (!hostMatchesDomain(targetHost, cookie.domain)) return false;
-      if (!targetPath.startsWith(cookie.path || "/")) return false;
+      const path = cookie.path || "/";
+      if (targetPath !== path && !targetPath.startsWith(path.endsWith("/") ? path : `${path}/`)) return false;
       if (cookie.secure && !isHttps) return false;
       return true;
     });
@@ -1090,13 +1089,14 @@ export class AsoAuthEngine {
   private async handlePostLoginResponse(
     response: AxiosResponse
   ): Promise<void> {
-    if (response.status === 403) {
+    if (response.status >= 400 && responseHasItctxCookie(response)) {
       throw this.withAppleAuthTrace(
         new AppleAuthResponseError({
-          message: "Invalid Apple ID credentials",
+          message:
+            "Apple ID is not enabled for App Store Connect. Sign in on the web once and verify account access.",
           status: response.status,
           payload: response.data,
-          reason: "invalid_credentials",
+          reason: "account_setup_required",
         }),
         "signin-complete",
         {
@@ -1104,6 +1104,7 @@ export class AsoAuthEngine {
         }
       );
     }
+
     if (response.status === 409) {
       const headers = this.extractSessionHeaders(response);
       const latestHeaders = await this.handleTwoFactor(headers);
@@ -1144,22 +1145,6 @@ export class AsoAuthEngine {
         {
           status: response.status,
           authType,
-        }
-      );
-    }
-
-    if (responseHasItctxCookie(response)) {
-      throw this.withAppleAuthTrace(
-        new AppleAuthResponseError({
-          message:
-            "Apple ID is not enabled for App Store Connect. Sign in on the web once and verify account access.",
-          status: response.status,
-          payload: response.data,
-          reason: "account_setup_required",
-        }),
-        "signin-complete",
-        {
-          status: response.status,
         }
       );
     }
@@ -1687,10 +1672,11 @@ export class AsoAuthEngine {
 
     if (this.spinner)
       this.spinner.text = "Establishing trusted Apple session...";
+    const verifiedHeaders = this.mergeSessionHeaders(latestHeadersFromChallenge, verifyResponse);
     const trustResponse = await this.client.request({
       method: "get",
       url: `${APPLE_IDMSA_BASE_URL}/2sv/trust`,
-      headers: this.twoFactorHeaders(latestHeadersFromChallenge),
+      headers: this.twoFactorHeaders(verifiedHeaders),
     });
     if (trustResponse.status < 200 || trustResponse.status >= 300) {
       logger.debug(
@@ -1707,10 +1693,7 @@ export class AsoAuthEngine {
       );
     }
     if (this.spinner) this.spinner.text = "2FA verification successful.";
-    return this.mergeSessionHeaders(
-      this.mergeSessionHeaders(latestHeadersFromChallenge, verifyResponse),
-      trustResponse
-    );
+    return this.mergeSessionHeaders(verifiedHeaders, trustResponse);
   }
 
   private async followSingleRedirectHop(url: string): Promise<{
@@ -1897,6 +1880,7 @@ export class AsoAuthEngine {
 
 export class AsoAuthService {
   private savedSessionRefresh: Promise<CookieJar | null> | null = null;
+  private credentialSignIn: Promise<string> | null = null;
 
   constructor(private readonly cookieStore = asoCookieStoreService) {}
 
@@ -1908,47 +1892,46 @@ export class AsoAuthService {
   async isAppAdsSignInRequired(): Promise<boolean> {
     const jar = new CookieJar(await this.cookieStore.loadCookies());
     try {
-      const response = await new AsoAuthHttpClient(jar).request({
-        method: "get",
-        url: APPLE_APP_ADS_URL,
-        maxRedirects: 0,
-        timeout: 5000,
-        // Apple can close the connection after returning 503 for the popularity request.
-        httpsAgent: false,
-      });
-      const location = response.headers.location;
-      if (
-        response.status < 300 ||
-        response.status >= 400 ||
-        typeof location !== "string"
-      ) {
-        return false;
+      const client = new AsoAuthHttpClient(jar);
+      let currentUrl = APPLE_APP_ADS_URL;
+      const visited = new Set<string>();
+      while (visited.size < 6 && !visited.has(currentUrl)) {
+        visited.add(currentUrl);
+        const response = await client.request({
+          method: "get",
+          url: currentUrl,
+          maxRedirects: 0,
+          timeout: 5000,
+          // Apple can close the connection after returning 503 for popularity.
+          httpsAgent: false,
+        });
+        if (isAppleSignInUrl(response.request?.res?.responseUrl)) return true;
+        const location = response.headers.location;
+        if (response.status < 300 || response.status >= 400 || typeof location !== "string") return false;
+        const next = new URL(location, currentUrl);
+        if (isAppleSignInUrl(next.href)) return true;
+        if (next.origin !== new URL(APPLE_APP_ADS_URL).origin &&
+            next.origin !== new URL(APPLE_SEARCH_ADS_URL).origin) return false;
+        currentUrl = next.href;
       }
-      const redirect = new URL(location, APPLE_APP_ADS_URL);
-      const signIn = new URL(APPLE_IDMS_WEB_AUTH_SIGNIN_POST_URL);
-      return (
-        redirect.origin === signIn.origin &&
-        redirect.pathname.toLowerCase() === signIn.pathname.toLowerCase()
-      );
+      return false;
     } catch {
       // An inconclusive check leaves the original popularity failure in place.
       return false;
     }
   }
 
-  private async reuseSavedAppAdsSession(mode: "silent" | "sign-in", spinner?: Ora): Promise<CookieJar | null> {
+  private async reuseSavedAppAdsSession(mode: "silent" | "sign-in"): Promise<CookieJar | null> {
     const startedAt = Date.now();
     const session = await this.cookieStore.loadSession();
     if (!session?.cookies.length) return null;
 
     const jar = new CookieJar(session.cookies);
-    const engine = new AsoAuthEngine(new AsoAuthHttpClient(jar), ASO_ENV.authMode, spinner);
-    if (spinner) spinner.text = "Checking existing Apple session...";
+    const engine = new AsoAuthEngine(new AsoAuthHttpClient(jar), ASO_ENV.authMode);
     let phase: "establish-session" | "save-cookies" = "establish-session";
     try {
       await engine.establishAppAdsSession(undefined, mode === "silent" ? { maxAttempts: 1 } : undefined);
       phase = "save-cookies";
-      if (spinner) spinner.text = "Saving refreshed Apple session...";
       const storedCookies = jar.toStoredCookies();
       if (
         !(await this.cookieStore.saveCookiesIfCurrent(storedCookies, session.version))
@@ -1988,7 +1971,23 @@ export class AsoAuthService {
   }
 
   async reAuthenticate(options?: ReAuthenticateOptions): Promise<string> {
-    const spinner = ora("Authenticating with Apple Search Ads...").start();
+    if (this.credentialSignIn) return this.credentialSignIn;
+    if (!options?.skipSavedSession && !options?.forcePromptCredentials && !options?.resetStoredCredentials) {
+      const jar = await this.reuseSavedAppAdsSession("sign-in");
+      const cookieHeader = jar?.toCookieHeaderFor(APPLE_POPULARITY_URL);
+      if (cookieHeader) {
+        logger.info("Apple authentication successful.");
+        return cookieHeader;
+      }
+    }
+
+    this.credentialSignIn ??= this.authenticateWithCredentials(options)
+      .finally(() => { this.credentialSignIn = null; });
+    return this.credentialSignIn;
+  }
+
+  private async authenticateWithCredentials(options?: ReAuthenticateOptions): Promise<string> {
+    const spinner = options?.silent ? undefined : ora("Authenticating with Apple Search Ads...").start();
     try {
       const authMode = ASO_ENV.authMode;
       const promptUser = async (
@@ -2010,18 +2009,18 @@ export class AsoAuthService {
           mode,
           spinner,
           options?.onUserActionRequired,
-          promptUser
+          options?.promptHandler || hasInteractiveTerminal() ? promptUser : undefined
         );
         await engine.ensureAuthenticated(credentials);
 
-        spinner.text = "Saving refreshed Apple session...";
+        if (spinner) spinner.text = "Saving refreshed Apple session...";
         const storedCookies = jar.toStoredCookies();
         await this.cookieStore.saveCookies(storedCookies);
         logger.debug(
           `[aso-auth] Saved ${storedCookies.length} cookies using mode=${mode}`
         );
-        spinner.succeed("Apple authentication successful.");
-        return toCookieHeader(storedCookies);
+        spinner?.succeed("Apple authentication successful.");
+        return jar.toCookieHeaderFor(APPLE_POPULARITY_URL);
       };
 
       const promptForCredentials = async (): Promise<{
@@ -2070,15 +2069,6 @@ export class AsoAuthService {
         await asoKeychainService.clearCredentials();
       }
 
-      if (!options?.forcePromptCredentials && !options?.resetStoredCredentials) {
-        const jar = await this.reuseSavedAppAdsSession("sign-in", spinner);
-        const cookieHeader = jar?.toCookieHeaderFor(APPLE_SEARCH_ADS_URL);
-        if (cookieHeader) {
-          spinner.succeed("Apple authentication successful.");
-          return cookieHeader;
-        }
-      }
-
       const keychainCredentials = options?.forcePromptCredentials
         ? null
         : await asoKeychainService.loadCredentials();
@@ -2105,7 +2095,9 @@ export class AsoAuthService {
         logger.debug(
           "[aso-auth] Stored keychain credentials were rejected by Apple. Clearing and prompting again."
         );
-        await asoKeychainService.clearCredentials();
+        await asoKeychainService.clearCredentials().catch(() => {
+          logger.warn("Could not remove rejected Apple credentials from macOS Keychain.");
+        });
         const fallbackPromptedCredentials = await promptForCredentials();
         const cookieHeader = await authenticateWith(
           fallbackPromptedCredentials.credentials
@@ -2119,7 +2111,7 @@ export class AsoAuthService {
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      spinner.fail(`Apple authentication failed: ${message}`);
+      spinner?.fail(`Apple authentication failed: ${message}`);
       throw error;
     }
   }

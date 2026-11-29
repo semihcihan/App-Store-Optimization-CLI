@@ -1,5 +1,6 @@
 import axios from "axios";
 import { logger } from "../../utils/logger";
+import { APPLE_POPULARITY_URL, isAppleSignInUrl } from "../../shared/aso-apple-endpoints";
 import { getAsoResilienceConfig } from "../../shared/aso-resilience";
 import { getRetryDelayMs as getSharedRetryDelayMs } from "../../shared/aso-retry-delay";
 import {
@@ -16,8 +17,6 @@ import {
   withAppleHttpTraceContext,
 } from "./apple-http-trace";
 
-const APPLE_POPULARITY_URL =
-  "https://app-ads.apple.com/cm/api/v2/keywords/popularities";
 const POPULARITY_COOLDOWN_SCOPE = "search-ads-popularity";
 const KWS_NO_ORG_CONTENT_PROVIDERS = "KWS_NO_ORG_CONTENT_PROVIDERS";
 
@@ -45,7 +44,10 @@ export type PopularityAttemptResult = {
   data: PopularityResponse;
   attempts: number;
   retryAt?: number;
+  requiresSignIn?: boolean;
 };
+
+export const getPopularityRetryCooldown = () => getAppleRetryCooldown(POPULARITY_COOLDOWN_SCOPE);
 
 const applePopularityClient = axios.create({
   timeout: 30000,
@@ -76,6 +78,7 @@ async function requestPopularitiesOnce(
   statusCode: number;
   data: PopularityResponse;
   headers?: Record<string, unknown>;
+  requiresSignIn?: boolean;
 }> {
   const requestUrl = `${APPLE_POPULARITY_URL}?adamId=${encodeURIComponent(adamId)}`;
   const requestBody = {
@@ -92,6 +95,14 @@ async function requestPopularitiesOnce(
       requestBody,
       {
         headers: requestHeaders,
+        beforeRedirect: (options) => {
+          const destination = new URL(options.href);
+          if (destination.origin === requestHeaders.Origin &&
+              destination.pathname === new URL(requestUrl).pathname) return;
+          for (const header of Object.keys(options.headers)) {
+            if (header.toLowerCase() === "cookie") delete options.headers[header];
+          }
+        },
       }
     );
 
@@ -99,6 +110,7 @@ async function requestPopularitiesOnce(
       statusCode: response.status,
       data: response.data || {},
       headers: response.headers as Record<string, unknown> | undefined,
+      requiresSignIn: isAppleSignInUrl(response.request?.res?.responseUrl),
     };
   } catch (error) {
     if (axios.isAxiosError<PopularityResponse>(error)) {
@@ -108,6 +120,7 @@ async function requestPopularitiesOnce(
           statusCode: response.status,
           data: response.data || {},
           headers: response.headers as Record<string, unknown>,
+          requiresSignIn: isAppleSignInUrl(response.request?.res?.responseUrl),
         };
       }
     }
@@ -156,17 +169,21 @@ export async function requestPopularitiesWithKwsRetry(
   terms: string[],
   cookieHeader: string,
   adamId: string,
-  options?: { maxAttempts?: number }
+  options?: { maxAttempts?: number; refreshCookieHeader?: () => Promise<string> }
 ): Promise<PopularityAttemptResult> {
   const resilience = getAsoResilienceConfig();
   const maxAttempts = Math.max(1, options?.maxAttempts ?? resilience.maxAttempts);
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    const active = getAppleRetryCooldown(POPULARITY_COOLDOWN_SCOPE);
+    const active = getPopularityRetryCooldown();
     if (active) {
       return { ...active, data: {}, attempts: attempt - 1 };
     }
     try {
-      const response = await requestPopularitiesOnce(terms, cookieHeader, adamId);
+      const header = attempt > 1 && options?.refreshCookieHeader
+        ? await options.refreshCookieHeader()
+        : cookieHeader;
+      if (!header) return { statusCode: 401, data: {}, attempts: attempt - 1, requiresSignIn: true };
+      const response = await requestPopularitiesOnce(terms, header, adamId);
       const cooldown = await recordAppleRetryAfter(
         POPULARITY_COOLDOWN_SCOPE,
         response.statusCode,
@@ -180,12 +197,13 @@ export async function requestPopularitiesWithKwsRetry(
             headers: response.headers,
             attempt,
           });
-      if (!retryable || attempt >= maxAttempts || delayMs > resilience.maxDelayMs) {
+      if (response.requiresSignIn || !retryable || attempt >= maxAttempts || delayMs > resilience.maxDelayMs) {
         return {
           statusCode: response.statusCode,
           data: response.data,
           attempts: attempt,
           ...(cooldown && { retryAt: cooldown.retryAt }),
+          ...(response.requiresSignIn && { requiresSignIn: true }),
         };
       }
       const cause = isNoOrgContentProvidersError(response.statusCode, response.data)

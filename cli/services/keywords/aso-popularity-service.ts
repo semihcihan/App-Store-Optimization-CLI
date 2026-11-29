@@ -1,9 +1,11 @@
 import { ContextualError } from "../../utils/error-handling-helpers";
 import { logger } from "../../utils/logger";
 import { asoAuthService } from "../auth/aso-auth-service";
+import { APPLE_POPULARITY_URL } from "../../shared/aso-apple-endpoints";
 import { AppleRetryCooldownError } from "../runtime/apple-retry-cooldown";
 import { getConfiguredAsoAdamId } from "./aso-adam-id-service";
 import {
+  getPopularityRetryCooldown,
   requestPopularitiesWithKwsRetry,
   type PopularityAttemptResult,
   type PopularityResponse,
@@ -26,12 +28,21 @@ import {
 const AUTH_REAUTH_REQUIRED_ERROR_CODE = "ASO_AUTH_REAUTH_REQUIRED";
 const NO_USER_OWNED_APPS_FOUND_CODE = "NO_USER_OWNED_APPS_FOUND_CODE";
 const KWS_NO_ORG_CONTENT_PROVIDERS = "KWS_NO_ORG_CONTENT_PROVIDERS";
-const APPLE_POPULARITY_URL =
-  "https://app-ads.apple.com/cm/api/v2/keywords/popularities";
-
-type FetchKeywordPopularitiesOptions = {
+export type FetchKeywordPopularitiesOptions = {
   allowInteractiveAuthRecovery?: boolean;
+  authRecovery?: PopularityAuthRecovery;
 };
+
+export class PopularityAuthRecovery {
+  triedRenewal = false;
+  triedSignIn = false;
+  signal?: AbortSignal;
+
+  constructor(
+    readonly signIn: () => Promise<unknown> = () => asoAuthService.reAuthenticate({ skipSavedSession: true }),
+    readonly activeSignIn?: () => Promise<unknown> | undefined
+  ) {}
+}
 
 type KeywordPopularityResult = {
   popularities: Record<string, number>;
@@ -41,9 +52,20 @@ type KeywordPopularityResult = {
 export class AsoAuthReauthRequiredError extends ContextualError {
   readonly code = AUTH_REAUTH_REQUIRED_ERROR_CODE;
 
+  constructor(message: string, readonly terminal = false) {
+    super(message);
+    Object.setPrototypeOf(this, new.target.prototype);
+    this.name = "AsoAuthReauthRequiredError";
+  }
+}
+
+export class PrimaryAppIdAccessError extends ContextualError {
+  readonly code = "PRIMARY_APP_ID_RECONFIGURE_REQUIRED";
+
   constructor(message: string) {
     super(message);
-    this.name = "AsoAuthReauthRequiredError";
+    Object.setPrototypeOf(this, new.target.prototype);
+    this.name = "PrimaryAppIdAccessError";
   }
 }
 
@@ -163,85 +185,109 @@ export class AsoPopularityService {
       `[aso-popularity] requesting popularities terms=${sanitizedKeywords.length} adamId=${adamId}`
     );
 
-    const allowInteractiveAuthRecovery =
-      options?.allowInteractiveAuthRecovery !== false;
-    let cookieHeader = await asoAuthService.getCookieHeader(APPLE_POPULARITY_URL);
+    const canSignIn = options?.allowInteractiveAuthRecovery !== false;
+    const recovery = options?.authRecovery ?? new PopularityAuthRecovery();
     let checkedAppAdsSession = false;
-    if (!cookieHeader.trim()) {
-      if (!allowInteractiveAuthRecovery) {
+    const authRequiredError = () => new AsoAuthReauthRequiredError(
+      recovery.triedSignIn
+        ? "Apple Search Ads rejected the session after sign-in. Run 'aso auth' to check your account access, then retry."
+        : "Apple Search Ads session expired. Reauthentication is required.",
+      recovery.triedSignIn
+    );
+
+    const awaitSignIn = async (pending: Promise<unknown>) => {
+      const signal = recovery.signal;
+      let abort: (() => void) | undefined;
+      try {
+        if (!signal) {
+          await pending;
+          return;
+        }
+        const stopped = new Promise<never>((_, reject) => {
+          abort = () => reject(signal.reason);
+          if (signal.aborted) abort();
+          else signal.addEventListener("abort", abort, { once: true });
+        });
+        await Promise.race([pending, stopped]);
+      } catch (error) {
+        if (signal?.aborted || error instanceof AppleRetryCooldownError) throw error;
         throw new AsoAuthReauthRequiredError(
-          "Apple Search Ads session expired. Reauthentication is required."
+          error instanceof Error ? error.message : "Apple Search Ads sign-in failed.",
+          true
         );
+      } finally {
+        if (abort) signal?.removeEventListener("abort", abort);
       }
-      logger.debug(
-        "[aso-popularity] no cached cookie header, reauthenticating"
-      );
-      cookieHeader = await asoAuthService.reAuthenticate();
-    }
+    };
+
     const requestWithAuthRecovery = async (
       terms: string[],
-      stageLabel: string,
-      options?: { maxAttempts?: number }
+      stage: string,
+      maxAttempts?: number
     ): Promise<PopularityAttemptResult> => {
-      logger.debug(
-        `[aso-popularity] sending ${stageLabel} request cookieHeaderLength=${cookieHeader.length} terms=${terms.length}`
-      );
-      let response = await requestPopularitiesWithKwsRetry(
-        terms,
-        cookieHeader,
-        adamId,
-        options
-      );
-      logPopularityResponse(stageLabel, response.statusCode, response.data);
-
-      // The popularity endpoint can return 503 for a session Apple Ads redirects to sign-in.
-      let authRequired = isAuthFailure(response.statusCode, response.data);
-      if (
-        response.statusCode === 503 &&
-        response.retryAt == null &&
-        !checkedAppAdsSession
-      ) {
+      let cookieHeader = "";
+      const readCookieHeader = async () => {
+        cookieHeader = await asoAuthService.getCookieHeader(APPLE_POPULARITY_URL);
+        return cookieHeader;
+      };
+      const request = async (label: string, attempts?: number) => {
+        recovery.signal?.throwIfAborted();
+        const response = await requestPopularitiesWithKwsRetry(terms, cookieHeader, adamId, {
+          maxAttempts: attempts,
+          refreshCookieHeader: readCookieHeader,
+        });
+        recovery.signal?.throwIfAborted();
+        logPopularityResponse(label, response.statusCode, response.data);
+        return response;
+      };
+      const hasCooldown = (response?: PopularityAttemptResult) =>
+        response?.statusCode === 429 || response?.retryAt != null;
+      const requiresSignIn = async (response: PopularityAttemptResult, afterSignIn = false) => {
+        if (hasCooldown(response) || isPrimaryAppIdAccessError(response.statusCode, response.data)) return false;
+        if (response.requiresSignIn || isAuthFailure(response.statusCode, response.data)) return true;
+        if (response.statusCode !== 503 || (!afterSignIn && checkedAppAdsSession)) return false;
         checkedAppAdsSession = true;
-        authRequired = await asoAuthService.isAppAdsSignInRequired();
-        if (!authRequired) {
-          // A reachable App Ads page does not establish that the popularity session is usable.
-          const refreshedHeader = await asoAuthService.refreshSavedAppAdsSession(
-            APPLE_POPULARITY_URL,
-            cookieHeader
-          );
-          if (refreshedHeader) {
-            cookieHeader = refreshedHeader;
-            response = await requestPopularitiesWithKwsRetry(terms, cookieHeader, adamId, { maxAttempts: 1 });
-            logPopularityResponse(`${stageLabel}-post-session-refresh`, response.statusCode, response.data);
-            authRequired = isAuthFailure(response.statusCode, response.data);
-          }
+        return asoAuthService.isAppAdsSignInRequired();
+      };
+      const readCooldown = (): PopularityAttemptResult | undefined => {
+        const cooldown = getPopularityRetryCooldown();
+        return cooldown ? { ...cooldown, data: {}, attempts: 0 } : undefined;
+      };
+      recovery.signal?.throwIfAborted();
+      const cooldown = readCooldown();
+      if (cooldown) return cooldown;
+
+      if (!recovery.triedSignIn && canSignIn) {
+        const pending = recovery.activeSignIn?.();
+        if (pending) {
+          recovery.triedSignIn = true;
+          await awaitSignIn(pending);
+        }
+      }
+      let response = await readCookieHeader() ? await request(stage, maxAttempts) : undefined;
+      let rejected = !response || await requiresSignIn(response);
+      const shouldRenew = rejected ? canSignIn : response?.statusCode === 503 && !hasCooldown(response);
+      if (shouldRenew && !recovery.triedRenewal && !recovery.triedSignIn) {
+        recovery.triedRenewal = true;
+        const renewed = await asoAuthService.refreshSavedAppAdsSession(APPLE_POPULARITY_URL, cookieHeader);
+        if (renewed && await readCookieHeader()) {
+          response = await request(`${stage}-post-session-refresh`, 1);
+          rejected = await requiresSignIn(response, rejected);
         }
       }
 
-      if (authRequired) {
-        if (!allowInteractiveAuthRecovery) {
-          throw new AsoAuthReauthRequiredError(
-            "Apple Search Ads session expired. Reauthentication is required."
-          );
-        }
-        logger.debug(
-          `[aso-popularity] ${stageLabel} auth failure detected, reauthenticating before retry`
-        );
-        cookieHeader = await asoAuthService.reAuthenticate();
-        response = await requestPopularitiesWithKwsRetry(
-          terms,
-          cookieHeader,
-          adamId,
-          options
-        );
-        logPopularityResponse(
-          `${stageLabel}-post-reauth`,
-          response.statusCode,
-          response.data
-        );
-      }
+      if (!rejected && response) return response;
+      if (!canSignIn || recovery.triedSignIn) throw authRequiredError();
 
-      return response;
+      recovery.signal?.throwIfAborted();
+      const newCooldown = readCooldown();
+      if (newCooldown) return newCooldown;
+      recovery.triedSignIn = true;
+      await awaitSignIn(recovery.signIn());
+      if (!await readCookieHeader()) throw authRequiredError();
+      const replay = await request(`${stage}-post-reauth`, 1);
+      if (await requiresSignIn(replay, true)) throw authRequiredError();
+      return replay;
     };
 
     const toFailedKeyword = (
@@ -423,14 +469,14 @@ export class AsoPopularityService {
       return toFailedKeyword(keyword, normalized);
     };
 
-    let response = await requestWithAuthRecovery(sanitizedKeywords, "initial");
+    const response = await requestWithAuthRecovery(sanitizedKeywords, "initial");
 
     if (response.statusCode !== 200 || response.data.status !== "success") {
       const messageCode = firstMessageCode(response.data);
       const message = firstMessage(response.data);
       if (isPrimaryAppIdAccessError(response.statusCode, response.data)) {
         throw withAppleHttpTraceContext(
-          new ContextualError(
+          new PrimaryAppIdAccessError(
             `Primary App ID ${adamId} is not accessible for this Apple Ads account. Set a Primary App ID you can access with 'aso --primary-app-id <id>' and retry.${
               messageCode ? ` (messageCode=${messageCode})` : ""
             }`
@@ -484,7 +530,7 @@ export class AsoPopularityService {
           const singleResponse = await requestWithAuthRecovery(
             [term],
             `isolation:${term}`,
-            { maxAttempts: 1 }
+            1
           );
           if (
             singleResponse.statusCode === 200 &&
@@ -501,9 +547,13 @@ export class AsoPopularityService {
             }
             continue;
           }
+          if (isPrimaryAppIdAccessError(singleResponse.statusCode, singleResponse.data)) {
+            throw new PrimaryAppIdAccessError(`Primary App ID ${adamId} is not accessible for this Apple Ads account. Choose an accessible Primary App ID and retry.`);
+          }
           failure = toFailureFromResponse(keyword, singleResponse);
         } catch (error) {
-          if (isAsoAuthReauthRequiredError(error)) throw error;
+          if (isAsoAuthReauthRequiredError(error) || error instanceof PrimaryAppIdAccessError ||
+              error instanceof AppleRetryCooldownError || recovery.signal?.aborted) throw error;
           failure = toFailureFromError(keyword, error);
         }
         failedKeywords.push(failure);

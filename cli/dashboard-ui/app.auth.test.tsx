@@ -52,9 +52,11 @@ describe("dashboard auth modal UI flow", () => {
   beforeEach(() => {
     setupMatchMediaMock();
     localStorage.clear();
+    sessionStorage.clear();
   });
 
   it("auto-starts reauthentication after AUTH_REQUIRED with inline feedback when no user input is needed", async () => {
+    let authStarted = false;
     const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = (init?.method ?? "GET").toUpperCase();
@@ -100,6 +102,7 @@ describe("dashboard auth modal UI flow", () => {
         });
       }
       if (method === "POST" && url === "/api/aso/auth/start") {
+        authStarted = true;
         return jsonResponse({
           status: 202,
           body: {
@@ -115,6 +118,7 @@ describe("dashboard auth modal UI flow", () => {
         });
       }
       if (method === "GET" && url === "/api/aso/auth/status") {
+        if (!authStarted) return jsonResponse({ status: 200, body: { success: true, data: { status: "idle" } } });
         return jsonResponse({
           status: 200,
           body: {
@@ -599,6 +603,7 @@ describe("dashboard auth modal UI flow", () => {
         defaultAppleId: "",
       },
     };
+    let authStarted = false;
     const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = (init?.method ?? "GET").toUpperCase();
@@ -650,6 +655,7 @@ describe("dashboard auth modal UI flow", () => {
         });
       }
       if (method === "POST" && url === "/api/aso/auth/start") {
+        authStarted = true;
         authStartCount += 1;
         return jsonResponse({
           status: 202,
@@ -660,6 +666,7 @@ describe("dashboard auth modal UI flow", () => {
         });
       }
       if (method === "GET" && url === "/api/aso/auth/status") {
+        if (!authStarted) return jsonResponse({ status: 200, body: { success: true, data: { status: "idle" } } });
         return jsonResponse({
           status: 200,
           body: {
@@ -695,6 +702,7 @@ describe("dashboard auth modal UI flow", () => {
   it("keeps retry-failed reauthentication visible when no user input is needed", async () => {
     let retryFailedCount = 0;
     let authStartCount = 0;
+    let authStarted = false;
     const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = (init?.method ?? "GET").toUpperCase();
@@ -746,6 +754,7 @@ describe("dashboard auth modal UI flow", () => {
         });
       }
       if (method === "POST" && url === "/api/aso/auth/start") {
+        authStarted = true;
         authStartCount += 1;
         return jsonResponse({
           status: 202,
@@ -763,6 +772,7 @@ describe("dashboard auth modal UI flow", () => {
         });
       }
       if (method === "GET" && url === "/api/aso/auth/status") {
+        if (!authStarted) return jsonResponse({ status: 200, body: { success: true, data: { status: "idle" } } });
         return jsonResponse({
           status: 200,
           body: {
@@ -799,7 +809,7 @@ describe("dashboard auth modal UI flow", () => {
     expect(
       screen.getByRole("button", { name: "Refresh failed keywords (2)" })
     ).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Add Keywords" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add Keywords" })).toBeEnabled();
     expect(
       screen.queryByRole("heading", { name: "Apple Reauthentication Required" })
     ).not.toBeInTheDocument();
@@ -927,7 +937,7 @@ describe("dashboard auth modal UI flow", () => {
       { appId: "research", instanceId: "original-app", country: "US", retryResumeId: "original-keywords" },
     ]);
     expect(authStartCount).toBe(1);
-    expect(authStatusCount).toBe(1);
+    expect(authStatusCount).toBe(2);
     expect(
       await screen.findByText("Retried 2 failed keywords: 2 succeeded.")
     ).toBeInTheDocument();
@@ -1040,7 +1050,7 @@ describe("dashboard auth modal UI flow", () => {
     expect(
       screen.getByRole("button", { name: "Refresh failed keywords (2)" })
     ).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Add Keywords" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add Keywords" })).toBeEnabled();
     expect(
       screen.queryByRole("heading", { name: "Apple Reauthentication Required" })
     ).not.toBeInTheDocument();
@@ -1052,6 +1062,7 @@ describe("dashboard auth modal UI flow", () => {
       resolveAuthStart = resolve;
     });
 
+    let authStarted = false;
     const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = (init?.method ?? "GET").toUpperCase();
@@ -1097,9 +1108,11 @@ describe("dashboard auth modal UI flow", () => {
         });
       }
       if (method === "POST" && url === "/api/aso/auth/start") {
+        authStarted = true;
         return authStartPromise;
       }
       if (method === "GET" && url === "/api/aso/auth/status") {
+        if (!authStarted) return jsonResponse({ status: 200, body: { success: true, data: { status: "idle" } } });
         return jsonResponse({
           status: 200,
           body: {
@@ -1134,7 +1147,7 @@ describe("dashboard auth modal UI flow", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
       "/api/aso/auth/start", expect.objectContaining({ method: "POST" })
     ));
-    expect(fetchMock.mock.calls.some(([path]) => path === "/api/aso/auth/status")).toBe(false);
+    expect(fetchMock.mock.calls.some(([path]) => path === "/api/aso/auth/status")).toBe(true);
 
     resolveAuthStart(
       jsonResponse({
@@ -1565,408 +1578,36 @@ describe("dashboard auth modal UI flow", () => {
     expect(await screen.findByRole("heading", { name: "Choose Phone Number" })).toBeInTheDocument();
   });
 
-  it("surfaces startup refresh auth failures and resumes the refresh after reauthentication", async () => {
-    let refreshStatusCount = 0;
-    let refreshStartCount = 0;
-    let authStartCount = 0;
-
+  it("shows the server's background sign-in without blocking cached keyword actions", async () => {
     const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const method = (init?.method ?? "GET").toUpperCase();
-
-      if (method === "GET" && url === "/api/apps") {
-        return jsonResponse({ status: 200, body: { success: true, data: [] } });
+      const path = String(input);
+      const send = (data: unknown) => jsonResponse({ status: 200, body: { success: true, data } });
+      if (path === "/api/apps") return send([]);
+      if (path === "/api/aso/auth/status") {
+        return send({ status: "in_progress", operationId: "refresh-auth", canPrompt: true, pendingPrompt: null });
       }
-      if (method === "GET" && url.startsWith("/api/aso/keywords?")) {
-        return jsonResponse({
-          status: 200,
-          body: { success: true, data: emptyKeywordPagedPayload() },
+      if (path === "/api/aso/refresh-status") {
+        return send({
+          status: "running", runId: "startup", authOperationId: "refresh-auth",
+          counters: { eligibleKeywordCount: 2, refreshedKeywordCount: 0 },
         });
       }
-      if (method === "GET" && url === "/api/aso/refresh-status") {
-        refreshStatusCount += 1;
-        if (refreshStatusCount === 1) {
-          return jsonResponse({
-            status: 200,
-            body: {
-              success: true,
-              data: {
-                status: "failed",
-                runId: "fixture-refresh",
-                startedAt: "2026-03-07T00:00:00.000Z",
-                finishedAt: "2026-03-07T00:00:10.000Z",
-                lastError:
-                  "Apple Search Ads session expired. Reauthentication is required.",
-                requiresReauthentication: true,
-                counters: {
-                  eligibleKeywordCount: 1086,
-                  refreshedKeywordCount: 0,
-                  failedKeywordCount: 1086,
-                },
-              },
-            },
-          });
-        }
-        return jsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: {
-              status: "running",
-              startedAt: "2026-03-07T00:00:20.000Z",
-              finishedAt: null,
-              lastError: null,
-              requiresReauthentication: false,
-              counters: {
-                eligibleKeywordCount: 1086,
-                refreshedKeywordCount: 0,
-                failedKeywordCount: 0,
-              },
-            },
-          },
-        });
+      if (path.startsWith("/api/aso/keywords?")) return send({ ...emptyKeywordPagedPayload(), failedCount: 1 });
+      if (path === "/api/aso/keywords" && init?.method === "POST") {
+        return send({ cachedCount: 1, pendingCount: 0, failedCount: 0 });
       }
-      if (method === "POST" && url === "/api/aso/auth/start") {
-        authStartCount += 1;
-        return jsonResponse({
-          status: 202,
-          body: {
-            success: true,
-            data: {
-              status: "in_progress",
-              updatedAt: "2026-03-07T00:00:11.000Z",
-              lastError: null,
-              requiresTerminalAction: false,
-              canPrompt: true,
-            },
-          },
-        });
-      }
-      if (method === "GET" && url === "/api/aso/auth/status") {
-        return jsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: {
-              status: "succeeded",
-              updatedAt: "2026-03-07T00:00:12.000Z",
-              lastError: null,
-              requiresTerminalAction: false,
-              canPrompt: true,
-            },
-          },
-        });
-      }
-      if (method === "POST" && url === "/api/aso/refresh/start?resumeRunId=fixture-refresh") {
-        refreshStartCount += 1;
-        return jsonResponse({
-          status: 202,
-          body: {
-            success: true,
-            data: {
-              status: "running",
-              startedAt: "2026-03-07T00:00:20.000Z",
-              finishedAt: null,
-              lastError: null,
-              requiresReauthentication: false,
-              counters: {
-                eligibleKeywordCount: 1086,
-                refreshedKeywordCount: 0,
-                failedKeywordCount: 0,
-              },
-            },
-          },
-        });
-      }
-
-      throw new Error(`Unhandled fetch: ${method} ${url}`);
+      return send({});
     });
-    global.fetch = fetchMock as typeof fetch;
-
+    global.fetch = fetchMock as any;
     render(<App />);
 
-    expect(
-      await screen.findByText(
-        "Reauthenticating with Apple..."
-      )
-    ).toBeInTheDocument();
-
-    await waitFor(() => expect(authStartCount).toBe(1));
-    await waitFor(() => expect(refreshStartCount).toBe(1));
-    expect(
-      await screen.findByText(
-        "Refreshing local data in background (0/1086 keywords)..."
-      )
-    ).toBeInTheDocument();
-  });
-
-  it("disables add/retry keyword mutations while startup refresh reauthentication is required", async () => {
-    let keywordPostCount = 0;
-
-    const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const method = (init?.method ?? "GET").toUpperCase();
-
-      if (method === "GET" && url === "/api/apps") {
-        return jsonResponse({ status: 200, body: { success: true, data: [] } });
-      }
-      if (method === "GET" && url.startsWith("/api/aso/keywords?")) {
-        return jsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: {
-              ...emptyKeywordPagedPayload(),
-              failedCount: 2,
-            },
-          },
-        });
-      }
-      if (method === "GET" && url === "/api/aso/refresh-status") {
-        return jsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: {
-              status: "failed",
-              runId: "fixture-refresh",
-              startedAt: "2026-03-07T00:00:00.000Z",
-              finishedAt: "2026-03-07T00:00:10.000Z",
-              lastError:
-                "Apple Search Ads session expired. Reauthentication is required.",
-              requiresReauthentication: true,
-              counters: {
-                eligibleKeywordCount: 1086,
-                refreshedKeywordCount: 0,
-                failedKeywordCount: 1086,
-              },
-            },
-          },
-        });
-      }
-      if (method === "POST" && url === "/api/aso/auth/start") {
-        return jsonResponse({
-          status: 202,
-          body: {
-            success: true,
-            data: {
-              status: "in_progress",
-              updatedAt: "2026-03-07T00:00:11.000Z",
-              lastError: null,
-              requiresTerminalAction: false,
-              canPrompt: true,
-            },
-          },
-        });
-      }
-      if (method === "GET" && url === "/api/aso/auth/status") {
-        return jsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: {
-              status: "in_progress",
-              updatedAt: "2026-03-07T00:00:12.000Z",
-              lastError: null,
-              requiresTerminalAction: false,
-              canPrompt: true,
-            },
-          },
-        });
-      }
-      if (method === "POST" && url === "/api/aso/keywords") {
-        keywordPostCount += 1;
-        return jsonResponse({
-          status: 201,
-          body: {
-            success: true,
-            data: {
-              cachedCount: 0,
-              pendingCount: 0,
-              failedCount: 0,
-            },
-          },
-        });
-      }
-
-      throw new Error(`Unhandled fetch: ${method} ${url}`);
-    });
-    global.fetch = fetchMock as typeof fetch;
-
-    render(<App />);
-
-    expect(
-      await screen.findByText(
-        "Reauthenticating with Apple..."
-      )
-    ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Add Keywords" })).toBeDisabled();
-    expect(
-      screen.getByRole("button", { name: "Refresh failed keywords (2)" })
-    ).toBeDisabled();
-
-    const input = screen.getByPlaceholderText("Add keywords (comma-separated)");
-    fireEvent.change(input, { target: { value: "term" } });
-    const addForm = document.querySelector("#add-form");
-    if (!(addForm instanceof HTMLFormElement)) {
-      throw new Error("Expected add keywords form to be present.");
-    }
-    fireEvent.submit(addForm);
-    expect(keywordPostCount).toBe(0);
-    expect(
-      await screen.findByText(
-        "Finish Apple reauthentication before adding or retrying keywords."
-      )
-    ).toBeInTheDocument();
-  });
-
-  it("shows auto-resume status while startup refresh restart is in flight after auth succeeds", async () => {
-    let refreshStatusCount = 0;
-    let refreshStartCount = 0;
-    let authStartCount = 0;
-    let resolveRefreshStart: ((value: Response) => void) | null = null;
-    const refreshStartPromise = new Promise<Response>((resolve) => {
-      resolveRefreshStart = resolve;
-    });
-
-    const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const method = (init?.method ?? "GET").toUpperCase();
-
-      if (method === "GET" && url === "/api/apps") {
-        return jsonResponse({ status: 200, body: { success: true, data: [] } });
-      }
-      if (method === "GET" && url.startsWith("/api/aso/keywords?")) {
-        return jsonResponse({
-          status: 200,
-          body: { success: true, data: emptyKeywordPagedPayload() },
-        });
-      }
-      if (method === "GET" && url === "/api/aso/refresh-status") {
-        refreshStatusCount += 1;
-        if (refreshStatusCount === 1) {
-          return jsonResponse({
-            status: 200,
-            body: {
-              success: true,
-              data: {
-                status: "failed",
-                runId: "fixture-refresh",
-                startedAt: "2026-03-07T00:00:00.000Z",
-                finishedAt: "2026-03-07T00:00:10.000Z",
-                lastError:
-                  "Apple Search Ads session expired. Reauthentication is required.",
-                requiresReauthentication: true,
-                counters: {
-                  eligibleKeywordCount: 1086,
-                  refreshedKeywordCount: 0,
-                  failedKeywordCount: 1086,
-                },
-              },
-            },
-          });
-        }
-        return jsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: {
-              status: "running",
-              startedAt: "2026-03-07T00:00:20.000Z",
-              finishedAt: null,
-              lastError: null,
-              requiresReauthentication: false,
-              counters: {
-                eligibleKeywordCount: 1086,
-                refreshedKeywordCount: 0,
-                failedKeywordCount: 0,
-              },
-            },
-          },
-        });
-      }
-      if (method === "POST" && url === "/api/aso/auth/start") {
-        authStartCount += 1;
-        return jsonResponse({
-          status: 202,
-          body: {
-            success: true,
-            data: {
-              status: "in_progress",
-              updatedAt: "2026-03-07T00:00:11.000Z",
-              lastError: null,
-              requiresTerminalAction: false,
-              canPrompt: true,
-            },
-          },
-        });
-      }
-      if (method === "GET" && url === "/api/aso/auth/status") {
-        return jsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: {
-              status: "succeeded",
-              updatedAt: "2026-03-07T00:00:12.000Z",
-              lastError: null,
-              requiresTerminalAction: false,
-              canPrompt: true,
-            },
-          },
-        });
-      }
-      if (method === "POST" && url === "/api/aso/refresh/start?resumeRunId=fixture-refresh") {
-        refreshStartCount += 1;
-        return refreshStartPromise;
-      }
-
-      throw new Error(`Unhandled fetch: ${method} ${url}`);
-    });
-    global.fetch = fetchMock as typeof fetch;
-
-    render(<App />);
-
-    await waitFor(() => expect(authStartCount).toBe(1));
-    await waitFor(() => expect(refreshStartCount).toBe(1));
-    expect(
-      await screen.findByText("Resuming background refresh...")
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByText("Apple reauthentication required.")
-    ).not.toBeInTheDocument();
-
-    const finishRefreshStart =
-      resolveRefreshStart as ((value: Response) => void) | null;
-    if (!finishRefreshStart) {
-      throw new Error("Expected startup refresh restart request to be pending.");
-    }
-    finishRefreshStart(
-      jsonResponse({
-        status: 202,
-        body: {
-          success: true,
-          data: {
-            status: "running",
-            startedAt: "2026-03-07T00:00:20.000Z",
-            finishedAt: null,
-            lastError: null,
-            requiresReauthentication: false,
-            counters: {
-              eligibleKeywordCount: 1086,
-              refreshedKeywordCount: 0,
-              failedKeywordCount: 0,
-            },
-          },
-        },
-      }) as Response
-    );
-
-    expect(
-      await screen.findByText(
-        "Refreshing local data in background (0/1086 keywords)..."
-      )
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Reauthenticating with Apple...")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh failed keywords (1)" })).toBeEnabled();
+    fireEvent.change(screen.getByPlaceholderText("Add keywords (comma-separated)"), { target: { value: "cached keyword" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add Keywords" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/aso/keywords", expect.objectContaining({ method: "POST" })));
+    expect(fetchMock.mock.calls.some(([path]) => path === "/api/aso/auth/start")).toBe(false);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("resumeRunId"))).toBe(false);
   });
 
   it("shows concise startup refresh failure text without backend reason details", async () => {
@@ -2024,232 +1665,66 @@ describe("dashboard auth modal UI flow", () => {
     ).toBeInTheDocument();
   });
 
-  it("restarts startup refresh reauthentication after a later auth-required failure", async () => {
-    let refreshStatusCount = 0;
-    let refreshStartCount = 0;
-    let authStartCount = 0;
-
-    const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const method = (init?.method ?? "GET").toUpperCase();
-
-      if (method === "GET" && url === "/api/apps") {
-        return jsonResponse({ status: 200, body: { success: true, data: [] } });
-      }
-      if (method === "GET" && url.startsWith("/api/aso/keywords?")) {
-        return jsonResponse({
-          status: 200,
-          body: { success: true, data: emptyKeywordPagedPayload() },
-        });
-      }
-      if (method === "GET" && url === "/api/aso/refresh-status") {
-        refreshStatusCount += 1;
-        if (refreshStatusCount <= 2) {
+  it.each(["apple_credentials", "verification_code"] as const)(
+    "reconnects an interrupted keyword action after reload during %s",
+    async (kind) => {
+      let signIn: "idle" | "in_progress" | "succeeded" = "idle";
+      const requestBodies: unknown[] = [];
+      const pendingPrompt = kind === "apple_credentials"
+        ? { kind, id: "prompt", title: "Apple Sign In", message: "Enter your Apple ID and password." }
+        : { kind, id: "prompt", title: "Verification Code", message: "Enter your code.", digits: 6 };
+      const send = (data: unknown) => jsonResponse({ status: 200, body: { success: true, data } });
+      const authState = () => ({
+        status: signIn, operationId: signIn === "idle" ? null : "sign-in", canPrompt: true,
+        pendingPrompt: signIn === "in_progress" ? pendingPrompt : null,
+      });
+      const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        if (path === "/api/apps") return send([]);
+        if (path === "/api/aso/refresh-status") return send({ status: "idle", counters: {} });
+        if (path === "/api/aso/auth/status") return send(authState());
+        if (path === "/api/aso/auth/respond") {
+          signIn = "succeeded";
+          return send(authState());
+        }
+        if (path.startsWith("/api/aso/keywords?")) return send(emptyKeywordPagedPayload());
+        if (path === "/api/aso/keywords" && init?.method === "POST") {
+          const request = JSON.parse(String(init.body));
+          requestBodies.push(request);
+          if (signIn === "succeeded") return send({ cachedCount: 1, scope: { appId: "research", country: "US" } });
+          signIn = "in_progress";
           return jsonResponse({
-            status: 200,
-            body: {
-              success: true,
-              data: {
-                status: "failed",
-                runId: `fixture-refresh-${refreshStatusCount}`,
-                startedAt:
-                  refreshStatusCount === 1
-                    ? "2026-03-07T00:00:00.000Z"
-                    : "2026-03-07T00:01:00.000Z",
-                finishedAt:
-                  refreshStatusCount === 1
-                    ? "2026-03-07T00:00:10.000Z"
-                    : "2026-03-07T00:01:10.000Z",
-                lastError:
-                  "Apple Search Ads session expired. Reauthentication is required.",
-                requiresReauthentication: true,
-                counters: {
-                  eligibleKeywordCount: 1086,
-                  refreshedKeywordCount: 0,
-                  failedKeywordCount: 1086,
-                },
-              },
-            },
+            status: 409, body: { success: false, errorCode: "AUTH_IN_PROGRESS", operationId: "sign-in", actionResumeId: "action-1" },
           });
         }
-        return jsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: {
-              status: "running",
-              startedAt: "2026-03-07T00:01:20.000Z",
-              finishedAt: null,
-              lastError: null,
-              requiresReauthentication: false,
-              counters: {
-                eligibleKeywordCount: 1086,
-                refreshedKeywordCount: 0,
-                failedKeywordCount: 0,
-              },
-            },
-          },
-        });
-      }
-      if (method === "POST" && url === "/api/aso/auth/start") {
-        authStartCount += 1;
-        return jsonResponse({
-          status: 202,
-          body: {
-            success: true,
-            data: {
-              status: "in_progress",
-              updatedAt: "2026-03-07T00:00:11.000Z",
-              lastError: null,
-              requiresTerminalAction: false,
-              canPrompt: true,
-            },
-          },
-        });
-      }
-      if (method === "GET" && url === "/api/aso/auth/status") {
-        return jsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: {
-              status: "succeeded",
-              updatedAt: "2026-03-07T00:00:12.000Z",
-              lastError: null,
-              requiresTerminalAction: false,
-              canPrompt: true,
-            },
-          },
-        });
-      }
-      if (method === "POST" && url === `/api/aso/refresh/start?resumeRunId=fixture-refresh-${refreshStartCount + 1}`) {
-        refreshStartCount += 1;
-        return jsonResponse({
-          status: 202,
-          body: {
-            success: true,
-            data: {
-              status: "running",
-              startedAt:
-                refreshStartCount === 1
-                  ? "2026-03-07T00:00:20.000Z"
-                  : "2026-03-07T00:01:20.000Z",
-              finishedAt: null,
-              lastError: null,
-              requiresReauthentication: false,
-              counters: {
-                eligibleKeywordCount: 1086,
-                refreshedKeywordCount: 0,
-                failedKeywordCount: 0,
-              },
-            },
-          },
-        });
-      }
+        return send({});
+      });
+      global.fetch = fetchMock as any;
+      const first = render(<App />);
+      const input = await screen.findByPlaceholderText("Add keywords (comma-separated)");
+      fireEvent.change(input, { target: { value: "original target" } });
+      fireEvent.click(screen.getByRole("button", { name: "Add Keywords" }));
+      await waitFor(() => expect(sessionStorage.getItem("aso-pending-keyword-action:add")).toBe("action-1"));
+      first.unmount();
 
-      throw new Error(`Unhandled fetch: ${method} ${url}`);
-    });
-    global.fetch = fetchMock as typeof fetch;
-
-    render(<App />);
-
-    await waitFor(() => expect(authStartCount).toBe(2));
-    await waitFor(() => expect(refreshStartCount).toBe(2));
-    expect(
-      await screen.findByText(
-        "Refreshing local data in background (0/1086 keywords)..."
-      )
-    ).toBeInTheDocument();
-  });
-
-  it("auto-starts startup refresh reauthentication and shows browser auth prompts when input is required", async () => {
-    let authStartCount = 0;
-
-    const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const method = (init?.method ?? "GET").toUpperCase();
-
-      if (method === "GET" && url === "/api/apps") {
-        return jsonResponse({ status: 200, body: { success: true, data: [] } });
+      render(<App />);
+      await waitFor(() => expect(requestBodies).toHaveLength(2));
+      if (kind === "apple_credentials") {
+        fireEvent.change(await screen.findByLabelText("Apple ID"), { target: { value: "fixture@example.invalid" } });
+        fireEvent.change(screen.getByLabelText("Password"), { target: { value: "fixture" } });
+      } else {
+        fireEvent.change(await screen.findByLabelText(/verification code/i, { selector: "input" }), { target: { value: "123456" } });
       }
-      if (method === "GET" && url.startsWith("/api/aso/keywords?")) {
-        return jsonResponse({
-          status: 200,
-          body: { success: true, data: emptyKeywordPagedPayload() },
-        });
-      }
-      if (method === "GET" && url === "/api/aso/refresh-status") {
-        return jsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: {
-              status: "failed",
-              runId: "fixture-refresh",
-              startedAt: "2026-03-07T00:00:00.000Z",
-              finishedAt: "2026-03-07T00:00:10.000Z",
-              lastError:
-                "Apple Search Ads session expired. Reauthentication is required.",
-              requiresReauthentication: true,
-              counters: {
-                eligibleKeywordCount: 1086,
-                refreshedKeywordCount: 0,
-                failedKeywordCount: 1086,
-              },
-            },
-          },
-        });
-      }
-      if (method === "POST" && url === "/api/aso/auth/start") {
-        authStartCount += 1;
-        return jsonResponse({
-          status: 202,
-          body: {
-            success: true,
-            data: {
-              status: "in_progress",
-              updatedAt: "2026-03-07T00:00:11.000Z",
-              lastError: null,
-              requiresTerminalAction: false,
-              canPrompt: true,
-            },
-          },
-        });
-      }
-      if (method === "GET" && url === "/api/aso/auth/status") {
-        return jsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: {
-              status: "in_progress",
-              updatedAt: "2026-03-07T00:00:12.000Z",
-              lastError: null,
-              requiresTerminalAction: false,
-              canPrompt: true,
-              pendingPrompt: {
-                id: "fixture-apple_credentials",
-                kind: "apple_credentials",
-                title: "Apple Sign In",
-                message: "Enter your Apple ID and password to continue.",
-              },
-            },
-          },
-        });
-      }
-
-      throw new Error(`Unhandled fetch: ${method} ${url}`);
-    });
-    global.fetch = fetchMock as typeof fetch;
-
-    render(<App />);
-
-    await waitFor(() => expect(authStartCount).toBe(1));
-    await screen.findByRole("heading", { name: "Apple Sign In" });
-    expect(
-      screen.getByText("Enter your Apple ID and password to continue.")
-    ).toBeInTheDocument();
-  });
+      fireEvent.click(screen.getByRole("button", { name: /continue|verify|sign in/i }));
+      await waitFor(() => expect(sessionStorage.getItem("aso-pending-keyword-action:add")).toBeNull());
+      expect(requestBodies).toEqual([
+        expect.objectContaining({ appId: "research", country: "US", keywords: ["original target"] }),
+        { actionResumeId: "action-1" },
+        { actionResumeId: "action-1" },
+      ]);
+      expect(fetchMock.mock.calls.some(([path]) => path === "/api/aso/auth/start")).toBe(false);
+    }
+  );
 
   it("reopens Primary App ID setup when add-keywords fails because the current app id is inaccessible", async () => {
     const primaryAppError =

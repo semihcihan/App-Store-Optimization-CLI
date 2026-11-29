@@ -53,7 +53,6 @@ describe("Apple auth Retry-After", () => {
   it.each([
     [302, "https://idmsa.apple.com/IDMSWebAuth/signin", true],
     [302, "https://idmsa.apple.com/IDMSWebAuth/error", false],
-    [302, "https://app-ads.apple.com/cm/app/", false],
     [200, undefined, false],
     [503, undefined, false],
   ] as const)("checks for an Apple sign-in redirect (HTTP %i, %s)", async (status, location, required) => {
@@ -81,6 +80,15 @@ describe("Apple auth Retry-After", () => {
       headers: { Cookie: "session=fixture" },
     }));
     expect(save).not.toHaveBeenCalled();
+  });
+
+  it("recognizes sign-in after an intermediate App Ads redirect", async () => {
+    request
+      .mockResolvedValueOnce({ status: 302, headers: { location: "/cm/app/" } })
+      .mockResolvedValueOnce({ status: 302, headers: { location: "https://idmsa.apple.com/IDMSWebAuth/signin" } });
+    await expect(new AsoAuthService().isAppAdsSignInRequired()).resolves.toBe(true);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[1][0].url).toBe("https://app-ads.apple.com/cm/app/");
   });
 
   it("shares a slow saved-session renewal across concurrent popularity checks", async () => {

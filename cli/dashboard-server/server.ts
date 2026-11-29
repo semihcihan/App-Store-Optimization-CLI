@@ -14,7 +14,7 @@ import {
 import {
   asoAuthService,
 } from "../services/auth/aso-auth-service";
-import { isAsoAuthReauthRequiredError } from "../services/keywords/aso-popularity-service";
+import { isAsoAuthReauthRequiredError, PopularityAuthRecovery } from "../services/keywords/aso-popularity-service";
 import {
   getConfiguredAsoAdamId,
   resolveAsoAdamId,
@@ -121,8 +121,15 @@ const startupRefreshManager = createStartupRefreshManager({
       close: () => runDashboardDbTask("releaseRefreshCandidates", [id]),
     };
   },
-  enrichKeywords: (country, items) =>
-    withDashboardDbWrites(true, () => keywordPipelineService.refreshStartup(country, items)),
+  enrichKeywords: (country, items, authRecovery) =>
+    withDashboardDbWrites(true, () => keywordPipelineService.refreshStartup(country, items, { authRecovery })),
+  createAuthRecovery: (observeSignIn) => new PopularityAuthRecovery(
+    () => observeSignIn(dashboardAuthStateManager.signInWithCredentials()),
+    () => {
+      const active = dashboardAuthStateManager.activeSignIn();
+      return active && observeSignIn(active);
+    }
+  ),
   isForegroundBusy: () => foregroundMutationCount > 0,
   reportError: (error, metadata) => {
     reportDashboardError(error, {
@@ -169,7 +176,7 @@ const dashboardSetupStateManager = createDashboardSetupStateManager({
       })
     ),
   onResolved: () => {
-    startConfiguredKeywordRefresh();
+    if (!startupRefreshManager.resumeAfterSetup()) startConfiguredKeywordRefresh();
   },
   onError: (error) => {
     reportDashboardError(error, {
@@ -289,11 +296,8 @@ function handleApiAsoRefreshStatusGet(res: http.ServerResponse): void {
 
 function handleApiAsoRefreshStartPost(res: http.ServerResponse, resumeRunId?: string): void {
   if (resumeRunId !== undefined) {
-    const state = getStartupRefreshState();
-    if (state.runId !== resumeRunId || state.status !== "failed" || !state.requiresReauthentication) {
-      sendApiError(res, 409, "REFRESH_CHANGED", "This background refresh is no longer waiting for sign-in.");
-      return;
-    }
+    sendApiError(res, 409, "REFRESH_CHANGED", "This background refresh is no longer waiting for sign-in.");
+    return;
   }
   startStartupRefresh();
   sendJson(res, 202, { success: true, data: getStartupRefreshState() });
@@ -424,8 +428,8 @@ const asoRouteHandlers = createAsoRouteHandlers({
   sendJson,
   sendApiError,
   reportDashboardError,
-  activeDashboardAuthId: () =>
-    dashboardAuthStateManager.isInProgress() ? getDashboardAuthState().operationId : null,
+  activeSignIn: dashboardAuthStateManager.activeSignIn,
+  signInWithCredentials: dashboardAuthStateManager.signInWithCredentials,
   isTruthyQueryParam,
 });
 

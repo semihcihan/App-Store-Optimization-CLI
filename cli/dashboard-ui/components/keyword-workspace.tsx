@@ -62,7 +62,7 @@ type KeywordWorkspaceProps = {
   reloadApps: () => Promise<void>;
   auth: Pick<ReturnType<typeof useAuthFlow>, "authModalOpen" | "requestKeywordReauthentication">;
   openSetupForAccessError: (error: unknown) => boolean;
-  refresh: Pick<ReturnType<typeof useBackgroundRefresh>, "getBanner" | "blockedBySignIn" | "start" | "settledDataKey">;
+  refresh: Pick<ReturnType<typeof useBackgroundRefresh>, "getBanner" | "start" | "settledDataKey">;
 };
 
 export function KeywordWorkspace({
@@ -151,8 +151,7 @@ export function KeywordWorkspace({
   });
   const authCheckLoadingText = auth.authModalOpen ? "" : keywordActions.signInProgress;
   const refreshBanner = refresh.getBanner(authCheckLoadingText !== "");
-  const isKeywordMutationBlockedByStartupReauth = refresh.blockedBySignIn;
-  const keywordActionsBlocked = isInitialLoad || isKeywordMutationBlockedByStartupReauth || keywordActions.signingIn;
+  const keywordActionsBlocked = isInitialLoad;
   const effectiveLoadingText = keywordActions.requestProgress || feedback.loadingText || (
     isInitialLoad ? "Loading dashboard..." : authCheckLoadingText
   );
@@ -319,19 +318,11 @@ export function KeywordWorkspace({
   const onForceRefresh = (target: KeywordSelectionTarget) => {
     closeMenu();
     if (target.keywords.length === 0 || keywordActions.forceRefreshBusy) return;
-    if (isKeywordMutationBlockedByStartupReauth) {
-      setErrorText("Finish Apple reauthentication before refreshing keywords.");
-      return;
-    }
     void keywordActions.submit({ kind: "force-refresh", target });
   };
 
   const onAddKeywords = (event: React.FormEvent) => {
     event.preventDefault();
-    if (isKeywordMutationBlockedByStartupReauth) {
-      setErrorText("Finish Apple reauthentication before adding or retrying keywords.");
-      return;
-    }
     if (keywordActionsBlocked || keywordActions.addBusy) return;
     const normalizedKeywords = sanitizeKeywords(addInput.split(","));
 

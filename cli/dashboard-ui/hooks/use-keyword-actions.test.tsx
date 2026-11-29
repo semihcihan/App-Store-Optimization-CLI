@@ -101,7 +101,7 @@ it.each(["matching sign-in", "superseded sign-in", "manual sign-in restart"])(
     expect(postRetry).toHaveBeenCalledTimes(1);
 
     await act(async () => authStart.finish(authResponse("in_progress", "sign-in")));
-    expect(readSignIn).toHaveBeenCalledTimes(1);
+    expect(readSignIn).toHaveBeenCalledTimes(2);
     if (completion === "manual sign-in restart") {
       await act(async () => authStatus.finish(authResponse("failed", "sign-in")));
       expect(result.current.auth.authModalOpen).toBe(true);

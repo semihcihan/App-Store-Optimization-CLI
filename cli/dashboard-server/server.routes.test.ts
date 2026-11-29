@@ -37,7 +37,8 @@ import {
   saveAsoAdamId,
 } from "../services/keywords/aso-adam-id-service";
 import { keywordPipelineService } from "../services/keywords/keyword-pipeline-service";
-import { isAsoAuthReauthRequiredError } from "../services/keywords/aso-popularity-service";
+import { asoPopularityService, isAsoAuthReauthRequiredError } from "../services/keywords/aso-popularity-service";
+import { requestPopularitiesWithKwsRetry } from "../services/keywords/aso-apple-popularity-client";
 import { reportBugsnagError } from "../services/telemetry/error-reporter";
 import { fetchOwnedAppSnapshotsFromApi } from "./owned-app-details";
 import { createServerRequestHandler } from "./server";
@@ -55,6 +56,7 @@ import {
 let mockAsoConfig: Record<string, unknown> = {};
 const mockDiscoverRefresh = jest.fn(async (..._args: unknown[]) => ({ id: "fixture", count: 0 }));
 const mockReleaseRefresh = jest.fn();
+const mockReadRefreshBatch = jest.fn(async () => [{ keyword: "refresh term", popularity: 10 }]);
 
 
 jest.mock("./dashboard-db", () => ({
@@ -62,6 +64,7 @@ jest.mock("./dashboard-db", () => ({
   runDashboardDbTask: async (name: string, args: unknown[], { app, keywords }: { app?: unknown; keywords?: unknown } = {}) => {
     if (name === "refreshCandidates") return mockDiscoverRefresh(...args);
     if (name === "releaseRefreshCandidates") return mockReleaseRefresh(...args);
+    if (name === "refreshCandidateBatch") return mockReadRefreshBatch();
     return jest.requireActual<{
       executeDashboardDbTask: (name: string, args: unknown[], app?: unknown, keywords?: unknown) => unknown;
     }>("./dashboard-db-tasks").executeDashboardDbTask(name, args, app, keywords);
@@ -161,10 +164,18 @@ jest.mock("../services/keywords/keyword-pipeline-service", () => ({
 jest.mock("../services/auth/aso-auth-service", () => ({
   asoAuthService: {
     reAuthenticate: jest.fn(async () => {}),
+    getCookieHeader: jest.fn(async () => "api=fixture"),
+    refreshSavedAppAdsSession: jest.fn(async () => null),
   },
 }));
 
+jest.mock("../services/keywords/aso-apple-popularity-client", () => ({
+  getPopularityRetryCooldown: jest.fn(),
+  requestPopularitiesWithKwsRetry: jest.fn(),
+}));
+
 jest.mock("../services/keywords/aso-popularity-service", () => ({
+  ...jest.requireActual<typeof import("../services/keywords/aso-popularity-service")>("../services/keywords/aso-popularity-service"),
   isAsoAuthReauthRequiredError: jest.fn(() => false),
 }));
 
@@ -526,6 +537,110 @@ describe("dashboard server routes", () => {
     expect(stopped.json?.data.status).toBe("stopped");
     expect(mockReleaseRefresh).toHaveBeenCalledWith("pending-discovery");
     expect(keywordPipelineService.refreshStartup).not.toHaveBeenCalled();
+  });
+
+  describe("refresh authentication and app access", () => {
+    const sdk = jest.mocked(requestPopularitiesWithKwsRetry);
+    const refresh = jest.mocked(keywordPipelineService.refreshStartup);
+    const post = (path: string, body?: Record<string, unknown>) => request({ method: "POST", path, body });
+    const refreshStatus = () => request({ method: "GET", path: "/api/aso/refresh-status" });
+    const authStatus = () => request({ method: "GET", path: "/api/aso/auth/status" });
+    const signInRequired = { statusCode: 401, data: {}, attempts: 1 };
+    const success = { statusCode: 200, data: { status: "success", data: [{ name: "refresh term", popularity: 25 }] }, attempts: 1 };
+    async function waitForRefresh(predicate: (state: any) => boolean) {
+      for (let attempt = 0; attempt < 60; attempt++) {
+        const { json } = await refreshStatus();
+        if (predicate(json.data)) return json.data;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error("Refresh did not reach the expected state");
+    }
+
+    beforeEach(() => {
+      saveAsoAdamId("1111111111");
+      mockDiscoverRefresh.mockResolvedValue({ id: "fixture", count: 1 });
+      sdk.mockReset();
+      refresh.mockImplementation(async (country, items, options) => {
+        const result = await asoPopularityService.fetchKeywordPopularitiesWithFailures(items.map(({ keyword }) => keyword), options);
+        return { items: Object.keys(result.popularities).map((keyword) => ({ keyword } as any)), failedKeywords: result.failedKeywords };
+      });
+      jest.mocked(isAsoAuthReauthRequiredError).mockImplementation(
+        jest.requireActual<typeof import("../services/keywords/aso-popularity-service")>("../services/keywords/aso-popularity-service").isAsoAuthReauthRequiredError
+      );
+    });
+
+    afterEach(() => {
+      resetAsoAdamIdRuntimeOverrideForTests();
+      mockDiscoverRefresh.mockResolvedValue({ id: "fixture", count: 0 });
+      refresh.mockResolvedValue({ items: [], failedKeywords: [] });
+    });
+
+    it("completes a manual refresh without browser participation", async () => {
+      sdk.mockResolvedValueOnce(signInRequired).mockResolvedValue(success);
+      mockReAuthenticate.mockResolvedValueOnce("signed in");
+      const started = await post("/api/aso/refresh/start");
+      const finished = await waitForRefresh((state) => state.status === "completed");
+      expect(finished.runId).toBe(started.json.data.runId);
+      expect(finished.counters.refreshedKeywordCount).toBe(1);
+      expect(mockReAuthenticate).toHaveBeenCalledTimes(1);
+      expect(sdk).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([false, true])("settles a prompted refresh once (stop=%s), with a fresh allowance on explicit start", async (stop) => {
+      sdk.mockResolvedValue(signInRequired);
+      mockReAuthenticate.mockImplementationOnce(async (options) => {
+        await options?.promptHandler?.prompt({ kind: "verification_code", title: "Verification", message: "Enter code", digits: 6 });
+        return "signed in";
+      });
+      const started = await post("/api/aso/refresh/start");
+      const runId = started.json.data.runId;
+      const waiting = await waitForRefresh((state) => Boolean(state.authOperationId));
+      expect(waiting).toMatchObject({ runId, status: "running" });
+      const auth = (await authStatus()).json.data;
+      expect(waiting.authOperationId).toBe(auth.operationId);
+      if (stop) {
+        expect((await post("/api/aso/refresh/stop", { runId })).statusCode).toBe(202);
+        await waitForRefresh((state) => state.status === "stopped");
+      }
+      expect((await post("/api/aso/auth/respond", { promptId: auth.pendingPrompt.id, kind: "verification_code", code: "123456" })).statusCode).toBe(202);
+      const terminal = await waitForRefresh((state) => state.status === (stop ? "stopped" : "failed"));
+      expect(terminal.runId).toBe(runId);
+      expect(terminal.requiresReauthentication).toBe(!stop);
+      expect(sdk).toHaveBeenCalledTimes(stop ? 1 : 2);
+      expect((await post(`/api/aso/refresh/start?resumeRunId=${runId}`)).json.errorCode).toBe("REFRESH_CHANGED");
+
+      sdk.mockResolvedValueOnce(signInRequired).mockResolvedValue(success);
+      const next = await post("/api/aso/refresh/start");
+      expect(next.json.data.runId).not.toBe(runId);
+      await waitForRefresh((state) => state.status === "completed");
+      expect(mockReAuthenticate).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(["manual", "startup"])("resumes a %s refresh exactly once after correcting app access", async (refreshMode) => {
+      mockAsoConfig.dashboardSettings = { refreshMode };
+      sdk.mockImplementation(async (_terms, _cookie, adamId) => adamId === "2222222222" ? success : ({
+        statusCode: 403, attempts: 1, data: { error: { errors: [{ messageCode: "NO_USER_OWNED_APPS_FOUND_CODE" }] } },
+      }));
+      const saveIdFromPrompt = async (adamId: string) => {
+        const setup = await post("/api/aso/setup/start?force=1");
+        expect(setup.statusCode).toBe(202);
+        const { pendingPrompt } = setup.json.data;
+        const save = await post("/api/aso/setup/respond", { kind: "primary_app_id", promptId: pendingPrompt.id, adamId });
+        expect(save.statusCode).toBe(202);
+      };
+      if (refreshMode === "startup") await saveIdFromPrompt("1111111111");
+      else await post("/api/aso/refresh/start");
+      const failed = await waitForRefresh((state) => state.status === "failed");
+      expect(failed).toMatchObject({ errorCode: "PRIMARY_APP_ID_RECONFIGURE_REQUIRED", requiresReauthentication: false });
+
+      await saveIdFromPrompt("2222222222");
+      const completed = await waitForRefresh((state) => state.status === "completed");
+      expect(completed.runId).not.toBe(failed.runId);
+      expect(completed.counters.refreshedKeywordCount).toBe(1);
+      expect(mockReAuthenticate).not.toHaveBeenCalled();
+      expect(mockDiscoverRefresh).toHaveBeenCalledTimes(2);
+      expect(sdk.mock.calls.map((call) => call[2])).toEqual(["1111111111", "2222222222"]);
+    });
   });
 
   it("rejects a stop and an auth resume for a previous refresh run", async () => {

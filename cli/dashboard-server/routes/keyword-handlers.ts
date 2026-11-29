@@ -1,4 +1,7 @@
 import * as http from "http";
+import { randomUUID } from "node:crypto";
+import { PopularityAuthRecovery } from "../../services/keywords/aso-popularity-service";
+import type { DashboardSignIn } from "../auth-state";
 import { logger } from "../../utils/logger";
 import { listAppKeywordPositionHistory } from "../../db/app-keyword-position-history";
 import { runDashboardDbTask } from "../dashboard-db";
@@ -17,6 +20,15 @@ import {
 } from "../keyword-workflows";
 
 type KeywordWorkflowInput = AddKeywordsInput & RetryKeywordsInput & SelectedKeywordsInput;
+type KeywordAction = "add" | "retry" | "force-refresh";
+type PendingKeywordAction = {
+  action: KeywordAction;
+  scope: Pick<KeywordWorkflowInput, "appId" | "country" | "instanceId">;
+  operationId: string;
+  ready: boolean;
+  settled: boolean;
+  result: Promise<KeywordWorkflowResult<object>>;
+};
 
 const backgroundErrorPaths = {
   "background-enrichment": "/aso/enrich",
@@ -31,19 +43,48 @@ function isKeywordIdMap(value: unknown, allowNull: boolean): boolean {
 
 export function createKeywordHandlers(deps: AsoRouteDeps) {
   const workflows = createKeywordWorkflows({
-    activeDashboardAuthId: deps.activeDashboardAuthId,
     reportBackgroundError: (error, details) => deps.reportDashboardError(error, {
       ...details, method: "POST", path: backgroundErrorPaths[details.phase],
     }),
   });
 
+  const pendingActions = new Map<string, PendingKeywordAction>();
+
+  function sendSignInNeeded(res: http.ServerResponse, actionResumeId: string, operationId: string) {
+    deps.sendJson(res, 409, {
+      success: false,
+      errorCode: "AUTH_IN_PROGRESS",
+      error: "Reauthentication is in progress.",
+      actionResumeId,
+      operationId,
+    });
+  }
+
   function keywordWorkflowHandler<T extends object>(
-    execute: (input: KeywordWorkflowInput) => Promise<KeywordWorkflowResult<T>>,
-    successStatus = 200
+    execute: (input: KeywordWorkflowInput, authRecovery?: PopularityAuthRecovery) => Promise<KeywordWorkflowResult<T>>,
+    successStatus = 200,
+    action?: KeywordAction
   ) {
     return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
-      const body = await deps.parseJsonBody<Partial<KeywordWorkflowInput>>(req, res);
+      const body = await deps.parseJsonBody<Partial<KeywordWorkflowInput> & { actionResumeId?: unknown }>(req, res);
       if (!body) return;
+      if (action && body.actionResumeId !== undefined) {
+        const id = body.actionResumeId;
+        const pending = typeof id === "string" ? pendingActions.get(id) : undefined;
+        if (!pending || pending.action !== action || typeof id !== "string") {
+          deps.sendApiError(res, 409, "RETRY_CHANGED", "This keyword action has expired or already resumed.");
+          return;
+        }
+        if (!pending.ready) {
+          sendSignInNeeded(res, id, pending.operationId);
+          return;
+        }
+        pendingActions.delete(id);
+        const result = await pending.result;
+        sendWorkflowResult(res, successStatus, result, pending.scope);
+        return;
+      }
+
       const { appId, instanceId, country, keywords, associationIds, removalIds, retryResumeId } = body;
       if ((appId != null && typeof appId !== "string") ||
           (instanceId !== undefined && typeof instanceId !== "string") ||
@@ -70,19 +111,71 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       const startedAt = Date.now();
       logger.debug("[aso-dashboard] request", { ...context, keywordCount: input.keywords.length });
 
-      const result = await execute(input);
-      if (!result.ok) {
-        const { ok, code, message, ...details } = result;
-        deps.sendJson(res, statusForDashboardErrorCode(code), {
-          success: false, errorCode: code, error: message, ...details,
-        });
-        return;
-      }
-      deps.sendJson(res, successStatus, { success: true, data: result.data });
-      logger.debug("[aso-dashboard] response", {
+      const result = action
+        ? await executeUntilSignIn(res, action, input, execute)
+        : await execute(input);
+      if (!result) return;
+      sendWorkflowResult(res, successStatus, result);
+      if (result.ok) logger.debug("[aso-dashboard] response", {
         ...context, status: successStatus, durationMs: Date.now() - startedAt, ...result.data,
       });
     };
+  }
+
+  function sendWorkflowResult(
+    res: http.ServerResponse, successStatus: number, result: KeywordWorkflowResult<object>,
+    scope?: PendingKeywordAction["scope"]
+  ) {
+    if (!result.ok) {
+      const { ok, code, message, ...details } = result;
+      deps.sendJson(res, statusForDashboardErrorCode(code), {
+        ...details, success: false, errorCode: code, error: message,
+      });
+      return;
+    }
+    deps.sendJson(res, successStatus, {
+      success: true, data: { ...result.data, ...(scope && { scope }) },
+    });
+  }
+
+  async function executeUntilSignIn<T extends object>(
+    res: http.ServerResponse, action: KeywordAction, input: KeywordWorkflowInput,
+    execute: (input: KeywordWorkflowInput, authRecovery: PopularityAuthRecovery) => Promise<KeywordWorkflowResult<T>>
+  ) {
+    let started!: (signIn: DashboardSignIn) => void;
+    const waiting = new Promise<DashboardSignIn>((resolve) => { started = resolve; });
+    const observeSignIn = (signIn: DashboardSignIn) => {
+      started(signIn);
+      return signIn.result;
+    };
+    const recovery = new PopularityAuthRecovery(
+      () => observeSignIn(deps.signInWithCredentials()),
+      () => {
+        const active = deps.activeSignIn();
+        return active && observeSignIn(active);
+      }
+    );
+    const result = execute(input, recovery);
+    const first = await Promise.race([waiting, result]);
+    if ("ok" in first) return first;
+
+    const { appId, instanceId, country } = input;
+    const id = randomUUID();
+    const pending: PendingKeywordAction = {
+      action, scope: { appId, instanceId, country }, operationId: first.operationId, ready: false, settled: false, result,
+    };
+    // The original workflow owns the result even if its browser connection is replaced.
+    const markSettled = () => {
+      pending.settled = true;
+      if (pendingActions.size <= 32) return;
+      const oldest = Array.from(pendingActions).find(([, action]) => action.settled);
+      if (oldest) pendingActions.delete(oldest[0]);
+    };
+    void result.then(markSettled, markSettled);
+    const markReady = () => { pending.ready = true; };
+    void first.result.then(markReady, markReady);
+    pendingActions.set(id, pending);
+    sendSignInNeeded(res, id, pending.operationId);
   }
 
   async function captureKeywordEdit(app: AppTarget, country: string, keyword: string, associationId?: string) {
@@ -252,12 +345,12 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
   }
 
   return {
-    handleApiAsoKeywordsPost: keywordWorkflowHandler(workflows.add, 201),
+    handleApiAsoKeywordsPost: keywordWorkflowHandler(workflows.add, 201, "add"),
     handleApiAsoKeywordsDelete: keywordWorkflowHandler(workflows.remove),
     handleApiAsoKeywordsFavoritePost,
     handleApiAsoKeywordsNotesPatch,
-    handleApiAsoKeywordsForceRefreshPost: keywordWorkflowHandler(workflows.forceRefresh),
-    handleApiAsoKeywordsRetryFailedPost: keywordWorkflowHandler(workflows.retryFailed),
+    handleApiAsoKeywordsForceRefreshPost: keywordWorkflowHandler(workflows.forceRefresh, 200, "force-refresh"),
+    handleApiAsoKeywordsRetryFailedPost: keywordWorkflowHandler(workflows.retryFailed, 200, "retry"),
     handleApiAsoKeywordHistoryGet,
     handleApiAsoKeywordsGet,
   };

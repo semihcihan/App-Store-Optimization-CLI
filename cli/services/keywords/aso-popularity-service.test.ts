@@ -16,6 +16,7 @@ jest.mock("../auth/aso-auth-service", () => ({
 
 jest.mock("./aso-apple-popularity-client", () => ({
   requestPopularitiesWithKwsRetry: jest.fn(),
+  getPopularityRetryCooldown: jest.fn(),
 }));
 
 jest.mock("./aso-adam-id-service", () => ({
@@ -88,7 +89,7 @@ describe("AsoPopularityService", () => {
         ["keyword", "another"],
         "cookie=value",
         expect.any(String),
-        undefined
+        expect.objectContaining({ refreshCookieHeader: expect.any(Function) })
       );
       expect(asoAuthService.getCookieHeader).toHaveBeenCalledWith(
         "https://app-ads.apple.com/cm/api/v2/keywords/popularities"
@@ -152,7 +153,7 @@ describe("AsoPopularityService", () => {
     });
 
     it("reauthenticates when getCookieHeader returns empty and retries", async () => {
-      jest.mocked(asoAuthService.getCookieHeader).mockResolvedValue("");
+      jest.mocked(asoAuthService.getCookieHeader).mockResolvedValueOnce("").mockResolvedValue("new-cookie");
       jest
         .mocked(asoAuthService.reAuthenticate)
         .mockResolvedValue("new-cookie");
@@ -170,7 +171,7 @@ describe("AsoPopularityService", () => {
         ["x"],
         "new-cookie",
         expect.any(String),
-        undefined
+        expect.objectContaining({ refreshCookieHeader: expect.any(Function) })
       );
     });
 
@@ -227,7 +228,7 @@ describe("AsoPopularityService", () => {
 
       await expect(
         asoPopularityService.fetchKeywordPopularities(["y"])
-      ).rejects.toThrow("Popularity API request failed with status 401");
+      ).rejects.toThrow("Apple Search Ads rejected the session after sign-in");
 
       expect(asoAuthService.reAuthenticate).toHaveBeenCalledTimes(1);
       expect(mockRequestPopularitiesWithKwsRetry).toHaveBeenCalledTimes(2);
@@ -337,7 +338,7 @@ describe("AsoPopularityService", () => {
         keywords,
         "cookie=value",
         expect.any(String),
-        undefined
+        expect.objectContaining({ refreshCookieHeader: expect.any(Function) })
       );
       expect(result.popularities).toEqual({});
       expect(result.failedKeywords).toEqual(
@@ -407,6 +408,7 @@ describe("AsoPopularityService", () => {
           data: { status: "success", data: [{ name: "term", popularity: 25 }] },
         });
       jest.mocked(asoAuthService.refreshSavedAppAdsSession).mockResolvedValue("cookie=renewed");
+      jest.mocked(asoAuthService.getCookieHeader).mockResolvedValueOnce("cookie=value").mockResolvedValue("cookie=renewed");
 
       const result = asoPopularityService.fetchKeywordPopularitiesWithFailures(["term"], {
         allowInteractiveAuthRecovery: false,
@@ -426,7 +428,7 @@ describe("AsoPopularityService", () => {
       expect(asoAuthService.reAuthenticate).not.toHaveBeenCalled();
       expect(mockRequestPopularitiesWithKwsRetry).toHaveBeenCalledTimes(2);
       expect(mockRequestPopularitiesWithKwsRetry).toHaveBeenLastCalledWith(
-        ["term"], "cookie=renewed", expect.any(String), { maxAttempts: 1 }
+        ["term"], "cookie=renewed", expect.any(String), expect.objectContaining({ maxAttempts: 1 })
       );
     });
 
@@ -465,14 +467,14 @@ describe("AsoPopularityService", () => {
         ["good"],
         "cookie=value",
         expect.any(String),
-        { maxAttempts: 1 }
+        expect.objectContaining({ maxAttempts: 1 })
       );
       expect(mockRequestPopularitiesWithKwsRetry).toHaveBeenNthCalledWith(
         3,
         ["bad"],
         "cookie=value",
         expect.any(String),
-        { maxAttempts: 1 }
+        expect.objectContaining({ maxAttempts: 1 })
       );
     });
 

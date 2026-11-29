@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import type { PopularityAuthRecovery } from "../services/keywords/aso-popularity-service";
+import type { DashboardSignIn } from "./auth-state";
 import type { KeywordRefreshItem } from "../db/keyword-refresh-candidates";
 import { normalizeKeyword } from "../shared/aso-keyword-utils";
 import { getKeywordCooldownDeadline, type FailedKeyword } from "../shared/aso-keyword-types";
@@ -30,6 +32,8 @@ export type StartupRefreshState = {
   lastError: string | null;
   retryAt: number | null;
   requiresReauthentication: boolean;
+  authOperationId?: string;
+  errorCode?: "PRIMARY_APP_ID_RECONFIGURE_REQUIRED";
   stopRequested: boolean;
   counters: StartupRefreshCounters;
 };
@@ -58,9 +62,11 @@ type StartupRefreshDeps = {
   ) => Promise<StartupRefreshCandidates>;
   enrichKeywords: (
     country: string,
-    items: KeywordRefreshItem[]
+    items: KeywordRefreshItem[],
+    authRecovery?: PopularityAuthRecovery
   ) => Promise<RefreshBatchResult>;
   isForegroundBusy: () => boolean;
+  createAuthRecovery?: (observeSignIn: (signIn: DashboardSignIn) => Promise<unknown>) => PopularityAuthRecovery;
   reportError?: (error: unknown, metadata: Record<string, unknown>) => void;
   isAuthReauthRequiredError?: (error: unknown) => boolean;
   nowMs?: () => number;
@@ -70,6 +76,7 @@ type StartupRefreshDeps = {
 
 export type StartupRefreshManager = {
   start: () => void;
+  resumeAfterSetup: () => boolean;
   stop: (runId: string) => boolean;
   getState: () => StartupRefreshState;
 };
@@ -135,6 +142,7 @@ export function createStartupRefreshManager(
   let state: StartupRefreshState = initialState();
   let runPromise: Promise<void> | null = null;
   let stopController: AbortController;
+  let authRecovery: PopularityAuthRecovery | undefined;
 
   const setFailure = (error: unknown, metadata: Record<string, unknown>) => {
     const isAuthReauthRequired =
@@ -144,6 +152,11 @@ export function createStartupRefreshManager(
     }
     if (isAuthReauthRequired) {
       state.requiresReauthentication = true;
+      state.lastError = errorToMessage(error);
+    }
+    if ((error as { code?: string } | null)?.code === "PRIMARY_APP_ID_RECONFIGURE_REQUIRED") {
+      state.errorCode = "PRIMARY_APP_ID_RECONFIGURE_REQUIRED";
+      state.lastError = errorToMessage(error);
     }
     deps.reportError?.(error, metadata);
   };
@@ -170,14 +183,15 @@ export function createStartupRefreshManager(
   };
 
   const enrichBatch = async (batch: KeywordRefreshItem[], signal: AbortSignal) => {
+    const enrich = () => deps.enrichKeywords(deps.country, batch, ...(authRecovery ? [authRecovery] : []));
     try {
-      return await deps.enrichKeywords(deps.country, batch);
+      return await enrich();
     } catch (error) {
       if (deps.isAuthReauthRequiredError?.(error) || !isTransientStartupFailure(error)) throw error;
       if (signal.aborted) return null;
       await sleep(RETRY_DELAY_MS, signal);
       await waitWhileForegroundBusy(signal);
-      return signal.aborted ? null : deps.enrichKeywords(deps.country, batch);
+      return signal.aborted ? null : enrich();
     }
   };
 
@@ -192,6 +206,7 @@ export function createStartupRefreshManager(
       try {
         result = await enrichBatch(pending, signal);
       } catch (error) {
+        if (signal.aborted && error === signal.reason) return;
         state.counters.failedKeywordCount += pending.length;
         setFailure(error, metadata);
         return;
@@ -244,7 +259,7 @@ export function createStartupRefreshManager(
       state.counters.eligibleKeywordCount = candidates.count;
       for (
         let offset = 0;
-        offset < candidates.count && !signal.aborted && !state.requiresReauthentication;
+        offset < candidates.count && !signal.aborted && !state.requiresReauthentication && !state.errorCode;
         offset += keywordBatchSize
       ) {
         const batch = await candidates.readBatch(offset, keywordBatchSize);
@@ -270,11 +285,7 @@ export function createStartupRefreshManager(
     await refreshKeywordsInBatches(signal);
 
     const finalStatus: StartupRefreshStatus =
-      state.requiresReauthentication || (!signal.aborted && state.lastError)
-        ? "failed"
-        : signal.aborted
-          ? "stopped"
-          : "completed";
+      state.requiresReauthentication ? "failed" : signal.aborted ? "stopped" : state.lastError ? "failed" : "completed";
 
     state = {
       ...state,
@@ -284,24 +295,47 @@ export function createStartupRefreshManager(
     };
   };
 
+  function start(previousRecovery?: PopularityAuthRecovery): boolean {
+    if (runPromise) return false;
+    stopController = new AbortController();
+    const signal = stopController.signal;
+    const observeSignIn = async (signIn: DashboardSignIn) => {
+      state.authOperationId = signIn.operationId;
+      try {
+        return await signIn.result;
+      } finally {
+        if (stopController.signal === signal) delete state.authOperationId;
+      }
+    };
+    authRecovery = deps.createAuthRecovery?.(observeSignIn);
+    if (authRecovery) {
+      if (previousRecovery) {
+        authRecovery.triedRenewal = previousRecovery.triedRenewal;
+        authRecovery.triedSignIn = previousRecovery.triedSignIn;
+      }
+      authRecovery.signal = signal;
+    }
+    runPromise = run(signal)
+      .catch((error) => {
+        if (!signal.aborted) setFailure(error, { phase: "startup-refresh-unhandled" });
+        state = {
+          ...state,
+          status: signal.aborted ? "stopped" : "failed",
+          finishedAt: new Date(nowMs()).toISOString(),
+          stopRequested: false,
+        };
+      })
+      .finally(() => {
+        delete state.authOperationId;
+        runPromise = null;
+      });
+    return true;
+  }
+
   return {
-    start: () => {
-      if (runPromise) return;
-      stopController = new AbortController();
-      runPromise = run(stopController.signal)
-        .catch((error) => {
-          setFailure(error, { phase: "startup-refresh-unhandled" });
-          state = {
-            ...state,
-            status: "failed",
-            finishedAt: new Date(nowMs()).toISOString(),
-            stopRequested: false,
-          };
-        })
-        .finally(() => {
-          runPromise = null;
-        });
-    },
+    start: () => { start(); },
+    resumeAfterSetup: () => state.status === "failed" &&
+      state.errorCode === "PRIMARY_APP_ID_RECONFIGURE_REQUIRED" && start(authRecovery),
     stop: (runId) => {
       if (!runPromise || state.status !== "running" || state.runId !== runId) return false;
       state = {

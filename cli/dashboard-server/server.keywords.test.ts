@@ -8,7 +8,8 @@ import { deleteKeywordFailures, upsertKeywordFailures } from "../db/aso-keyword-
 import { deleteOwnedAppById, upsertOwnedApps } from "../db/owned-apps";
 import { closeDbForTests } from "../db/store";
 import { keywordPipelineService } from "../services/keywords/keyword-pipeline-service";
-import { isAsoAuthReauthRequiredError } from "../services/keywords/aso-popularity-service";
+import { AsoAuthReauthRequiredError, isAsoAuthReauthRequiredError } from "../services/keywords/aso-popularity-service";
+import { asoAuthService } from "../services/auth/aso-auth-service";
 import { createServerRequestHandler } from "./server";
 import { createKeywordWorkflows } from "./keyword-workflows";
 import { readKeywordTargets } from "./keyword-targets";
@@ -53,6 +54,7 @@ jest.mock("../services/auth/aso-auth-service", () => ({
 }));
 
 jest.mock("../services/keywords/aso-popularity-service", () => ({
+  ...jest.requireActual<typeof import("../services/keywords/aso-popularity-service")>("../services/keywords/aso-popularity-service"),
   isAsoAuthReauthRequiredError: jest.fn(() => false),
 }));
 
@@ -143,7 +145,6 @@ describe("dashboard keyword workflows and routes", () => {
   const mockRetryFailed = jest.mocked(keywordPipelineService.retryKeywordMetrics);
   const mockForceRefresh = jest.mocked(keywordPipelineService.forceRefresh);
   const createWorkflows = () => createKeywordWorkflows({
-    activeDashboardAuthId: () => null,
     reportBackgroundError: jest.fn(),
   });
 
@@ -537,7 +538,85 @@ describe("dashboard keyword workflows and routes", () => {
         failedCount: 0,
       },
     });
-    expect(mockRetryFailed).toHaveBeenCalledWith("US", ["failed term"]);
+    expect(mockRetryFailed).toHaveBeenCalledWith("US", ["failed term"], { authRecovery: expect.any(Object) });
+  });
+
+  it("allows a cached add and non-popularity retry during an active sign-in", async () => {
+    const auth = jest.mocked(asoAuthService.reAuthenticate);
+    let finish!: (header: string) => void;
+    auth.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    createAppKeywords("app-1", ["order retry"], "US");
+    mockFetchKeywordStage.mockResolvedValueOnce({
+      hits: [{ keyword: "cached term" } as any],
+      pendingItems: [], orderRefreshKeywords: [], failedKeywords: [], filteredOut: [],
+    });
+    upsertKeywordFailures("US", [{
+      keyword: "order retry", stage: "order", reasonCode: "UPSTREAM_ERROR", message: "fixture",
+      statusCode: 503, attempts: 1, retryable: true,
+    }]);
+    const post = (path: string, body?: unknown) => requestJson({ method: "POST", path, body });
+    const app = { appId: "app-1", country: "US" };
+    await post("/api/aso/auth/start");
+    try {
+      const added = await post("/api/aso/keywords", { ...app, keywords: ["cached term"] });
+      expect(added.statusCode).toBe(201);
+      expect(added.body.data.cachedCount).toBe(1);
+      expect(listByApp("app-1", "US")).toEqual(expect.arrayContaining([expect.objectContaining({ keyword: "cached term" })]));
+      const retried = await post("/api/aso/keywords/retry-failed", app);
+      expect(retried.statusCode).toBe(200);
+      expect(mockRetryFailed).toHaveBeenCalledWith("US", ["order retry"], { authRecovery: expect.any(Object) });
+      expect(auth).toHaveBeenCalledTimes(1);
+    } finally {
+      finish("signed in");
+    }
+  });
+
+  it("shares sign-in across captured actions and allows each result to be claimed once", async () => {
+    const prompt = { kind: "verification_code" as const, title: "Verification", message: "Enter your code", digits: 6 };
+    const auth = jest.mocked(asoAuthService.reAuthenticate);
+    auth.mockImplementationOnce(async (options) => {
+      await options?.promptHandler?.prompt(prompt);
+      return "signed in";
+    });
+    mockFetchKeywordStage.mockImplementationOnce(async (_country, _keywords, options) => {
+      await options!.authRecovery!.signIn();
+      return { hits: [], pendingItems: [], orderRefreshKeywords: [], failedKeywords: [], filteredOut: [] };
+    });
+    mockForceRefresh.mockImplementationOnce(async (_country, _keywords, options) => {
+      await options!.authRecovery!.activeSignIn!();
+      throw new AsoAuthReauthRequiredError("Rejected after sign-in", true);
+    });
+    jest.mocked(isAsoAuthReauthRequiredError).mockImplementation((error) => error instanceof AsoAuthReauthRequiredError);
+    upsertOwnedApps([{ id: "app-2", kind: "owned", name: "Second" }]);
+    createAppKeywords("app-2", ["force target"], "US");
+
+    const addPath = "/api/aso/keywords";
+    const forcePath = "/api/aso/keywords/force-refresh";
+    const post = (path: string, body: unknown) => requestJson({ method: "POST", path, body });
+    const add = await post(addPath, { appId: "app-1", country: "US", keywords: ["add target"] });
+    const force = await post(forcePath, { appId: "app-2", country: "US", keywords: ["force target"] });
+    expect(add.body).toMatchObject({ errorCode: "AUTH_IN_PROGRESS", actionResumeId: expect.any(String) });
+    expect(force.body).toMatchObject({ errorCode: "AUTH_IN_PROGRESS", operationId: add.body.operationId });
+    const resumeAdd = { actionResumeId: add.body.actionResumeId };
+    const resumeForce = { actionResumeId: force.body.actionResumeId };
+    expect((await post(addPath, resumeAdd)).body.errorCode).toBe("AUTH_IN_PROGRESS");
+    expect(auth).toHaveBeenCalledTimes(1);
+    expect(auth).toHaveBeenCalledWith(expect.objectContaining({ skipSavedSession: true }));
+
+    deleteOwnedAppById("app-1");
+    upsertOwnedApps([{ id: "app-1", kind: "owned", name: "Replacement" }]);
+    const state = await requestJson({ method: "GET", path: "/api/aso/auth/status" });
+    const answer = { kind: prompt.kind, promptId: state.body.data.pendingPrompt.id, code: "123456" };
+    expect((await post("/api/aso/auth/respond", answer)).statusCode).toBe(202);
+    expect((await post("/api/aso/auth/respond", answer)).body.errorCode).toBe("PROMPT_CHANGED");
+    const results = await Promise.all([post(addPath, resumeAdd), post(addPath, resumeAdd)]);
+    expect(results.map(({ body }) => body.errorCode).sort()).toEqual(["APP_CHANGED", "RETRY_CHANGED"]);
+    expect(listByApp("app-1", "US")).toEqual([]);
+    expect(mockFetchKeywordStage).toHaveBeenCalledTimes(1);
+    expect((await post(forcePath, resumeForce)).body.errorCode).toBe("AUTH_RECOVERY_FAILED");
+    expect((await post(forcePath, { appId: "app-2", country: "US", keywords: ["force target"] })).statusCode).toBe(200);
+    expect(mockForceRefresh).toHaveBeenCalledTimes(2);
+    expect(auth).toHaveBeenCalledTimes(1);
   });
 
   it.each(["success", "failure"] as const)("releases the force-refresh slot after %s", async (outcome) => {
@@ -647,7 +726,7 @@ describe("dashboard keyword workflows and routes", () => {
       },
     });
     expect(mockForceRefresh).toHaveBeenCalledWith("US", ["fresh term"], {
-      allowInteractiveAuthRecovery: false,
+      authRecovery: expect.any(Object),
     });
   });
 

@@ -30,6 +30,7 @@ type SignInRequest = {
   observedOperationIds: Set<string>;
   result: Promise<boolean>;
   complete: (succeeded: boolean) => void;
+  settleOnFailure?: boolean;
 };
 
 function createSignIn(): SignInRequest {
@@ -52,6 +53,7 @@ export function useAuthFlow() {
   const [isAwaitingAuthPromptAdvance, setIsAwaitingAuthPromptAdvance] = useState(false);
   const shownPromptId = useRef<string | null>(null);
   const signIn = useRef<SignInRequest | null>(null);
+  const [statusRead, setStatusRead] = useState(false);
   const lastSucceededOperationId = useRef<string | null>(null);
   const [authPendingPrompt, setAuthPendingPrompt] =
     useState<DashboardPrompt | null>(null);
@@ -59,8 +61,13 @@ export function useAuthFlow() {
     isSubmittingAuthPromptRequest || isAwaitingAuthPromptAdvance;
 
   const applyAuthState = useCallback((data: DashboardAuthStatusPayload) => {
-    const request = signIn.current;
-    if (!request) return;
+    setStatusRead(true);
+    let request = signIn.current;
+    if (!request) {
+      if (data.status !== "in_progress") return;
+      request = createSignIn();
+      signIn.current = request;
+    }
     const superseded = data.status === "idle" || (
       request.operationId !== null && data.operationId !== request.operationId
     );
@@ -73,7 +80,7 @@ export function useAuthFlow() {
       lastSucceededOperationId.current = request.operationId;
       signIn.current = null;
       request.complete(true);
-    } else if (superseded || (data.status === "failed" && !data.canPrompt)) {
+    } else if (superseded || (data.status === "failed" && (!data.canPrompt || request.settleOnFailure))) {
       signIn.current = null;
       request.complete(false);
     }
@@ -95,7 +102,7 @@ export function useAuthFlow() {
 
   const beginStatusAction = useStatusPoll(
     "/api/aso/auth/status",
-    authStatus === "in_progress",
+    !statusRead || authStatus === "in_progress",
     500,
     applyAuthState
   );
@@ -168,11 +175,13 @@ export function useAuthFlow() {
 
   const requestSignIn = useCallback((
     join = false,
-    operationId?: string
+    operationId?: string,
+    settleOnFailure = false
   ): Promise<boolean> => {
     const active = signIn.current;
     if (active) {
       if (!operationId || active.operationId === operationId || active.observedOperationIds.has(operationId)) {
+        active.settleOnFailure ||= settleOnFailure;
         return active.result;
       }
       if (active.operationId) return Promise.resolve(false);
@@ -186,6 +195,7 @@ export function useAuthFlow() {
 
     const request = createSignIn();
     request.operationId = operationId ?? null;
+    request.settleOnFailure = settleOnFailure;
     signIn.current = request;
     if (join) {
       lastSucceededOperationId.current = null;
@@ -202,9 +212,12 @@ export function useAuthFlow() {
     if (!isAuthFlowErrorCode(errorCode)) return;
     return requestSignIn(
       errorCode === "AUTH_IN_PROGRESS",
-      error instanceof DashboardApiError ? error.operationId : undefined
+      error instanceof DashboardApiError ? error.operationId : undefined,
+      error instanceof DashboardApiError && Boolean(error.actionResumeId)
     );
   }, [requestSignIn]);
+
+  const observeSignIn = useCallback((operationId: string) => requestSignIn(true, operationId, true), [requestSignIn]);
 
   const authModalOpen = Boolean(authPendingPrompt) || authStatus === "failed";
 
@@ -216,7 +229,7 @@ export function useAuthFlow() {
     isSubmittingAuthPrompt,
     authPendingPrompt,
     requestKeywordReauthentication,
-    requestRefreshReauthentication: requestSignIn,
+    observeSignIn,
     startReauthentication,
     submitAuthPromptResponse,
     authStatusLabel: authStatus === "failed" ? "Reauthentication failed. Try again." : "",

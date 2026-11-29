@@ -60,6 +60,19 @@ describe("AsoCookieStoreService", () => {
     expect(loaded[0].name).toBe("valid");
   });
 
+  it("clears an absent store and reports a failed unlink without losing the session", async () => {
+    await expect(service.clearCookies()).resolves.toBeUndefined();
+    await service.saveCookies([sessionCookie]);
+    const denied = Object.assign(new Error("unlink failed"), { code: "EACCES" });
+    jest.spyOn(fs.promises, "unlink").mockRejectedValueOnce(denied);
+
+    await expect(service.clearCookies()).rejects.toBe(denied);
+    expect(await service.loadCookies()).toEqual([sessionCookie]);
+    await expect(service.clearCookies()).resolves.toBeUndefined();
+    await expect(service.clearCookies()).resolves.toBeUndefined();
+    expect(await service.loadCookies()).toEqual([]);
+  });
+
   it("publishes a complete session when two writes overlap", async () => {
     const sessions = [[sessionCookie], [{ ...sessionCookie, value: "second" }]];
 

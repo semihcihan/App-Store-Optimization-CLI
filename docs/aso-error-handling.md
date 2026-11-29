@@ -18,7 +18,8 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - `INVALID_REQUEST`
 - `PAYLOAD_TOO_LARGE`
 - `AUTH_REQUIRED`
-- `AUTH_IN_PROGRESS`
+- `AUTH_IN_PROGRESS` (409) includes the sign-in operation and foreground action references
+- `AUTH_RECOVERY_FAILED` (401) when the action has exhausted its sign-in allowance
 - `TTY_REQUIRED`
 - `PRIMARY_APP_ID_RECONFIGURE_REQUIRED`
 - `AUTHORIZATION_FAILED`
@@ -33,8 +34,8 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - `FORCE_REFRESH_BUSY` (409) when another selected force refresh is already running in the dashboard process
 - `PROMPT_CHANGED` (409) when an auth or setup answer targets an earlier prompt
 - `INVALID_PROMPT_RESPONSE` (400) when the payload does not match the active prompt
-- `REFRESH_CHANGED` (409) when a stop or auth resume targets a refresh run that has changed
-- `RETRY_CHANGED` (409) when a retry ID was consumed, expired, or belongs to a different app or country
+- `REFRESH_CHANGED` (409) when a stop targets a different run or a client sends a stale auth resume
+- `RETRY_CHANGED` (409) when an action or retry reference has expired or already been claimed
 - `INTERNAL_ERROR`
 
 ## Retry Policy
@@ -44,7 +45,8 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - Search Ads popularity, App Store requests, and Apple auth honor valid `Retry-After` on `429` and `503`. The deadline takes effect immediately in the receiving process, even while the dashboard writer is busy. The writer waits for queue capacity to save it in SQLite so other processes can honor it too. Deadlines are scoped to the popularity endpoint or to individual App Store and auth hosts. A deadline beyond the configured in-request wait budget returns a retryable failure with a retry time. The local backoff cap applies to calculated delays.
 - Auth records cooldowns against the host that returned the response and checks each redirect destination before sending. Required auth requests surface the deadline immediately unless legacy sign-in can retry within its wait budget.
 - An exhausted popularity batch returning `429` or a response with an active retry deadline records retryable failures without individual requests. Otherwise individual isolation requests run once each. A `429` or active retry deadline during isolation keeps completed successes and defers the remaining keywords with zero attempts.
-- When keyword popularity returns an exhausted HTTP `503` without an active retry deadline, check the Apple Ads dashboard once using the saved session. This check opens a new HTTPS connection because Apple may have closed the previous one after the `503`. A redirect to Apple sign-in triggers the same reauthentication flow as a `401`. Otherwise, try the same saved-session renewal used by `aso auth`, once and without prompts. That renewal uses the default HTTPS agent and the normal 30-second timeout per request, with no deadline across the whole redirect sequence. If renewal succeeds, repeat the popularity request once with the refreshed cookies. If the session cannot be renewed, keep the original upstream response.
+- A popularity response ending at a recognized Apple sign-in URL triggers recovery, including a successful HTTP response containing the sign-in page. After an exhausted `503` without a deadline, the service probes App Ads through its redirects. Confirmed sign-in triggers recovery. An inconclusive probe keeps the upstream failure unless a saved-session renewal establishes usable popularity access.
+- Keyword operations recover at most once through saved-session renewal and once through a credential sign-in sequence. Replays use cookies scoped to the original popularity URL. Persistent rejection ends the operation before further isolation or batch work. Known Primary App ID access errors follow setup, and an active `429` or `503` deadline defers work without starting sign-in.
 - Enrichment applies one bounded retry/backoff cycle for competitive keywords when top-5 difficulty docs are incomplete (`reasonCode=INSUFFICIENT_DOCS` when still unresolved).
 - When a required app document is still incomplete after cache and lookup fallbacks, enrichment preserves the upstream retry deadline and skips repeated lookups for that app in the current attempt.
 - When search fallback fails, enrichment preserves an active retry deadline from either search source.
@@ -52,21 +54,15 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - App-doc hydration falls back to country-specific iTunes Lookup for unavailable, malformed, or incomplete App Store lookup results. Search-identified Arcade apps use iTunes directly and never fall back to primary App Store lookup.
 - Background refresh retries transient batch errors once. When a keyword is deferred by an Apple retry deadline, the run pauses and retries only the deferred keywords in that batch. Deferred keywords stay pending while waiting, and Stop cancels the wait. Terminal outcomes count per keyword. Auth-required errors end the current run and stop remaining batches.
 - When Apple returns usable ranks without a result count, background refresh updates the ranks and retains the cached count. If Apple supplies a retry deadline for the missing count, the keyword stays pending until background refresh retries it. If the rank refresh fails, the keyword keeps its cached difficulty score and can be retried from the dashboard. A newer successful order refresh takes precedence over an in-flight background request.
-- Startup refresh auth failures are exposed as structured refresh-status state so the dashboard can prompt for reauthentication instead of silently stopping.
-- Dashboard add, force refresh, retry-failed, and startup refresh each get one automatic auth-start attempt. If Apple requires user input, the browser explains that the session needs to be renewed and presents the requested sign-in step. After authentication succeeds, the dashboard resumes the original keyword operation once.
-- Concurrent Add, Retry, and Force Refresh actions can share one sign-in operation. Each action resumes its captured request after the matching sign-in succeeds. If the resumed request also requires sign-in, the dashboard displays the error and releases the action for manual retry.
+- The dashboard server shares active sign-in across keyword actions and background refresh. Foreground actions retain their captured targets across reload. Background refresh keeps the same run during sign-in and stops on terminal rejection.
 - `keywordPipelineService` isolates terminal failures per keyword and stores normalized failure metadata in `aso_keyword_failures` via `keywordWriteRepository` (single write owner).
 
 ## Recovery Behavior
 
-- Dashboard add-keyword:
-  - If auth is invalid in stage 1, return `AUTH_REQUIRED` or `AUTH_IN_PROGRESS` (no interactive prompt in request path).
-  - After dashboard reauthentication succeeds, retry the original add once against the originally selected app and country, with the deletion IDs captured before sign-in.
-  - If the configured Primary App ID is inaccessible for the current Apple Ads account, return `PRIMARY_APP_ID_RECONFIGURE_REQUIRED` so the dashboard can reopen the shared Primary App ID setup flow.
-- Dashboard retry-failed:
-  - If auth is invalid, return `AUTH_REQUIRED` or `AUTH_IN_PROGRESS` with an ID for the original failed associations. After sign-in, the browser resumes that selection once. An expired ID prompts a fresh retry from the dashboard.
-- Dashboard startup-refresh auth recovery:
-  - While refresh status reports `requiresReauthentication=true`, keyword mutations (`Add Keywords`, `Retry Failed`) are disabled until reauthentication succeeds.
+- Dashboard Add, Retry Failed, and Force Refresh keep their captured app, country, and keyword associations during sign-in. After sign-in the server replays the popularity request and applies the existing app and association checks before writes. A foreground action releases its slot on terminal auth failure so the user can retry it.
+- Cached adds and retry stages with fresh popularity can proceed while sign-in is active.
+- Startup and manual background refresh expose a pending auth operation in status. A browser shows any requested prompt. Stop prevents replay of the stopped run. A later explicit refresh gets a new allowance.
+- An inaccessible Primary App ID returns `PRIMARY_APP_ID_RECONFIGURE_REQUIRED` for foreground keyword actions and appears in background refresh status. The dashboard opens the existing setup flow. Saving an accessible ID restarts the affected background refresh once.
 - If stage-2 enrichment fails, stage-1 writes remain; caller can retry later.
 - Stage-2 enrichment writes are per-keyword progressive: successful keywords are visible in cache/UI polling as soon as that keyword finishes, while other keywords continue running.
 - For `appCount >= 5`, enrichment does not persist fallback `difficultyScore=1` when top-5 docs are incomplete; it records a retryable enrichment failure instead.
@@ -86,11 +82,12 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
   - If final hydration fails, return `NETWORK_ERROR`.
 - CLI keyword fetch:
   - Returns `{ items, failedKeywords, filteredOut }` for partial success.
-  - Hard-fails only when all requested keywords fail.
-- `aso reset-credentials` clears local auth state explicitly.
+  - Exits with an actionable error when auth recovery is exhausted or every evaluated keyword fails.
+- `aso reset-credentials` attempts both stores. Empty stores succeed. Any deletion failure names the affected stores and exits nonzero.
 - `aso auth`:
   - Attempts cached-session reuse before full credential login.
-  - Reuses saved credentials when macOS Keychain is available and clears them when Apple rejects them.
+  - Reuses saved credentials from macOS Keychain. Explicit invalid-password responses allow replacement. Account setup errors preserve the saved credentials.
+  - Non-interactive commands return terminal sign-in guidance when Apple requires credentials or 2FA. Browser prompt handlers can answer the same challenges.
   - Keychain write failures are logged as warnings. A successful sign-in still saves the refreshed session.
 - Plain `aso`:
   - Starts dashboard even when Primary App ID is missing.
@@ -158,7 +155,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 
 - Cookie persistence is atomic (temp file + rename).
 - Cookie persistence/load prunes expired cookies.
-- Popularity requests use URL-scoped cookie selection (domain/path/secure aware), not a flat all-cookies header.
+- Popularity requests select cookies by domain, path, and security for the exact URL on every attempt.
 
 ## Design Choice
 

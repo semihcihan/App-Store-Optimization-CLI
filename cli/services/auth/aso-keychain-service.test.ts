@@ -48,7 +48,7 @@ describe("AsoKeychainService", () => {
       await expect(service.isAvailable()).resolves.toBe(false);
       await expect(service.loadCredentials()).resolves.toBeNull();
       await service.saveCredentials(credentials);
-      await service.clearCredentials();
+      if (platform !== "darwin") await service.clearCredentials();
       expect(execFile).not.toHaveBeenCalled();
     }
   );
@@ -100,8 +100,8 @@ describe("AsoKeychainService", () => {
     );
   });
 
-  it("swallows clear errors", async () => {
-    const execFile = mockSecurityCommand("", new Error("delete failed"));
+  it("treats a missing entry as an already-empty Keychain store", async () => {
+    const execFile = mockSecurityCommand("", Object.assign(new Error("item not found"), { code: 44 }));
 
     await expect(service.clearCredentials()).resolves.toBeUndefined();
     expect(execFile).toHaveBeenCalledWith(
@@ -111,4 +111,10 @@ describe("AsoKeychainService", () => {
       expect.any(Function)
     );
   });
+  it.each(["ENOENT", 36])("reports operational clear failures (%s)", async (code) => {
+    const error = Object.assign(new Error("delete failed"), { code });
+    mockSecurityCommand("", error);
+    await expect(service.clearCredentials()).rejects.toBe(error);
+  });
+
 });

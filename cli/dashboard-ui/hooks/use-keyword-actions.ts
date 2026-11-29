@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   DashboardApiError,
   SEARCH_ADS_503_MESSAGE,
@@ -34,7 +34,11 @@ const ACTION_MESSAGES = {
   },
 };
 
-type ActiveAction = KeywordAction & {
+type ResumedAction = { kind: KeywordAction["kind"]; actionResumeId: string };
+type Action = KeywordAction | ResumedAction;
+type ActiveAction = {
+  kind: Action["kind"];
+  label: string;
   id: number;
   phase: "request" | "sign-in" | "resume";
 };
@@ -50,7 +54,8 @@ type KeywordActionOptions = {
   showFeedback: (feedback: Feedback) => void;
 };
 
-function actionKeywordLabel(action: KeywordAction): string {
+function actionKeywordLabel(action: Action): string {
+  if ("actionResumeId" in action) return "keywords";
   const count = action.kind === "retry" ? action.target.failedCount : action.target.keywords.length;
   const failed = action.kind === "retry" ? "failed " : "";
   return `${count} ${failed}keyword${count === 1 ? "" : "s"}`;
@@ -70,6 +75,36 @@ function withResumeDetails(action: KeywordAction, error: unknown): KeywordAction
   return action;
 }
 
+const ACTION_PATHS = {
+  add: "/api/aso/keywords",
+  retry: "/api/aso/keywords/retry-failed",
+  "force-refresh": "/api/aso/keywords/force-refresh",
+};
+
+function actionStorage(kind: Action["kind"], id?: string | null): string | null {
+  try {
+    const key = `aso-pending-keyword-action:${kind}`;
+    if (id === null) sessionStorage.removeItem(key);
+    else if (id !== undefined) sessionStorage.setItem(key, id);
+    return sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function actionRequest(action: Action) {
+  if ("actionResumeId" in action) return { actionResumeId: action.actionResumeId };
+  if (action.kind === "add") {
+    const { inputKeywords: _, ...request } = action.target;
+    return request;
+  }
+  if (action.kind === "retry") {
+    const { failedCount: _, ...request } = action.target;
+    return request;
+  }
+  return action.target;
+}
+
 export function useKeywordActions(options: KeywordActionOptions) {
   const [actions, setActions] = useState<ActiveAction[]>([]);
   // Claim the slot synchronously, including submissions before React renders again.
@@ -81,14 +116,22 @@ export function useKeywordActions(options: KeywordActionOptions) {
     setActions(next);
   }
 
-  async function execute(action: KeywordAction): Promise<Feedback> {
+  async function execute(action: Action, original?: KeywordAction): Promise<Feedback> {
+    const result = await apiWrite<{
+      scope?: KeywordScope;
+      searchAdsUnavailable?: boolean;
+      skippedCount?: number;
+      requestedCount: number;
+      retriedCount: number;
+      succeededCount: number;
+      failedCount: number;
+    }>("POST", ACTION_PATHS[action.kind], actionRequest(action));
+    const source = "target" in action ? action : original;
+    const scope = result?.scope ?? source?.target;
+
+    if (source?.kind === "add") options.clearSubmittedInput(source.target.inputKeywords);
+    if (scope) await options.refreshKeywords(scope);
     if (action.kind === "add") {
-      const { inputKeywords, ...request } = action.target;
-      const result = await apiWrite<{ searchAdsUnavailable?: boolean; skippedCount?: number }>(
-        "POST", "/api/aso/keywords", request
-      );
-      options.clearSubmittedInput(inputKeywords);
-      await options.refreshKeywords(request);
       await options.reloadApps();
       return {
         success: keywordSkipMessage(result?.skippedCount).trim(),
@@ -99,14 +142,6 @@ export function useKeywordActions(options: KeywordActionOptions) {
     }
 
     if (action.kind === "force-refresh") {
-      const result = await apiWrite<{
-        requestedCount: number;
-        succeededCount: number;
-        failedCount: number;
-        skippedCount?: number;
-        searchAdsUnavailable?: boolean;
-      }>("POST", "/api/aso/keywords/force-refresh", action.target);
-      await options.refreshKeywords(action.target);
       const { requestedCount, succeededCount, failedCount, skippedCount } = result;
       const skipped = keywordSkipMessage(skippedCount);
       if (failedCount === 0) {
@@ -118,15 +153,6 @@ export function useKeywordActions(options: KeywordActionOptions) {
       };
     }
 
-    const { failedCount, ...request } = action.target;
-    const result = await apiWrite<{
-      retriedCount: number;
-      succeededCount: number;
-      failedCount: number;
-      skippedCount?: number;
-      searchAdsUnavailable?: boolean;
-    }>("POST", "/api/aso/keywords/retry-failed", request);
-    await options.refreshKeywords(request);
     const retriedLabel = `Retried ${result.retriedCount} failed keyword${result.retriedCount === 1 ? "" : "s"}`;
     const skipped = result.skippedCount
       ? ` Skipped ${result.skippedCount} keyword${result.skippedCount === 1 ? "" : "s"} that changed or already recovered.`
@@ -141,12 +167,11 @@ export function useKeywordActions(options: KeywordActionOptions) {
     return { success: summary };
   }
 
-  async function submit(action: KeywordAction) {
-    const duplicate = active.current.some(({ kind }) => kind === action.kind);
-    const blockedBySignIn = action.kind !== "force-refresh" && active.current.some(({ phase }) => phase === "sign-in");
-    if (duplicate || blockedBySignIn) return;
+  async function submit(action: Action) {
+    if (active.current.some(({ kind }) => kind === action.kind)) return;
     const id = ++nextActionId.current;
-    publish([...active.current, { ...action, id, phase: "request" }]);
+    const label = actionKeywordLabel(action);
+    publish([...active.current, { kind: action.kind, label, id, phase: "request" }]);
     options.showFeedback({});
 
     try {
@@ -156,15 +181,18 @@ export function useKeywordActions(options: KeywordActionOptions) {
       } catch (error) {
         const signIn = options.requestReauthentication(error);
         if (!signIn) throw error;
-        const resume = withResumeDetails(action, error);
+        const ref = error instanceof DashboardApiError ? error.actionResumeId : undefined;
+        if (ref) actionStorage(action.kind, ref);
+        const resume = ref ? { kind: action.kind, actionResumeId: ref }
+          : "target" in action ? withResumeDetails(action, error) : action;
         publish(active.current.map((current) => (
-          current.id === id ? { ...resume, id, phase: "sign-in" } : current
+          current.id === id ? { ...current, phase: "sign-in" } : current
         )));
-        if (!(await signIn)) throw error;
+        if (!(await signIn) && !ref) throw error;
         publish(active.current.map((current) => (
           current.id === id ? { ...current, phase: "resume" } : current
         )));
-        feedback = await execute(resume);
+        feedback = await execute(resume, "target" in action ? action : undefined);
       }
       if (feedback.error || feedback.success) options.showFeedback(feedback);
     } catch (error) {
@@ -172,9 +200,21 @@ export function useKeywordActions(options: KeywordActionOptions) {
         options.showFeedback({ error: toActionableErrorMessage(error, ACTION_MESSAGES[action.kind].error) });
       }
     } finally {
+      actionStorage(action.kind, null);
       publish(active.current.filter((current) => current.id !== id));
     }
   }
+
+  const restore = useRef<() => void>(() => {
+    for (const kind of Object.keys(ACTION_PATHS) as Action["kind"][]) {
+      const actionResumeId = actionStorage(kind);
+      if (actionResumeId) void submit({ kind, actionResumeId });
+    }
+  });
+  useEffect(() => {
+    restore.current();
+    restore.current = () => {};
+  }, []);
 
   const request = actions.find(({ phase }) => phase !== "sign-in");
   const signIn = actions.find(({ phase }) => phase === "sign-in");
@@ -188,8 +228,8 @@ export function useKeywordActions(options: KeywordActionOptions) {
     forceRefreshBusy: actions.some(({ kind }) => kind === "force-refresh"),
     signingIn: Boolean(signIn),
     requestProgress: request
-      ? `${ACTION_MESSAGES[request.kind].progress} ${actionKeywordLabel(request)}...`
+      ? `${ACTION_MESSAGES[request.kind].progress} ${request.label}...`
       : "",
-    signInProgress: signIn ? `Checking Apple session for ${actionKeywordLabel(signIn)}...` : "",
+    signInProgress: signIn ? `Checking Apple session for ${signIn.label}...` : "",
   };
 }
