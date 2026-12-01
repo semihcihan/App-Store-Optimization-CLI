@@ -1020,7 +1020,7 @@ describe("dashboard app interactions", () => {
     });
   });
 
-  it("guards Force Refresh through sign-in and resume after switching apps", async () => {
+  it("queues Force Refresh selections across apps and sign-in and reports their combined result", async () => {
     const baseFetch = buildFetchMock({
       initialApps: [
         { id: DEFAULT_RESEARCH_APP_ID, name: "Research", instanceId: "research-instance" },
@@ -1038,11 +1038,14 @@ describe("dashboard app interactions", () => {
     const first = deferredResponse();
     const auth = deferredResponse();
     const resume = deferredResponse();
+    const second = deferredResponse();
+    const other = deferredResponse();
+    const responses = [first, resume, second, other];
     const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/api/aso/keywords/force-refresh") {
         refreshBodies.push(JSON.parse(String(init?.body)));
-        return refreshBodies.length === 1 ? first.response : resume.response;
+        return responses[refreshBodies.length - 1].response;
       }
       if (url === "/api/aso/auth/start") return auth.response;
       return baseFetch(input, init);
@@ -1056,21 +1059,23 @@ describe("dashboard app interactions", () => {
       return screen.findByRole("menuitem", { name: "Force Refresh" });
     };
 
+    const progress = "Force refreshing 1 keyword";
     fireEvent.click(await openFor("first"));
-    const duringRequest = await openFor("second");
-    expect(duringRequest).toBeDisabled();
-    fireEvent.click(duringRequest);
+    fireEvent.click(await openFor("first"));
+    expect(screen.getByText(progress)).toHaveClass("visible");
+    fireEvent.click(screen.getByText("second"), { metaKey: true });
+    expect(screen.getByText("first").closest("tr")).toHaveClass("selected");
+    fireEvent.click(await openFor("second"));
     expect(refreshBodies).toHaveLength(1);
-    expect(screen.getByText("Force refreshing popularity and difficulty for 1 keyword...")).toBeInTheDocument();
+    expect(screen.getByText("Force refreshing 1 keyword · 1 queued")).toHaveClass("visible");
 
     await act(async () => first.finish(jsonResponse(401, { success: false, errorCode: "AUTH_REQUIRED" })));
-    expect(screen.getByText("Checking Apple session for 1 keyword...")).toHaveClass("visible");
+    expect(screen.getByText("Checking Apple session for 1 keyword · 1 queued")).toHaveClass("visible");
     const otherApp = screen.getByRole("tab", { name: /Other App/ });
     fireEvent.click(otherApp);
-    const duringAuth = await openFor("other keyword");
-    expect(duringAuth).toBeDisabled();
-    fireEvent.click(duringAuth);
+    fireEvent.click(await openFor("other keyword"));
     expect(refreshBodies).toHaveLength(1);
+    expect(screen.getByText("Checking Apple session for 1 keyword · 2 queued")).toHaveClass("visible");
 
     await act(async () => auth.finish(jsonResponse(202, {
       success: true,
@@ -1084,19 +1089,35 @@ describe("dashboard app interactions", () => {
       associationIds: { first: "first-row" },
     };
     expect(refreshBodies).toEqual([request, request]);
-    const duringResume = screen.getByRole("menuitem", { name: "Force Refresh" });
-    expect(duringResume).toBeDisabled();
-    fireEvent.click(duringResume);
+    fireEvent.click(await openFor("other keyword"));
     expect(refreshBodies).toHaveLength(2);
-    expect(screen.getByText("Force refreshing popularity and difficulty for 1 keyword...")).toHaveClass("visible");
+    expect(screen.getByText("Force refreshing 1 keyword · 2 queued")).toHaveClass("visible");
 
     await act(async () => resume.finish(jsonResponse(200, {
       success: true, data: { requestedCount: 1, succeededCount: 1, failedCount: 0 },
     })));
-    expect(screen.getByText("Force refreshed 1 keyword.")).toHaveClass("visible");
+    expect(refreshBodies).toEqual([request, request, {
+      ...request, keywords: ["second"], associationIds: { second: "second-row" },
+    }]);
+    expect(screen.getByText("Force refreshing 1 keyword · 1 queued")).toHaveClass("visible");
+
+    await act(async () => second.finish(jsonResponse(500, {
+      success: false, errorCode: "NETWORK_ERROR", error: "Network unavailable.",
+    })));
+    expect(refreshBodies).toHaveLength(4);
+    expect(refreshBodies[3]).toEqual({
+      appId: "research:other", instanceId: "other-instance", country: "US",
+      keywords: ["other keyword"], associationIds: { "other keyword": "other-row" },
+    });
+    expect(screen.getByText(progress)).toHaveClass("visible");
+
+    await act(async () => other.finish(jsonResponse(200, {
+      success: true, data: { requestedCount: 1, succeededCount: 1, failedCount: 0 },
+    })));
+    expect(screen.getByText(/^Force refreshed 2 of 3 keywords\. 1 failed\./)).toHaveClass("visible");
     expect(otherApp).toHaveAttribute("aria-selected", "true");
     expect(screen.getByText("other keyword")).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Force Refresh" })).toBeEnabled();
+    expect(await openFor("other keyword")).toBeEnabled();
     expect(fetchMock.mock.calls.filter(([url]) => url === "/api/aso/auth/start")).toHaveLength(1);
   });
 
@@ -1121,7 +1142,7 @@ describe("dashboard app interactions", () => {
     render(<App />);
     fireEvent.contextMenu(await screen.findByText("refresh term"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Force Refresh" }));
-    const progress = "Force refreshing popularity and difficulty for 1 keyword...";
+    const progress = "Force refreshing 1 keyword";
     expect(screen.getByText(progress)).toHaveClass("visible");
 
     const otherTerm = screen.getByText("other term");

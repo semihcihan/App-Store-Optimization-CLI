@@ -318,7 +318,7 @@ export function KeywordWorkspace({
 
   const onForceRefresh = (target: KeywordSelectionTarget) => {
     closeMenu();
-    if (target.keywords.length === 0 || keywordActions.forceRefreshBusy) return;
+    if (target.keywords.length === 0) return;
     void keywordActions.submit({ kind: "force-refresh", target });
   };
 
@@ -667,7 +667,6 @@ export function KeywordWorkspace({
         <KeywordActionMenu
           x={menu.x}
           y={menu.y}
-          forceRefreshDisabled={keywordActions.forceRefreshBusy}
           onDismiss={closeMenu}
           onForceRefresh={() => onForceRefresh(menu.target)}
           onCopy={() => {

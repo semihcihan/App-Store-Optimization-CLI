@@ -158,7 +158,9 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 5. A live popularity request can enter shared dashboard recovery. After sign-in, the server repeats the original popularity request and checks that the selected associations still match before committing writes.
 6. If keyword popularity remains unavailable with HTTP `503`, the response includes `searchAdsUnavailable=true` so the dashboard can explain the failure alongside its counts.
 
-The dashboard server runs one selected force-refresh request at a time. An overlapping request returns `409 FORCE_REFRESH_BUSY`, including when it targets different keywords or apps. Force Refresh uses the same browser action lifecycle as Add Keywords and Refresh failed keywords. It occupies the browser's Force Refresh slot during the request, sign-in, and resume, and keeps its original target if the active app changes. Copy and Delete remain available from the same menu while refresh progress stays visible. The per-keyword guard still handles conflicts with adds and retries.
+Each dashboard tab has a Force Refresh queue. Further selections keep their original app and association IDs, and the tab submits them in order once the current request, including any sign-in and resume, finishes. Selecting a keyword association already active or queued counts it once. The progress banner shows the active count and, when applicable, the queued count. Completion feedback covers the selections processed in that run.
+
+The dashboard server runs one selected force-refresh request at a time across tabs. Overlapping requests from separate tabs can return `409 FORCE_REFRESH_BUSY`. The per-keyword guard handles conflicts with adds and retries. Copy and Delete are available from the same menu during a refresh.
 
 ## Flow C0: Dashboard Primary App Setup
 1. Plain `aso` starts the dashboard immediately; it does not block startup on a terminal-only Primary App ID prompt.
