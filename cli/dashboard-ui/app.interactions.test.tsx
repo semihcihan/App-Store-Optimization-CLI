@@ -1031,16 +1031,19 @@ describe("dashboard app interactions", () => {
           { keyword: "first", associationId: "first-row", popularity: 50, difficultyScore: 40 },
           { keyword: "second", associationId: "second-row", popularity: 52, difficultyScore: 41 },
         ],
-        "research:other": [{ keyword: "other keyword", associationId: "other-row", difficultyScore: 35 }],
+        "research:other": [
+          { keyword: "other keyword", associationId: "other-row", difficultyScore: 35 },
+          { keyword: "later keyword", associationId: "later-row", difficultyScore: 37 },
+        ],
       },
     });
     const refreshBodies: unknown[] = [];
     const first = deferredResponse();
     const auth = deferredResponse();
     const resume = deferredResponse();
-    const second = deferredResponse();
-    const other = deferredResponse();
-    const responses = [first, resume, second, other];
+    const combined = deferredResponse();
+    const later = deferredResponse();
+    const responses = [first, resume, combined, later];
     const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/api/aso/keywords/force-refresh") {
@@ -1096,25 +1099,29 @@ describe("dashboard app interactions", () => {
     await act(async () => resume.finish(jsonResponse(200, {
       success: true, data: { requestedCount: 1, succeededCount: 1, failedCount: 0 },
     })));
-    expect(refreshBodies).toEqual([request, request, {
-      ...request, keywords: ["second"], associationIds: { second: "second-row" },
-    }]);
-    expect(screen.getByText("Force refreshing 1 keyword · 1 queued")).toHaveClass("visible");
+    const otherScope = { appId: "research:other", instanceId: "other-instance", country: "US" };
+    expect(refreshBodies).toEqual([request, request, { selections: [
+      { ...request, keywords: ["second"], associationIds: { second: "second-row" } },
+      { ...otherScope, keywords: ["other keyword"], associationIds: { "other keyword": "other-row" } },
+    ] }]);
+    expect(screen.getByText("Force refreshing 2 keywords")).toHaveClass("visible");
 
-    await act(async () => second.finish(jsonResponse(500, {
-      success: false, errorCode: "NETWORK_ERROR", error: "Network unavailable.",
+    fireEvent.click(await openFor("later keyword"));
+    expect(refreshBodies).toHaveLength(3);
+    expect(screen.getByText("Force refreshing 2 keywords · 1 queued")).toHaveClass("visible");
+    await act(async () => combined.finish(jsonResponse(200, {
+      success: true, data: { requestedCount: 2, succeededCount: 1, failedCount: 1 },
     })));
     expect(refreshBodies).toHaveLength(4);
-    expect(refreshBodies[3]).toEqual({
-      appId: "research:other", instanceId: "other-instance", country: "US",
-      keywords: ["other keyword"], associationIds: { "other keyword": "other-row" },
-    });
+    expect(refreshBodies[3]).toEqual({ selections: [{
+      ...otherScope, keywords: ["later keyword"], associationIds: { "later keyword": "later-row" },
+    }] });
     expect(screen.getByText(progress)).toHaveClass("visible");
 
-    await act(async () => other.finish(jsonResponse(200, {
+    await act(async () => later.finish(jsonResponse(200, {
       success: true, data: { requestedCount: 1, succeededCount: 1, failedCount: 0 },
     })));
-    expect(screen.getByText(/^Force refreshed 2 of 3 keywords\. 1 failed\./)).toHaveClass("visible");
+    expect(screen.getByText("Force refreshed 3 of 4 keywords. 1 failed.")).toHaveClass("visible");
     expect(otherApp).toHaveAttribute("aria-selected", "true");
     expect(screen.getByText("other keyword")).toBeInTheDocument();
     expect(await openFor("other keyword")).toBeEnabled();

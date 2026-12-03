@@ -10,6 +10,7 @@ import { closeDbForTests } from "../db/store";
 import { keywordPipelineService } from "../services/keywords/keyword-pipeline-service";
 import { AsoAuthReauthRequiredError, isAsoAuthReauthRequiredError } from "../services/keywords/aso-popularity-service";
 import { asoAuthService } from "../services/auth/aso-auth-service";
+import { reportBugsnagError } from "../services/telemetry/error-reporter";
 import { createServerRequestHandler } from "./server";
 import { createKeywordWorkflows } from "./keyword-workflows";
 import { readKeywordTargets } from "./keyword-targets";
@@ -150,7 +151,7 @@ describe("dashboard keyword workflows and routes", () => {
   const mockRetryFailed = jest.mocked(keywordPipelineService.retryKeywordMetrics);
   const mockForceRefresh = jest.mocked(keywordPipelineService.forceRefresh);
   const createWorkflows = () => createKeywordWorkflows({
-    reportBackgroundError: jest.fn(),
+    reportError: jest.fn(),
   });
 
   beforeEach(() => {
@@ -832,5 +833,93 @@ describe("dashboard keyword workflows and routes", () => {
       ok: true,
       data: { requestedCount: 2, succeededCount: 0, failedCount: 1, skippedCount: 1 },
     });
+  });
+
+  it("reports the original combined force-refresh exception while returning a user-safe batch error", async () => {
+    const keywords = ["shared"];
+    upsertOwnedApps([{ id: "app-2", kind: "owned", name: "Second" }]);
+    const selections = ["app-1", "app-2"].map((appId) => {
+      createAppKeywords(appId, keywords, "US");
+      return { appId, country: "US", keywords };
+    });
+    const error = Object.assign(new Error("Could not persist the refreshed keyword"), { code: "SQLITE_IOERR" });
+    mockForceRefresh.mockRejectedValueOnce(error);
+
+    expect(await requestJson({
+      method: "POST", path: "/api/aso/keywords/force-refresh", body: { selections },
+    })).toMatchObject({ statusCode: 200, body: { success: true, data: {
+      requestedCount: 1, succeededCount: 0, failedCount: 1,
+      batchError: { errorCode: "INTERNAL_ERROR", message: "Failed to force refresh keywords" },
+    } } });
+    expect(reportBugsnagError).toHaveBeenCalledTimes(1);
+    expect(reportBugsnagError).toHaveBeenCalledWith(error, expect.objectContaining({
+      surface: "aso-dashboard-server", operation: "POST /api/aso/keywords/force-refresh",
+      phase: "force-refresh-batch", country: "US", keywordCount: 1,
+    }));
+  });
+
+  it("keeps expected combined force-refresh reauthentication failures out of Bugsnag reporting", async () => {
+    const keywords = ["shared"];
+    createAppKeywords("app-1", keywords, "US");
+    jest.mocked(isAsoAuthReauthRequiredError).mockReturnValue(true);
+    mockForceRefresh.mockRejectedValueOnce(new AsoAuthReauthRequiredError("Sign-in was rejected", true));
+
+    expect(await requestJson({
+      method: "POST", path: "/api/aso/keywords/force-refresh",
+      body: { selections: [{ appId: "app-1", country: "US", keywords }] },
+    })).toMatchObject({ statusCode: 200, body: { success: true, data: {
+      requestedCount: 1, succeededCount: 0, failedCount: 1,
+      batchError: { errorCode: "AUTH_RECOVERY_FAILED" },
+    } } });
+    expect(reportBugsnagError).not.toHaveBeenCalled();
+  });
+
+  it("force refreshes a combined selection in bounded batches, deduplicating across apps and skipping replaced rows", async () => {
+    const country = "US";
+    const first = ["shared", ...Array.from({ length: 99 }, (_, index) => `first ${index}`)];
+    const second = ["shared", ...Array.from({ length: 131 }, (_, index) => `second ${index}`)];
+    const replaced = second[second.length - 1];
+    upsertOwnedApps([{ id: "app-2", kind: "owned", name: "Second" }]);
+    const selections = ([["app-1", first], ["app-2", second]] as const).map(([appId, keywords]) => {
+      createAppKeywords(appId, keywords, country);
+      const associationIds = Object.fromEntries(readKeywordTargets(appId, country, keywords)
+        .map(({ keyword, associationId }) => [keyword, associationId]));
+      return { appId, country, keywords, associationIds };
+    });
+
+    let releaseFirst!: () => void;
+    let startFirst!: () => void;
+    const firstStarted = new Promise<void>((resolve) => { startFirst = resolve; });
+    const firstCanFinish = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    mockForceRefresh.mockImplementation(async (storefront, keywords) => {
+      if (keywords.includes("shared")) {
+        startFirst();
+        await firstCanFinish;
+      }
+      return {
+        items: keywords.map((keyword) => ({
+          keyword, country: storefront, popularity: 55, difficultyScore: 42, minDifficultyScore: 30,
+          isBrandKeyword: false, appCount: 100, keywordMatch: "none", orderedAppIds: [],
+          orderExpiresAt: "2099-01-01T00:00:00.000Z", popularityExpiresAt: "2099-01-01T00:00:00.000Z",
+        })),
+        failedKeywords: [], filteredOut: [],
+      };
+    });
+    const result = requestJson({ method: "POST", path: "/api/aso/keywords/force-refresh", body: { selections } });
+    await firstStarted;
+    try {
+      expect(mockForceRefresh).toHaveBeenCalledTimes(1);
+      deleteAppKeywords("app-2", [replaced], country);
+      createAppKeywords("app-2", [replaced], country);
+    } finally {
+      releaseFirst();
+    }
+    expect(await result).toMatchObject({
+      statusCode: 200, body: { data: { requestedCount: 231, succeededCount: 230, failedCount: 0, skippedCount: 1 } },
+    });
+    const requests = mockForceRefresh.mock.calls;
+    expect(requests.map(([, keywords]) => keywords.length)).toEqual([100, 100, 30]);
+    expect(requests.flatMap(([, keywords]) => keywords)).toEqual([...first, ...second.slice(1, -1)]);
+    expect(new Set(requests.map(([, , options]) => options?.authRecovery)).size).toBe(1);
   });
 });

@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { createAppKeywords, deleteAppKeywords } from "../db/app-keywords";
+import { getOwnedAppById } from "../db/owned-apps";
 import { getDb } from "../db/store";
 import { normalizeKeyword } from "../domain/keywords/policy";
+import type { AppTarget } from "./app-target";
 
 export type KeywordTarget = {
   keyword: string;
@@ -10,6 +12,7 @@ export type KeywordTarget = {
 };
 
 export type KeywordTargets = { country: string; targets: KeywordTarget[] };
+export type AppKeywordTargets = { app: AppTarget; scope: KeywordTargets };
 
 export const scopedKeywordWrites = new Set<string>([
   "clearFailures",
@@ -56,6 +59,14 @@ export function matchingKeywordTargets(appId: string, { country, targets }: Keyw
     const actual = current[index];
     return actual.associationId === target.associationId &&
       (target.associationId !== null || actual.removalId === target.removalId);
+  });
+}
+
+export function matchingAppKeywordTargets(scopes: AppKeywordTargets[]): AppKeywordTargets[] {
+  return scopes.flatMap(({ app, scope }) => {
+    if (getOwnedAppById(app.appId)?.instanceId !== app.instanceId) return [];
+    const targets = matchingKeywordTargets(app.appId, scope);
+    return targets.length ? [{ app, scope: { country: scope.country, targets } }] : [];
   });
 }
 

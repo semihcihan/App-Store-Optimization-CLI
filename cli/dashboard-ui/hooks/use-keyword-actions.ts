@@ -1,4 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { normalizeKeyword } from "../../domain/keywords/policy";
+import { statusForDashboardErrorCode, type DashboardUserSafeError } from "../../domain/errors/dashboard-errors";
+import { ASO_MAX_KEYWORDS } from "../../shared/aso-keyword-limits";
 import {
   DashboardApiError,
   SEARCH_ADS_503_MESSAGE,
@@ -21,7 +24,9 @@ type RetryTarget = KeywordScope & {
 };
 
 type ForceRefreshTarget = KeywordScope & KeywordMutationSelection;
-type ForceRefreshAction = { kind: "force-refresh"; target: ForceRefreshTarget };
+type ForceRefreshAction = { kind: "force-refresh" } & (
+  { target: ForceRefreshTarget } | { selections: ForceRefreshTarget[] }
+);
 
 type KeywordAction =
   | { kind: "add"; target: AddTarget }
@@ -37,7 +42,10 @@ const ACTION_MESSAGES = {
   },
 };
 
-type ResumedAction = { kind: KeywordAction["kind"]; actionResumeId: string; operationId?: string };
+type ResumedAction = {
+  kind: KeywordAction["kind"]; actionResumeId: string; operationId?: string;
+  selections?: ForceRefreshTarget[];
+};
 type Action = KeywordAction | ResumedAction;
 type ActiveAction = {
   kind: Action["kind"];
@@ -53,10 +61,11 @@ type ForceRefreshResult = {
   failedCount: number;
   skippedCount?: number;
   searchAdsUnavailable?: boolean;
+  batchError?: DashboardUserSafeError;
 };
 type ForceRefreshRun = {
-  current?: ForceRefreshTarget;
-  queued: ForceRefreshAction[];
+  current: ForceRefreshTarget[];
+  queued: ForceRefreshTarget[];
 };
 
 type KeywordActionOptions = {
@@ -70,6 +79,10 @@ type KeywordActionOptions = {
 };
 
 function actionKeywordLabel(action: Action): string {
+  if (action.kind === "force-refresh") {
+    const count = forceRefreshKeywordCount(forceRefreshTargets(action));
+    return count ? `${count} keyword${count === 1 ? "" : "s"}` : "keywords";
+  }
   if ("actionResumeId" in action) return "keywords";
   const count = action.kind === "retry" ? action.target.failedCount : action.target.keywords.length;
   const failed = action.kind === "retry" ? "failed " : "";
@@ -96,12 +109,18 @@ const ACTION_PATHS = {
   "force-refresh": "/api/aso/keywords/force-refresh",
 };
 
-function actionStorage(kind: Action["kind"], id?: string | null): string | null {
+function actionStorage(kind: Action["kind"], reference?: ResumedAction | null): ResumedAction | null {
   try {
     const key = `aso-pending-keyword-action:${kind}`;
-    if (id === null) sessionStorage.removeItem(key);
-    else if (id !== undefined) sessionStorage.setItem(key, id);
-    return sessionStorage.getItem(key);
+    if (reference === null) sessionStorage.removeItem(key);
+    else if (reference !== undefined) {
+      sessionStorage.setItem(key, kind === "force-refresh" ? JSON.stringify(reference) : reference.actionResumeId);
+    }
+    const saved = sessionStorage.getItem(key);
+    if (!saved) return null;
+    if (!saved.startsWith("{")) return { kind, actionResumeId: saved };
+    const parsed = JSON.parse(saved) as ResumedAction;
+    return typeof parsed.actionResumeId === "string" ? { ...parsed, kind } : null;
   } catch {
     return null;
   }
@@ -117,6 +136,7 @@ function actionRequest(action: Action) {
     const { failedCount: _, ...request } = action.target;
     return request;
   }
+  if ("selections" in action) return { selections: action.selections };
   return action.target;
 }
 
@@ -124,14 +144,69 @@ function forceRefreshKeywordKey(target: ForceRefreshTarget, keyword: string) {
   return keywordRecordKey(target, keyword, target.associationIds?.[keyword]);
 }
 
+function forceRefreshTargets(action: Action): ForceRefreshTarget[] {
+  if (action.kind !== "force-refresh") return [];
+  return "target" in action ? [action.target] : action.selections ?? [];
+}
+
+function forceRefreshKeywordCount(targets: ForceRefreshTarget[]): number {
+  return new Set(targets.flatMap(({ country, keywords }) =>
+    keywords.map((keyword) => JSON.stringify([country, normalizeKeyword(keyword)]))
+  )).size;
+}
+
+function selectForceRefreshKeywords(target: ForceRefreshTarget, keywords: string[]): ForceRefreshTarget {
+  if (keywords.length === target.keywords.length) return target;
+  const included = new Set(keywords);
+  const associationIds = target.associationIds && Object.fromEntries(
+    Object.entries(target.associationIds).filter(([keyword]) => included.has(keyword))
+  );
+  return { ...target, keywords, associationIds };
+}
+
+function takeForceRefreshBatch(run: ForceRefreshRun): ForceRefreshAction | undefined {
+  const first = run.queued[0];
+  if (!first) return;
+
+  const batch = new Set<string>();
+  for (const { country, keywords } of run.queued) {
+    if (country !== first.country) continue;
+    for (const keyword of keywords) {
+      batch.add(normalizeKeyword(keyword));
+      if (batch.size === ASO_MAX_KEYWORDS) break;
+    }
+    if (batch.size === ASO_MAX_KEYWORDS) break;
+  }
+
+  const selections: ForceRefreshTarget[] = [];
+  const waiting: ForceRefreshTarget[] = [];
+  for (const target of run.queued) {
+    if (target.country !== first.country) {
+      waiting.push(target);
+      continue;
+    }
+    // Include every original association for the terms in this batch, even across apps.
+    const selected: string[] = [];
+    const remaining: string[] = [];
+    for (const keyword of target.keywords) {
+      (batch.has(normalizeKeyword(keyword)) ? selected : remaining).push(keyword);
+    }
+    if (selected.length) selections.push(selectForceRefreshKeywords(target, selected));
+    if (remaining.length) waiting.push(selectForceRefreshKeywords(target, remaining));
+  }
+  run.queued = waiting;
+  return { kind: "force-refresh", selections };
+}
+
 function forceRefreshFeedback(result: ForceRefreshResult, requestError?: string): Feedback {
   const { requestedCount, succeededCount, failedCount, skippedCount, searchAdsUnavailable } = result;
   const skipped = keywordSkipMessage(skippedCount);
+  const detail = requestError ?? (searchAdsUnavailable ? `${SEARCH_ADS_503_MESSAGE} Try again later.` : undefined);
   if (failedCount === 0) {
-    return { success: `Force refreshed ${succeededCount} keyword${succeededCount === 1 ? "" : "s"}.${skipped}` };
+    const summary = `Force refreshed ${succeededCount} keyword${succeededCount === 1 ? "" : "s"}.${skipped}`;
+    return detail ? { error: `${summary} ${detail}` } : { success: summary };
   }
   const summary = `Force refreshed ${succeededCount} of ${requestedCount} keywords. ${failedCount} failed.${skipped}`;
-  const detail = searchAdsUnavailable ? `${SEARCH_ADS_503_MESSAGE} Try again later.` : requestError;
   return { error: detail ? `${summary} ${detail}` : summary };
 }
 
@@ -148,7 +223,7 @@ export function useKeywordActions(options: KeywordActionOptions) {
     setActions(next);
   }
 
-  async function execute(action: Action, original?: KeywordAction): Promise<Feedback | ForceRefreshResult> {
+  async function execute(action: Action, original: Action): Promise<Feedback | ForceRefreshResult> {
     const result = await apiWrite<ForceRefreshResult & {
       scope?: KeywordScope;
       retriedCount: number;
@@ -156,7 +231,22 @@ export function useKeywordActions(options: KeywordActionOptions) {
     if ("actionResumeId" in action && action.operationId) {
       options.dismissSupersededSignIn(action.operationId);
     }
-    const source = "target" in action ? action : original;
+    if (action.kind === "force-refresh") {
+      const scopes = new Map(forceRefreshTargets(original).map(({ country, appId, instanceId }) => [
+        JSON.stringify([country, appId, instanceId]), { country, appId, instanceId },
+      ]));
+      if (scopes.size > 0) {
+        for (const scope of scopes.values()) await options.refreshKeywords(scope);
+      } else if (result.scope) {
+        await options.refreshKeywords(result.scope);
+      }
+      if (result.batchError?.errorCode === "PRIMARY_APP_ID_RECONFIGURE_REQUIRED") {
+        const { errorCode, message } = result.batchError;
+        options.openSetupForAccessError(new DashboardApiError(message, statusForDashboardErrorCode(errorCode), errorCode));
+      }
+      return result;
+    }
+    const source = "target" in original ? original : undefined;
     const scope = result?.scope ?? source?.target;
 
     if (source?.kind === "add") options.clearSubmittedInput(source.target.inputKeywords);
@@ -170,8 +260,6 @@ export function useKeywordActions(options: KeywordActionOptions) {
           : undefined,
       };
     }
-
-    if (action.kind === "force-refresh") return result;
 
     const retriedLabel = `Retried ${result.retriedCount} failed keyword${result.retriedCount === 1 ? "" : "s"}`;
     const skipped = result.skippedCount
@@ -197,16 +285,20 @@ export function useKeywordActions(options: KeywordActionOptions) {
       let resuming = false;
       while (true) {
         try {
-          return await execute(request, "target" in action ? action : undefined);
+          return await execute(request, action);
         } catch (error) {
           const apiError = error instanceof DashboardApiError ? error : undefined;
           const ref = apiError?.actionResumeId;
           if (resuming && !ref) throw error;
           const signIn = options.requestReauthentication(error);
           if (!signIn) throw error;
-          if (ref) actionStorage(action.kind, ref);
-          request = ref ? { kind: action.kind, actionResumeId: ref, operationId: apiError?.operationId }
-            : "target" in action ? withResumeDetails(action, error) : action;
+          if (ref) {
+            const selections = action.kind === "force-refresh" ? forceRefreshTargets(action) : undefined;
+            request = { kind: action.kind, actionResumeId: ref, operationId: apiError?.operationId, selections };
+            actionStorage(action.kind, request);
+          } else {
+            request = "target" in action ? withResumeDetails(action, error) : action;
+          }
           resuming = true;
           publish(active.current.map((current) => (
             current.id === id ? { ...current, phase: "sign-in" } : current
@@ -227,10 +319,6 @@ export function useKeywordActions(options: KeywordActionOptions) {
     }
   }
 
-  function updateQueuedCount(run: ForceRefreshRun) {
-    setQueuedForceKeywordCount(run.queued.reduce((count, { target }) => count + target.keywords.length, 0));
-  }
-
   async function submit(action: Action) {
     if (action.kind !== "force-refresh") {
       if (active.current.some(({ kind }) => kind === action.kind)) return;
@@ -246,31 +334,29 @@ export function useKeywordActions(options: KeywordActionOptions) {
     if (running) {
       if (!("target" in action)) return;
       const { target } = action;
-      const scheduled = running.queued.map(({ target }) => target);
-      if (running.current) scheduled.push(running.current);
+      const scheduled = [...running.current, ...running.queued];
       const covered = new Set(scheduled.flatMap((selection) =>
         selection.keywords.map((keyword) => forceRefreshKeywordKey(selection, keyword))
       ));
       const keywords = target.keywords.filter((keyword) => !covered.has(forceRefreshKeywordKey(target, keyword)));
       if (keywords.length === 0) return;
-      const associationIds = target.associationIds && Object.fromEntries(
-        Object.entries(target.associationIds).filter(([keyword]) => keywords.includes(keyword))
-      );
-      running.queued.push({ kind: "force-refresh", target: { ...target, keywords, associationIds } });
-      updateQueuedCount(running);
+      running.queued.push(selectForceRefreshKeywords(target, keywords));
+      setQueuedForceKeywordCount(forceRefreshKeywordCount(running.queued));
       return;
     }
 
-    const run: ForceRefreshRun = { queued: [] };
+    const run: ForceRefreshRun = { current: [], queued: [] };
     forceRefreshRun.current = run;
     options.showFeedback({});
     const totals = { requestedCount: 0, succeededCount: 0, failedCount: 0, skippedCount: 0, searchAdsUnavailable: false };
     let sawResult = false;
+    let attemptedBatches = 0;
     let requestError: string | undefined;
     let next: typeof action | undefined = action;
     try {
       while (next) {
-        run.current = "target" in next ? next.target : undefined;
+        run.current = forceRefreshTargets(next);
+        attemptedBatches++;
         const outcome = await runAction(next);
         if (outcome && "requestedCount" in outcome) {
           sawResult = true;
@@ -279,16 +365,17 @@ export function useKeywordActions(options: KeywordActionOptions) {
           totals.failedCount += outcome.failedCount;
           totals.skippedCount += outcome.skippedCount ?? 0;
           totals.searchAdsUnavailable ||= outcome.searchAdsUnavailable === true;
+          requestError ??= outcome.batchError?.message;
         } else {
-          const count = run.current?.keywords.length ?? 0;
+          const count = forceRefreshKeywordCount(run.current);
           totals.requestedCount += count;
           totals.failedCount += count;
           requestError ??= outcome?.error;
         }
-        next = run.queued.shift();
-        updateQueuedCount(run);
+        next = takeForceRefreshBatch(run);
+        setQueuedForceKeywordCount(forceRefreshKeywordCount(run.queued));
       }
-      if (sawResult) options.showFeedback(forceRefreshFeedback(totals, requestError));
+      if (sawResult || (attemptedBatches > 1 && requestError)) options.showFeedback(forceRefreshFeedback(totals, requestError));
       else if (requestError) options.showFeedback({ error: requestError });
     } finally {
       forceRefreshRun.current = null;
@@ -297,8 +384,8 @@ export function useKeywordActions(options: KeywordActionOptions) {
 
   const restore = useRef<() => void>(() => {
     for (const kind of Object.keys(ACTION_PATHS) as Action["kind"][]) {
-      const actionResumeId = actionStorage(kind);
-      if (actionResumeId) void submit({ kind, actionResumeId });
+      const reference = actionStorage(kind);
+      if (reference) void submit(reference);
     }
   });
   useEffect(() => {

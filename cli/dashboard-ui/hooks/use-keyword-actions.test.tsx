@@ -78,7 +78,9 @@ it("follows a credential prompt that starts before the browser observes cookie r
   await act(async () => renewalStatus.finish(pendingCredentials));
   expect(result.current.auth.authPendingPrompt).toEqual(prompt);
   expect(result.current.actions.forceRefreshBusy).toBe(true);
-  expect(sessionStorage.getItem("aso-pending-keyword-action:force-refresh")).toBe("action");
+  expect(JSON.parse(sessionStorage.getItem("aso-pending-keyword-action:force-refresh")!)).toMatchObject({
+    actionResumeId: "action", selections: [{ ...scope, keywords: ["target"] }],
+  });
   await act(async () => result.current.auth.submitAuthPromptResponse({ kind: prompt.kind, code: "123456" }));
 
   expect(post.mock.calls).toEqual([
@@ -165,6 +167,111 @@ it.each(["success", "partial result", "expired reference", "new prompt"])(
     if (outcome === "new prompt") expect(result.current.auth.authPendingPrompt).toEqual(prompt);
   }
 );
+
+it("restores the active selection and reports totals when that run and the queued run fail", async () => {
+  const target = { appId: "research", country: "US", keywords: ["first", "second"] };
+  sessionStorage.setItem("aso-pending-keyword-action:force-refresh", JSON.stringify({
+    kind: "force-refresh", actionResumeId: "saved", selections: [target],
+  }));
+  const restored = deferredResponse();
+  const queued = deferredResponse();
+  const post = jest.fn().mockReturnValueOnce(restored.response).mockReturnValueOnce(queued.response);
+  global.fetch = (input, init) => post(String(input), JSON.parse(String(init?.body)));
+  const showFeedback = jest.fn();
+  const { result } = renderHook(() => useKeywordActions({
+    requestReauthentication: () => undefined,
+    dismissSupersededSignIn: jest.fn(),
+    openSetupForAccessError: () => false,
+    refreshKeywords: async () => {},
+    reloadApps: async () => {},
+    clearSubmittedInput: jest.fn(),
+    showFeedback,
+  }));
+
+  expect(result.current.requestProgress).toBe("Force refreshing 2 keywords");
+  await act(async () => {
+    await result.current.submit({ kind: "force-refresh", target: { ...target, keywords: ["second", "third"] } });
+  });
+  expect(result.current.requestProgress).toBe("Force refreshing 2 keywords · 1 queued");
+  expect(post).toHaveBeenCalledTimes(1);
+  await act(async () => restored.finish(jsonResponse(409, {
+    success: false, errorCode: "RETRY_CHANGED", error: "This keyword action has expired.",
+  })));
+  expect(post).toHaveBeenLastCalledWith("/api/aso/keywords/force-refresh", {
+    selections: [{ ...target, keywords: ["third"] }],
+  });
+  await act(async () => queued.finish(jsonResponse(500, { success: false, errorCode: "NETWORK_ERROR" })));
+  expect(showFeedback).toHaveBeenLastCalledWith({
+    error: "Force refreshed 0 of 3 keywords. 3 failed. This keyword action has expired.",
+  });
+});
+
+it("fills each batch from the live queue, including keywords added while a batch is running", async () => {
+  const responses = Array.from({ length: 4 }, deferredResponse);
+  const post = jest.fn<Promise<Response>, [unknown]>()
+    .mockReturnValueOnce(responses[0].response)
+    .mockReturnValueOnce(responses[1].response)
+    .mockReturnValueOnce(responses[2].response)
+    .mockReturnValueOnce(responses[3].response);
+  global.fetch = (_input, init) => post(JSON.parse(String(init?.body)));
+  const showFeedback = jest.fn();
+  const { result } = renderHook(() => useKeywordActions({
+    requestReauthentication: () => undefined,
+    dismissSupersededSignIn: jest.fn(),
+    openSetupForAccessError: () => false,
+    refreshKeywords: async () => {},
+    reloadApps: async () => {},
+    clearSubmittedInput: jest.fn(),
+    showFeedback,
+  }));
+
+  const terms = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix} ${i}`);
+  const selection = (appId: string, keywords: string[]) => ({
+    country: "US", appId, instanceId: `${appId}-instance`, keywords,
+    associationIds: Object.fromEntries(keywords.map((keyword) => [keyword, `${appId}-${keyword}`])),
+  });
+  const submit = (appId: string, keywords: string[]) =>
+    result.current.submit({ kind: "force-refresh", target: selection(appId, keywords) });
+  const first = terms("first", 80);
+  const second = terms("second", 80);
+  const third = terms("third", 70);
+  const late = terms("late", 10);
+  const finish = (index: number, count: number) => act(async () => responses[index].finish(jsonResponse(200, {
+    success: true, data: { requestedCount: count, succeededCount: count, failedCount: 0 },
+  })));
+
+  await act(async () => {
+    void submit("current", ["current"]);
+    await submit("first", first);
+    await submit("second", [...second, first[0]]);
+    await submit("third", third);
+  });
+  expect(result.current.requestProgress).toBe("Force refreshing 1 keyword · 230 queued");
+  expect(post).toHaveBeenCalledTimes(1);
+  await finish(0, 1);
+  expect(result.current.requestProgress).toBe("Force refreshing 100 keywords · 130 queued");
+  expect(post).toHaveBeenLastCalledWith({ selections: [
+    selection("first", first), selection("second", [...second.slice(0, 20), first[0]]),
+  ] });
+
+  await act(async () => { await submit("late", late); });
+  expect(result.current.requestProgress).toBe("Force refreshing 100 keywords · 140 queued");
+  expect(post).toHaveBeenCalledTimes(2);
+  await finish(1, 100);
+  expect(result.current.requestProgress).toBe("Force refreshing 100 keywords · 40 queued");
+  expect(post).toHaveBeenLastCalledWith({ selections: [
+    selection("second", second.slice(20)), selection("third", third.slice(0, 40)),
+  ] });
+
+  await finish(2, 100);
+  expect(result.current.requestProgress).toBe("Force refreshing 40 keywords");
+  expect(post).toHaveBeenLastCalledWith({ selections: [
+    selection("third", third.slice(40)), selection("late", late),
+  ] });
+  await finish(3, 40);
+  expect(post).toHaveBeenCalledTimes(4);
+  expect(showFeedback).toHaveBeenLastCalledWith({ success: "Force refreshed 241 keywords." });
+});
 
 it.each(["matching sign-in", "superseded sign-in", "manual sign-in restart"])(
   "settles overlapping keyword actions after %s",

@@ -16,6 +16,7 @@ import { runDashboardDbTask, withDashboardDbWrites } from "./dashboard-db";
 import { executeDashboardDbTask, type DashboardDbRequest } from "./dashboard-db-tasks";
 import { readKeywordPage } from "./keyword-page";
 import { resolveAppTarget } from "./app-target";
+import { readKeywordTargets } from "./keyword-targets";
 
 const postedWrites: Array<{ worker: EventEmitter; request: DashboardDbRequest }> = [];
 
@@ -141,6 +142,29 @@ describe("app-scoped database writes", () => {
     }))], app, { country, targets });
     expect(getKeyword(country, "same")?.appCount).toBe(2);
     expect(getKeyword(country, "retained")?.appCount).toBe(3);
+  });
+
+  it("writes combined refresh metrics only while an original selected association still matches", () => {
+    const country = "US";
+    const selections = [
+      { appId: "123", keywords: ["shared", "replaced"] },
+      { appId: "456", keywords: ["shared"] },
+    ];
+    const scopes = selections.map(({ appId, keywords }) => {
+      upsertOwnedApps([{ id: appId, kind: "owned", name: "App " + appId }]);
+      createAppKeywords(appId, keywords, country);
+      return { app: resolveAppTarget(appId), scope: { country, targets: readKeywordTargets(appId, country, keywords) } };
+    });
+    executeDashboardDbTask("deleteApp", ["123"], scopes[0].app);
+    upsertOwnedApps([{ id: "123", kind: "owned", name: "Replacement" }]);
+    createAppKeywords("123", ["replaced"], country);
+
+    executeDashboardDbTask("upsertPopularityOnly", [country, [
+      { keyword: "shared", popularity: 31 }, { keyword: "replaced", popularity: 44 },
+    ]], undefined, undefined, scopes);
+
+    expect(getKeyword(country, "shared")?.popularity).toBe(31);
+    expect(getKeyword(country, "replaced")).toBeNull();
   });
 
   it("clears only order failures when a scoped rank write succeeds", () => {

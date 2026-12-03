@@ -5,7 +5,7 @@ import { ASO_ENV } from "../shared/aso-env";
 import { withDbWriteDispatcher } from "../db/write-dispatch";
 import { isDashboardDbBusyError } from "../domain/errors/dashboard-errors";
 import type { AppTarget } from "./app-target";
-import { keywordForWrite, scopedKeywordWrites, type KeywordTargets, type KeywordWriteItem } from "./keyword-targets";
+import { keywordForWrite, scopedKeywordWrites, type AppKeywordTargets, type KeywordTargets, type KeywordWriteItem } from "./keyword-targets";
 import type {
   DashboardDbArgs,
   DashboardDbRequest,
@@ -179,6 +179,7 @@ const lanes: Record<DashboardDbTaskName, DashboardDbLane> = {
   readKeywordTargets: interactiveReads,
   readFailedKeywordTargets: interactiveReads,
   matchingKeywordTargets: interactiveReads,
+  matchingAppKeywordTargets: interactiveReads,
   keywordRetryResult: interactiveReads,
   sidebarApps: interactiveReads,
   ownedAppsForMetadata: refreshReads,
@@ -219,11 +220,14 @@ export function initializeDashboardDatabase(): Promise<void> {
 export function runDashboardDbTask<K extends DashboardDbTaskName>(
   name: K,
   args: DashboardDbArgs<K>,
-  options: { signal?: AbortSignal; background?: boolean; app?: AppTarget; keywords?: KeywordTargets } = {}
+  options: {
+    signal?: AbortSignal; background?: boolean; app?: AppTarget; keywords?: KeywordTargets;
+    keywordScopes?: AppKeywordTargets[];
+  } = {}
 ): Promise<DashboardDbResult<K>> {
   return new Promise((resolve, reject) => {
     lanes[name].enqueue({
-      request: { name, args, app: options.app, keywords: options.keywords } as DashboardDbRequest,
+      request: { name, args, app: options.app, keywords: options.keywords, keywordScopes: options.keywordScopes } as DashboardDbRequest,
       resolve: (result) => resolve(result as DashboardDbResult<K>),
       reject,
       signal: options.signal,
@@ -235,22 +239,33 @@ export function runDashboardDbTask<K extends DashboardDbTaskName>(
 export function withDashboardDbWrites<T>(
   background: boolean,
   operation: () => T,
-  app?: AppTarget,
+  appOrScopes?: AppTarget | AppKeywordTargets[],
   scope?: KeywordTargets
 ): T {
+  const app = Array.isArray(appOrScopes) ? undefined : appOrScopes;
+  const scopes = Array.isArray(appOrScopes) ? appOrScopes : undefined;
   const targets = scope && new Map(scope.targets.map((target) => [target.keyword, target]));
   return withDbWriteDispatcher(
     (name, args) => {
       const isSessionWrite = name === "persistAppleRetryCooldown" || name === "setMetadataValue";
-      const keywords = scope && targets && scopedKeywordWrites.has(name) ? {
+      const items = (scope || scopes) && scopedKeywordWrites.has(name)
+        ? new Set((args[1] as KeywordWriteItem[]).map(keywordForWrite))
+        : undefined;
+      const keywords = scope && targets && items ? {
         country: scope.country,
-        targets: [...new Set((args[1] as KeywordWriteItem[]).map(keywordForWrite))]
+        targets: [...items]
           .flatMap((keyword) => {
             const target = targets.get(keyword);
             return target ? [target] : [];
           }),
       } : undefined;
-      return runDashboardDbTask(name, args, { background, keywords, app: isSessionWrite ? undefined : app });
+      const keywordScopes = scopes && items
+        ? scopes.filter(({ scope }) => scope.country === args[0]).map(({ app, scope }) => ({
+          app,
+          scope: { country: scope.country, targets: scope.targets.filter(({ keyword }) => items.has(keyword)) },
+        })).filter(({ scope }) => scope.targets.length > 0)
+        : undefined;
+      return runDashboardDbTask(name, args, { background, keywords, keywordScopes, app: isSessionWrite ? undefined : app });
     },
     operation
   );

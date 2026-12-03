@@ -9,10 +9,10 @@ import {
 const port = parentPort!;
 if (workerData.readonly) useInitializedDatabase({ readonly: true });
 
-port.on("message", ({ name, args, app, keywords }: DashboardDbRequest) => {
+port.on("message", ({ name, args, app, keywords, keywordScopes }: DashboardDbRequest) => {
   let response: DashboardDbResponse;
   try {
-    response = { ok: true, result: executeDashboardDbTask(name, args, app, keywords) };
+    response = { ok: true, result: executeDashboardDbTask(name, args, app, keywords, keywordScopes) };
   } catch (error) {
     response = {
       ok: false,

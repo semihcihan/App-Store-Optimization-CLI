@@ -94,7 +94,7 @@ aso
 
 Keyword search updates the table after a short pause in typing. You can use Prev and Next while keyword adds, saves, or refreshes are running.
 
-Use **Force Refresh** on more keyword rows while a selection is refreshing to queue them in the current dashboard tab. The progress message shows the active count, such as **Force refreshing 3 keywords**, and appends the queued count when there is one. Each selection runs automatically in order, even if you switch apps.
+Use **Force Refresh** on more keyword rows while a selection is refreshing to queue them in the current dashboard tab. The progress message shows the active count, such as **Force refreshing 3 keywords**, and appends the queued count when there is one. Each batch takes up to 100 waiting keywords across apps from one storefront. Selections added during an active batch can fill the batches that follow.
 
 When Apple asks the dashboard to retry later, background refresh shows the resume time and automatically picks up the deferred keywords. You can stop it in Settings. If any keywords still fail, the dashboard shows how many refreshed and how many failed.
 

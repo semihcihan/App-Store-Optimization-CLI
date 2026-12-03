@@ -14,16 +14,17 @@ import { DEFAULT_RESEARCH_APP_ID } from "../../shared/aso-research";
 import {
   createKeywordWorkflows,
   type AddKeywordsInput,
+  type ForceRefreshInput,
   type KeywordWorkflowResult,
   type RetryKeywordsInput,
   type SelectedKeywordsInput,
 } from "../keyword-workflows";
 
-type KeywordWorkflowInput = AddKeywordsInput & RetryKeywordsInput & SelectedKeywordsInput;
+type KeywordWorkflowInput = AddKeywordsInput & RetryKeywordsInput & ForceRefreshInput;
 type KeywordAction = "add" | "retry" | "force-refresh";
 type PendingKeywordAction = {
   action: KeywordAction;
-  scope: Pick<KeywordWorkflowInput, "appId" | "country" | "instanceId">;
+  scope?: Pick<KeywordWorkflowInput, "appId" | "country" | "instanceId">;
   read: () => Promise<DashboardSignIn | KeywordWorkflowResult<object>>;
   expiresAt?: number;
 };
@@ -31,10 +32,11 @@ type PendingKeywordAction = {
 const COMPLETED_ACTION_TTL_MS = 5 * 60_000;
 const MAX_COMPLETED_ACTIONS = 32;
 
-const backgroundErrorPaths = {
+const keywordErrorPaths = {
   "background-enrichment": "/aso/enrich",
   "background-order-refresh": "/aso/order-refresh",
   "background-keyword-persistence": "/api/aso/keywords",
+  "force-refresh-batch": "/api/aso/keywords/force-refresh",
 };
 
 function isKeywordIdMap(value: unknown, allowNull: boolean): boolean {
@@ -42,10 +44,26 @@ function isKeywordIdMap(value: unknown, allowNull: boolean): boolean {
     Object.values(value).every((id) => typeof id === "string" || (allowNull && id === null)));
 }
 
+function parseForceRefreshSelections(value: unknown): SelectedKeywordsInput[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const selections: SelectedKeywordsInput[] = [];
+  for (const item of value) {
+    if (typeof item !== "object" || item === null) return undefined;
+    const { appId, instanceId, country, keywords, associationIds } = item;
+    if (typeof appId !== "string" || !appId ||
+        (instanceId !== undefined && typeof instanceId !== "string") ||
+        typeof country !== "string" ||
+        !Array.isArray(keywords) || keywords.some((keyword) => typeof keyword !== "string") ||
+        !isKeywordIdMap(associationIds, false)) return undefined;
+    selections.push({ appId, instanceId, country: normalizeCountry(country), keywords, associationIds });
+  }
+  return selections;
+}
+
 export function createKeywordHandlers(deps: AsoRouteDeps) {
   const workflows = createKeywordWorkflows({
-    reportBackgroundError: (error, details) => deps.reportDashboardError(error, {
-      ...details, method: "POST", path: backgroundErrorPaths[details.phase],
+    reportError: (error, details) => deps.reportDashboardError(error, {
+      ...details, method: "POST", path: keywordErrorPaths[details.phase],
     }),
   });
 
@@ -67,7 +85,9 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
     action?: KeywordAction
   ) {
     return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
-      const body = await deps.parseJsonBody<Partial<KeywordWorkflowInput> & { actionResumeId?: unknown }>(req, res);
+      const body = await deps.parseJsonBody<Omit<Partial<KeywordWorkflowInput>, "selections"> & {
+        actionResumeId?: unknown; selections?: unknown;
+      }>(req, res);
       if (!body) return;
       if (action && body.actionResumeId !== undefined) {
         const id = body.actionResumeId;
@@ -86,12 +106,14 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       }
 
       const { appId, instanceId, country, keywords, associationIds, removalIds, retryResumeId } = body;
+      const selections = action === "force-refresh" ? parseForceRefreshSelections(body.selections) : undefined;
       if ((appId != null && typeof appId !== "string") ||
           (instanceId !== undefined && typeof instanceId !== "string") ||
           (country != null && typeof country !== "string") ||
           (keywords != null && (!Array.isArray(keywords) || keywords.some((keyword) => typeof keyword !== "string"))) ||
           (retryResumeId !== undefined && typeof retryResumeId !== "string") ||
-          !isKeywordIdMap(associationIds, false) || !isKeywordIdMap(removalIds, true)) {
+          !isKeywordIdMap(associationIds, false) || !isKeywordIdMap(removalIds, true) ||
+          (body.selections !== undefined && !selections)) {
         deps.sendApiError(res, 400, "INVALID_REQUEST", "Invalid keyword request payload.");
         return;
       }
@@ -104,12 +126,14 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
         associationIds,
         removalIds,
         retryResumeId,
+        selections,
       };
       const context = {
         method: req.method, path: req.url?.split("?")[0], appId: input.appId, country: input.country,
       };
       const startedAt = Date.now();
-      logger.debug("[aso-dashboard] request", { ...context, keywordCount: input.keywords.length });
+      const keywordCount = selections?.reduce((count, selection) => count + selection.keywords.length, 0) ?? input.keywords.length;
+      logger.debug("[aso-dashboard] request", { ...context, keywordCount });
 
       const result = action
         ? await executeUntilSignIn(res, action, input, execute)
@@ -170,7 +194,8 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
 
     const { appId, instanceId, country } = input;
     const id = randomUUID();
-    const pending: PendingKeywordAction = { action, scope: { appId, instanceId, country }, read };
+    const scope = input.selections ? undefined : { appId, instanceId, country };
+    const pending: PendingKeywordAction = { action, scope, read };
     pendingActions.set(id, pending);
     const markSettled = () => {
       const now = Date.now();

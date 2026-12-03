@@ -33,10 +33,12 @@ import {
   commitKeywordAdd,
   commitKeywordRemoval,
   keywordForWrite,
+  matchingAppKeywordTargets,
   matchingKeywordTargets,
   readFailedKeywordTargets,
   readKeywordTargets,
   scopedKeywordWrites,
+  type AppKeywordTargets,
   type KeywordTargets,
   type KeywordWriteItem,
 } from "./keyword-targets";
@@ -69,6 +71,8 @@ export const dashboardDbTasks = {
   readKeywordTargets,
   readFailedKeywordTargets,
   matchingKeywordTargets,
+  matchingAppKeywordTargets: (scopes: AppKeywordTargets[]) =>
+    getDb().transaction(() => matchingAppKeywordTargets(scopes))(),
   keywordRetryResult: (appId: string, scope: KeywordTargets) => {
     const targets = matchingKeywordTargets(appId, scope);
     const failed = new Set(readFailedKeywordTargets(appId, scope.country).map(({ keyword }) => keyword));
@@ -171,7 +175,10 @@ export type DashboardDbResult<K extends DashboardDbTaskName> = ReturnType<
 >;
 
 export type DashboardDbRequest = {
-  [K in DashboardDbTaskName]: { name: K; args: DashboardDbArgs<K>; app?: AppTarget; keywords?: KeywordTargets };
+  [K in DashboardDbTaskName]: {
+    name: K; args: DashboardDbArgs<K>; app?: AppTarget; keywords?: KeywordTargets;
+    keywordScopes?: AppKeywordTargets[];
+  };
 }[DashboardDbTaskName];
 
 export type DashboardDbResponse =
@@ -186,11 +193,22 @@ export function executeDashboardDbTask<K extends DashboardDbTaskName>(
   name: K,
   args: DashboardDbArgs<K>,
   app?: AppTarget,
-  keywords?: KeywordTargets
+  keywords?: KeywordTargets,
+  keywordScopes?: AppKeywordTargets[]
 ): DashboardDbResult<K> {
   const task = dashboardDbTasks[name] as (
     ...input: DashboardDbArgs<K>
   ) => DashboardDbResult<K>;
+  function writeMatchingKeywords(scopes: KeywordTargets[]) {
+    const validKeywords = new Set(scopes.flatMap(({ targets }) => targets.map(({ keyword }) => keyword)));
+    const items = (args[1] as KeywordWriteItem[]).filter((item) => validKeywords.has(keywordForWrite(item)));
+    return task(...[args[0], items, ...args.slice(2)] as DashboardDbArgs<K>);
+  }
+  if (keywordScopes && scopedKeywordWrites.has(name)) {
+    return getDb().transaction(() => writeMatchingKeywords(
+      matchingAppKeywordTargets(keywordScopes).map(({ scope }) => scope)
+    )).immediate();
+  }
   if (!app) return task(...args);
   // The app check and mutation must share the same SQLite transaction.
   const transaction = getDb().transaction(() => {
@@ -198,9 +216,7 @@ export function executeDashboardDbTask<K extends DashboardDbTaskName>(
     if (keywords) {
       const current = matchingKeywordTargets(app.appId, keywords);
       if (scopedKeywordWrites.has(name)) {
-        const validKeywords = new Set(current.map(({ keyword }) => keyword));
-        const items = (args[1] as KeywordWriteItem[]).filter((item) => validKeywords.has(keywordForWrite(item)));
-        return task(...[args[0], items, ...args.slice(2)] as DashboardDbArgs<K>);
+        return writeMatchingKeywords([{ country: keywords.country, targets: current }]);
       }
       if (current.length !== keywords.targets.length) {
         throw Object.assign(new Error("This keyword was removed or re-added. Reload its page and try again."), {
