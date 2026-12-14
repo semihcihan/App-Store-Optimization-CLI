@@ -359,7 +359,8 @@ export function createKeywordHandlers(deps: AsoRouteDeps) {
       const onClose = () => controller.abort();
       res.once("close", onClose);
       try {
-        const body = await runDashboardDbTask("keywordPage", [country, appId, query], {
+        const hasPendingAdd = workflows.hasPendingAdd(appId, country, query.instanceId);
+        const body = await runDashboardDbTask("keywordPage", [country, appId, query, hasPendingAdd], {
           signal: controller.signal,
           app: query.instanceId === undefined ? undefined : { appId, instanceId: query.instanceId },
         });

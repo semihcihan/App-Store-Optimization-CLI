@@ -464,11 +464,13 @@ export class KeywordPipelineService {
           ...(options?.authRecovery ? [{ authRecovery: options.authRecovery }] :
             options?.allowInteractiveAuthRecovery === false ? [{ allowInteractiveAuthRecovery: false }] : [])
         );
+      const popularityExpiresAt = computePopularityExpiryIso();
       const fetchedPopularityItems = classified.popularityFetchKeywords
         .filter((keyword) => popularityResult.popularities[keyword] != null)
         .map((keyword) => ({
           keyword,
           popularity: popularityResult.popularities[keyword] ?? 1,
+          popularityExpiresAt,
         }));
       fetchedPendingItems = fetchedPopularityItems.filter((item) => {
         if (!isBelowMinPopularity(item.popularity, filters)) {

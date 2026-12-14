@@ -11,6 +11,7 @@ import {
   type KeywordMutationSelection,
 } from "../app-helpers";
 import { keywordRecordKey, type KeywordScope } from "./use-keyword-page";
+import type { Feedback, StatusMessage } from "../components/status-banners";
 
 type AddTarget = KeywordScope & {
   keywords: string[];
@@ -54,7 +55,6 @@ type ActiveAction = {
   phase: "request" | "sign-in" | "resume";
 };
 
-type Feedback = { error?: string; success?: string };
 type ForceRefreshResult = {
   requestedCount: number;
   succeededCount: number;
@@ -200,14 +200,20 @@ function takeForceRefreshBatch(run: ForceRefreshRun): ForceRefreshAction | undef
 
 function forceRefreshFeedback(result: ForceRefreshResult, requestError?: string): Feedback {
   const { requestedCount, succeededCount, failedCount, skippedCount, searchAdsUnavailable } = result;
-  const skipped = keywordSkipMessage(skippedCount);
+  const skipped = keywordSkipMessage(skippedCount).trim();
   const detail = requestError ?? (searchAdsUnavailable ? `${SEARCH_ADS_503_MESSAGE} Try again later.` : undefined);
-  if (failedCount === 0) {
-    const summary = `Force refreshed ${succeededCount} keyword${succeededCount === 1 ? "" : "s"}.${skipped}`;
-    return detail ? { error: `${summary} ${detail}` } : { success: summary };
+  const summary = failedCount
+    ? `Force refreshed ${succeededCount} of ${requestedCount} keywords.`
+    : `Force refreshed ${succeededCount} keyword${succeededCount === 1 ? "" : "s"}.`;
+  if (!failedCount && !skipped && !detail) return { success: summary };
+  if (failedCount && !succeededCount && !skipped) {
+    return { error: [summary, `${failedCount} failed.`, detail].filter(Boolean).join(" ") };
   }
-  const summary = `Force refreshed ${succeededCount} of ${requestedCount} keywords. ${failedCount} failed.${skipped}`;
-  return { error: detail ? `${summary} ${detail}` : summary };
+  const message: StatusMessage = [{ tone: succeededCount ? "success" : "neutral", text: summary }];
+  if (failedCount) message.push({ tone: "error", text: `${failedCount} failed.` });
+  if (skipped) message.push({ tone: "neutral", text: skipped });
+  if (detail) message.push({ tone: "error", text: detail });
+  return failedCount || detail ? { error: message } : { success: message };
 }
 
 export function useKeywordActions(options: KeywordActionOptions) {
@@ -263,16 +269,21 @@ export function useKeywordActions(options: KeywordActionOptions) {
 
     const retriedLabel = `Retried ${result.retriedCount} failed keyword${result.retriedCount === 1 ? "" : "s"}`;
     const skipped = result.skippedCount
-      ? ` Skipped ${result.skippedCount} keyword${result.skippedCount === 1 ? "" : "s"} that changed or already recovered.`
+      ? `Skipped ${result.skippedCount} keyword${result.skippedCount === 1 ? "" : "s"} that changed or already recovered.`
       : "";
     if (result.retriedCount === 0) return { success: "The keyword list has been refreshed." };
-    if (result.failedCount === 0) return { success: `${retriedLabel}: ${result.succeededCount} succeeded.${skipped}` };
-    const summary = `${retriedLabel}: ${result.succeededCount} succeeded, ${result.failedCount} still failed.${skipped}`;
-    if (result.searchAdsUnavailable) return { error: `${summary} ${SEARCH_ADS_503_MESSAGE} Try again later.` };
-    if (result.succeededCount === 0) {
-      return { error: `${retriedLabel}: none succeeded, ${result.failedCount} still failed.${skipped}` };
+    const { succeededCount, failedCount } = result;
+    const detail = result.searchAdsUnavailable ? `${SEARCH_ADS_503_MESSAGE} Try again later.` : "";
+    if (!failedCount && !skipped) return { success: `${retriedLabel}: ${succeededCount} succeeded.` };
+    if (!succeededCount && !skipped && !detail) {
+      return { error: `${retriedLabel}: none succeeded, ${failedCount} still failed.` };
     }
-    return { success: summary };
+    const message: StatusMessage = [{ tone: "neutral", text: `${retriedLabel}:` }];
+    if (succeededCount) message.push({ tone: "success", text: `${succeededCount} succeeded${failedCount ? "," : "."}` });
+    if (failedCount) message.push({ tone: "error", text: `${failedCount} still failed.` });
+    if (skipped) message.push({ tone: "neutral", text: skipped });
+    if (detail) message.push({ tone: "error", text: detail });
+    return failedCount ? { error: message } : { success: message };
   }
 
   async function runAction(action: Action) {
@@ -370,7 +381,7 @@ export function useKeywordActions(options: KeywordActionOptions) {
           const count = forceRefreshKeywordCount(run.current);
           totals.requestedCount += count;
           totals.failedCount += count;
-          requestError ??= outcome?.error;
+          if (typeof outcome?.error === "string") requestError ??= outcome.error;
         }
         next = takeForceRefreshBatch(run);
         setQueuedForceKeywordCount(forceRefreshKeywordCount(run.queued));

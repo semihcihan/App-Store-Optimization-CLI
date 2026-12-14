@@ -41,6 +41,7 @@ type KeywordPagePayload = {
   totalCount: number;
   associatedCount: number;
   pendingCount: number;
+  hasPendingAdd?: boolean;
   failedCount: number;
 };
 
@@ -132,6 +133,7 @@ export function useKeywordPage(query: KeywordQuery, enabled: boolean) {
         setResult({
           ...query,
           rows,
+          hasPendingAdd: data.hasPendingAdd,
           page: actualPage,
           totalPages: Math.max(1, data.totalPages ?? 1),
           totalCount: Math.max(0, data.totalCount ?? rows.length),
@@ -207,7 +209,7 @@ export function useKeywordPage(query: KeywordQuery, enabled: boolean) {
   );
 
   const view = result?.key === query.key ? result : null;
-  const hasPendingKeywords = (view?.pendingCount ?? 0) > 0;
+  const hasPendingKeywords = view?.hasPendingAdd || (view?.pendingCount ?? 0) > 0;
   useEffect(() => {
     if (!hasPendingKeywords) return;
     const interval = window.setInterval(() => {

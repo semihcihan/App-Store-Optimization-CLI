@@ -738,6 +738,80 @@ describe("keyword-pipeline-service", () => {
     );
   });
 
+  it("keeps expired metrics and the previous rank intact when background enrichment fails", async () => {
+    upsertKeywords("US", [{
+      ...staleRankedKeyword,
+      isBrandKeyword: true,
+      popularityExpiresAt: "2000-01-01T00:00:00.000Z",
+    }]);
+    createAppKeyword("app-1", "ranked", "US");
+    const before = getKeyword("US", "ranked");
+    const associations = listByApp("app-1", "US");
+    mockLookupAsoCacheLocal.mockResolvedValue({ hits: [], misses: ["ranked"] });
+    mockFetchKeywordPopularitiesWithFailures.mockResolvedValue({
+      popularities: { ranked: 70 }, failedKeywords: [],
+    });
+    mockEnrichAsoKeywordsLocal.mockRejectedValueOnce(new Error("Enrichment unavailable"));
+
+    const result = await keywordPipelineService.refreshStartup("US", [{ keyword: "ranked", popularity: 50 }]);
+
+    expect(result.failedKeywords).toEqual([expect.objectContaining({ keyword: "ranked", stage: "enrichment" })]);
+    expect(listKeywordFailuresForApp("app-1", "US")).toEqual([
+      expect.objectContaining({ keyword: "ranked", stage: "enrichment" }),
+    ]);
+    expect(getKeyword("US", "ranked")).toEqual(before);
+    expect(listByApp("app-1", "US")).toEqual(associations);
+  });
+
+  it("records a crashed enrichment for an expired row but skips one that already recovered", async () => {
+    upsertKeywords("US", [
+      { ...staleRankedKeyword, popularityExpiresAt: "2000-01-01T00:00:00.000Z" },
+      { ...staleRankedKeyword, keyword: "recovered" },
+    ]);
+    await keywordPipelineService.persistBackgroundEnrichmentCrashFailures("US", [
+      { keyword: "ranked", popularity: 70 }, { keyword: "recovered", popularity: 50 },
+    ], new Error("Writer unavailable"));
+    expect(listKeywordFailures("US")).toEqual([
+      expect.objectContaining({ keyword: "ranked", stage: "enrichment" }),
+    ]);
+  });
+
+  it("commits refreshed popularity, expiry and difficulty together after background enrichment", async () => {
+    jest.useFakeTimers();
+    upsertKeywords("US", [{
+      ...staleRankedKeyword,
+      popularityExpiresAt: "2000-01-01T00:00:00.000Z",
+    }]);
+    const before = getKeyword("US", "ranked");
+    const cache = jest.requireActual<typeof import("./aso-local-cache-service")>("./aso-local-cache-service");
+    mockLookupAsoCacheLocal.mockImplementationOnce(cache.lookupAsoCacheLocal);
+    mockEnrichAsoKeywordsLocal.mockImplementationOnce(cache.enrichAsoKeywordsLocal);
+    mockFetchKeywordPopularitiesWithFailures.mockResolvedValue({
+      popularities: { ranked: 70 }, failedKeywords: [],
+    });
+    let during: ReturnType<typeof getKeyword> | undefined;
+    const enrich = jest.spyOn(asoEnrichmentService, "enrichKeyword").mockImplementation(async ({ keyword, popularity }) => {
+      during = getKeyword("US", keyword);
+      return {
+        keyword, normalizedKeyword: keyword, popularity, difficultyScore: 39,
+        minDifficultyScore: 13, appCount: 110, isBrandKeyword: true,
+        keywordMatch: "titleAllWords", orderedAppIds: ["app-1"], appDocs: [],
+      };
+    });
+    try {
+      const result = await keywordPipelineService.refreshStartup("US", [{ keyword: "ranked", popularity: 50 }]);
+      expect(result.failedKeywords).toEqual([]);
+      expect(during).toEqual(before);
+      expect(getKeyword("US", "ranked")).toMatchObject({
+        popularity: 70, difficultyScore: 39, minDifficultyScore: 13,
+        appCount: 110, isBrandKeyword: true, orderedAppIds: ["app-1"],
+        popularityExpiresAt: computePopularityExpiryIso(),
+      });
+    } finally {
+      enrich.mockRestore();
+    }
+  });
+
   it("skips enrichment when keyword popularity is below min threshold", async () => {
     mockLookupAsoCacheLocal.mockResolvedValue({
       hits: [],
@@ -792,7 +866,7 @@ describe("keyword-pipeline-service", () => {
     ]);
     expect(mockEnrichAsoKeywordsLocal).toHaveBeenCalledTimes(1);
     expect(mockEnrichAsoKeywordsLocal).toHaveBeenCalledWith("US", [
-      { keyword: "high", popularity: 40 },
+      { keyword: "high", popularity: 40, popularityExpiresAt: expect.any(String) },
     ]);
     expect(getKeyword("US", "low")?.popularity).toBe(8);
     expect(getKeyword("US", "low")?.difficultyScore).toBeNull();

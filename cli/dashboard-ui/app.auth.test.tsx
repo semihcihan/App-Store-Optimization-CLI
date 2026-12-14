@@ -1653,9 +1653,10 @@ describe("dashboard auth modal UI flow", () => {
 
     render(<App />);
 
-    expect(
-      await screen.findByText("Refreshed 500/517 keywords. 17 failed.")
-    ).toBeInTheDocument();
+    const refreshed = await screen.findByText("Refreshed 500/517 keywords.");
+    expect(refreshed).toHaveClass("status-success");
+    expect(screen.getByText("17 failed.")).toHaveClass("status-error");
+    expect(refreshed.closest('[role="status"]')).toHaveAttribute("title", "Refreshed 500/517 keywords. 17 failed.");
     expect(screen.queryByText(/INSUFFICIENT_DOCS/)).not.toBeInTheDocument();
     expect(
       screen.queryByText(/All keywords failed \(17\)/)

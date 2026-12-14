@@ -2,12 +2,26 @@ import { useCallback, useEffect, useState } from "react";
 
 const STATUS_MESSAGE_TIMEOUT_MS = 4000;
 
+export type StatusMessage = string | Array<{ tone: "success" | "error" | "neutral"; text: string }>;
+export type Feedback = { error?: StatusMessage; success?: StatusMessage };
+
+export function statusMessageText(message: StatusMessage) {
+  return typeof message === "string" ? message : message.map(({ text }) => text).join(" ");
+}
+
+export function StatusMessageContent({ message }: { message: StatusMessage }) {
+  if (typeof message === "string") return message;
+  return message.map(({ tone, text }, index) => (
+    <span key={index} className={`status-${tone}`}>{index > 0 && " "}{text}</span>
+  ));
+}
+
 export function useDashboardFeedback() {
   const [loadingText, setLoadingText] = useState("");
-  const [errorText, setErrorText] = useState("");
-  const [successText, setSuccessText] = useState("");
+  const [errorText, setErrorText] = useState<StatusMessage>("");
+  const [successText, setSuccessText] = useState<StatusMessage>("");
 
-  const showFeedback = useCallback(({ error = "", success = "" }: { error?: string; success?: string }) => {
+  const showFeedback = useCallback(({ error = "", success = "" }: Feedback) => {
     setErrorText(error);
     setSuccessText(success);
   }, []);
@@ -40,11 +54,11 @@ export function StatusBanners({ feedback, loadingText }: { feedback: DashboardFe
       <p id="loading-text" className={`loading-text ${showLoading ? "visible" : ""}`}>
         {loadingText}
       </p>
-      <p id="add-error" className={`error ${showError ? "visible" : ""}`}>
-        {errorText}
+      <p id="add-error" className={`error ${showError ? "visible" : ""}`} title={statusMessageText(errorText)}>
+        <StatusMessageContent message={errorText} />
       </p>
-      <p id="add-success" className={`success ${showSuccess ? "visible" : ""}`}>
-        {successText}
+      <p id="add-success" className={`success ${showSuccess ? "visible" : ""}`} title={statusMessageText(successText)}>
+        <StatusMessageContent message={successText} />
       </p>
     </div>
   );

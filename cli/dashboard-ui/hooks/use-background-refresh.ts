@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DashboardApiError, apiWrite, getDashboardApiErrorCode, toActionableErrorMessage } from "../app-helpers";
 import { useStatusPoll } from "./use-status-poll";
+import type { StatusMessage } from "../components/status-banners";
 
 const REFRESH_STATUS_POLL_MS = 10_000;
 const COMPLETION_FEEDBACK_MS = 4_000;
@@ -30,7 +31,7 @@ type RefreshRun = {
 
 type RefreshCommand = { kind: "start" } | { kind: "stop"; runId: string };
 type RefreshView = { run: RefreshRun | null; command: RefreshCommand | null };
-type RefreshBanner = { text: string; tone: "muted" | "error"; canRetry?: boolean };
+type RefreshBanner = { text: StatusMessage; tone: "muted" | "success" | "error"; canRetry?: boolean };
 
 type BackgroundRefreshOptions = {
   observeSignIn: (operationId: string) => Promise<boolean>;
@@ -53,7 +54,7 @@ function getBanner(
   if (command?.kind === "start") return { text: "Refreshing local data in background...", tone: "muted" };
   if (!run) return null;
   const { status, counters, retryAt, stopRequested, authOperationId, errorCode, requiresReauthentication } = run.snapshot;
-  if (status === "completed" && run.showCompletion) return { text: "Refreshed.", tone: "muted" };
+  if (status === "completed" && run.showCompletion) return { text: "Refreshed.", tone: "success" };
   const { eligibleKeywordCount, refreshedKeywordCount, failedKeywordCount = 0 } = counters;
   const progress = eligibleKeywordCount > 0 ? `${refreshedKeywordCount}/${eligibleKeywordCount} keywords` : "";
   if (status === "running") {
@@ -74,10 +75,15 @@ function getBanner(
     if (requiresReauthentication) {
       return { text: "Apple Search Ads sign-in failed. Retry background refresh when you’re ready to sign in.", tone: "error", canRetry: true };
     }
-    const text = failedKeywordCount > 0
-      ? `Refreshed ${progress}. ${failedKeywordCount} failed.`
-      : "Background refresh failed.";
-    return { text, tone: "error", canRetry: true };
+    if (failedKeywordCount === 0) return { text: "Background refresh failed.", tone: "error", canRetry: true };
+    return {
+      text: [
+        { tone: refreshedKeywordCount > 0 ? "success" : "error", text: `Refreshed ${progress}.` },
+        { tone: "error", text: `${failedKeywordCount} failed.` },
+      ],
+      tone: "error",
+      canRetry: true,
+    };
   }
   return null;
 }

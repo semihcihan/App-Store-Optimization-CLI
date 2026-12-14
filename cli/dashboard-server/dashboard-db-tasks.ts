@@ -66,8 +66,9 @@ export const dashboardDbTasks = {
   keywordPage: (
     country: string,
     appId: string,
-    query: Record<string, string>
-  ) => JSON.stringify(readKeywordPage(getDb(), country, appId, query)),
+    query: Record<string, string>,
+    hasPendingAdd = false
+  ) => JSON.stringify(readKeywordPage(getDb(), country, appId, query, hasPendingAdd)),
   readKeywordTargets,
   readFailedKeywordTargets,
   matchingKeywordTargets,

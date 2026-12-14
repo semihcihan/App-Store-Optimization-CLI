@@ -84,9 +84,16 @@ function filterKeywordScopes(scopes: AppKeywordTargets[], keep: (keyword: string
 
 export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
   const metricWork = new Map<string, AppTarget[]>();
+  const backgroundAdds = new Set<KeywordAppInput>();
   let forceRefreshInProgress = false;
   // Keep large retry selections server-side so a resume request stays small.
   const pendingRetries = new Map<string, { app: AppTarget; scope: KeywordTargets }>();
+
+  function hasPendingAdd(appId: string, country: string, instanceId?: string) {
+    return Array.from(backgroundAdds).some((add) =>
+      add.appId === appId && add.country === country && (instanceId === undefined || add.instanceId === instanceId)
+    );
+  }
 
   function rememberRetry(app: AppTarget, scope: KeywordTargets): string {
     const id = randomUUID();
@@ -378,6 +385,8 @@ export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
       const skippedCount = canceledCount + targets.length - created.length;
       const backgroundScope = { country, targets: created };
       if (pendingItems.length > 0 || orderRefreshKeywords.length > 0) {
+        const pendingAdd = { ...app, country };
+        backgroundAdds.add(pendingAdd);
         // Let the caller send the acceptance response before starting background work.
         backgroundDone = setImmediate().then(async () => {
           const tasks: Promise<void>[] = [];
@@ -390,7 +399,10 @@ export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
               appId, country, phase: "background-keyword-persistence",
             });
           }
-        }).finally(release);
+        }).finally(() => {
+          backgroundAdds.delete(pendingAdd);
+          release?.();
+        });
       }
       return {
         ok: true,
@@ -434,5 +446,5 @@ export function createKeywordWorkflows(deps: KeywordWorkflowDeps) {
     return { ok: true, data: { removedCount, ...(skippedCount > 0 && { skippedCount }) } };
   }
 
-  return { retryFailed, forceRefresh, add, remove };
+  return { retryFailed, forceRefresh, add, remove, hasPendingAdd };
 }

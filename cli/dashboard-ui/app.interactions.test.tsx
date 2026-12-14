@@ -78,6 +78,7 @@ function buildFetchMock(params: {
   initialApps: AppRow[];
   afterAddApps?: AppRow[];
   keywordsByAppId: Record<string, unknown[]>;
+  hasPendingAdd?: boolean;
   appDocsById?: Record<string, unknown>;
   topAppsByKeyword?: Record<string, unknown>;
   historyByKeyword?: Record<string, { points: unknown[] }>;
@@ -165,7 +166,7 @@ function buildFetchMock(params: {
       const appId = query.get("appId") ?? "";
       return jsonResponse(200, {
         success: true,
-        data: toKeywordPagedPayload(params.keywordsByAppId[appId] ?? []),
+        data: { ...toKeywordPagedPayload(params.keywordsByAppId[appId] ?? []), hasPendingAdd: params.hasPendingAdd },
       });
     }
 
@@ -450,10 +451,12 @@ describe("dashboard app interactions", () => {
   });
 
   it.each([
-    { failureStage: "enrichment", displayedDifficulty: "-" },
-    { failureStage: "order", displayedDifficulty: "24" },
+    { failureStage: "popularity", difficultyScore: 24, displayedDifficulty: "24" },
+    { failureStage: "enrichment", difficultyScore: 24, displayedDifficulty: "24" },
+    { failureStage: "order", difficultyScore: 24, displayedDifficulty: "24" },
+    { failureStage: "enrichment", difficultyScore: null, displayedDifficulty: "-" },
   ])("retries a failed $failureStage lookup and shows its difficulty as $displayedDifficulty", async ({
-    failureStage, displayedDifficulty,
+    failureStage, difficultyScore, displayedDifficulty,
   }) => {
     let retryBody: any = null;
     const fetchMock = buildFetchMock({
@@ -466,7 +469,7 @@ describe("dashboard app interactions", () => {
           {
             keyword: "failed-term",
             popularity: 55,
-            difficultyScore: 24,
+            difficultyScore,
             appCount: 90,
             keywordStatus: "failed",
             failureStage,
@@ -548,6 +551,25 @@ describe("dashboard app interactions", () => {
 
     expect(await screen.findByText(message)).toHaveClass(banner, "visible");
     expect(screen.getByRole("button", { name: "Refresh failed keywords (2)" })).toBeVisible();
+  });
+
+  it("shows successful and failed retry counts separately in one visible message", async () => {
+    global.fetch = buildFetchMock({
+      initialApps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
+      keywordsByAppId: {
+        [DEFAULT_RESEARCH_APP_ID]: ["one", "two"].map((keyword) => ({
+          keyword, keywordStatus: "failed", difficultyScore: 24,
+        })),
+      },
+      retryFailedResult: { retriedCount: 2, succeededCount: 1, failedCount: 1 },
+    }) as typeof fetch;
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Refresh failed keywords (2)" }));
+    const success = await screen.findByText("1 succeeded,");
+    expect(success).toHaveClass("status-success");
+    const banner = success.closest("p")!;
+    expect(banner).toHaveClass("visible");
+    expect(within(banner).getByText("1 still failed.")).toHaveClass("status-error");
   });
 
   it("hides retry button when there are no failed keywords", async () => {
@@ -818,6 +840,35 @@ describe("dashboard app interactions", () => {
     );
   });
 
+  it("polls until a newly added keyword's saved difficulty is replaced", async () => {
+    const interval = jest.spyOn(window, "setInterval");
+    const clear = jest.spyOn(window, "clearInterval");
+    const row = { keyword: "shared", difficultyScore: 24 };
+    const fixture = {
+      initialApps: [{ id: DEFAULT_RESEARCH_APP_ID, name: "Research" }],
+      keywordsByAppId: { [DEFAULT_RESEARCH_APP_ID]: [row] },
+      hasPendingAdd: true,
+    };
+    global.fetch = buildFetchMock(fixture) as typeof fetch;
+    try {
+      render(<App />);
+      const keyword = await screen.findByText("shared");
+      const cells = within(keyword.closest("tr")!).getAllByRole("cell");
+      expect(cells[2]).toHaveTextContent("24");
+      const index = interval.mock.calls.findIndex(([, ms]) => ms === 3000);
+      const poll = interval.mock.calls[index]?.[0];
+      if (typeof poll !== "function") throw new Error("Cached-keyword poll did not start");
+      fixture.hasPendingAdd = false;
+      row.difficultyScore = 31;
+      await act(async () => poll());
+      expect(cells[2]).toHaveTextContent("31");
+      expect(clear).toHaveBeenCalledWith(interval.mock.results[index].value);
+    } finally {
+      interval.mockRestore();
+      clear.mockRestore();
+    }
+  });
+
   it("confirms the original association after a keyword poll replaces it", async () => {
     const onDeleteKeywords = jest.fn();
     const interval = jest.spyOn(window, "setInterval");
@@ -835,6 +886,7 @@ describe("dashboard app interactions", () => {
       render(<App />);
 
       const keyword = await screen.findByText("Guided Meditation");
+      expect(within(keyword.closest("tr")!).getByText("Calculating...")).toBeInTheDocument();
       fireEvent.contextMenu(keyword.closest("tr")!);
       fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
       const dialog = await screen.findByRole("dialog", { name: "Delete keywords?" });
@@ -956,6 +1008,7 @@ describe("dashboard app interactions", () => {
 
   it.each([
     { outcome: "success", counts: { succeededCount: 3, failedCount: 0 }, message: "Force refreshed 3 keywords." },
+    { outcome: "failure", counts: { succeededCount: 0, failedCount: 3 }, message: "Force refreshed 0 of 3 keywords. 3 failed." },
     {
       outcome: "partial success",
       counts: { succeededCount: 1, failedCount: 1, skippedCount: 1 },
@@ -1012,7 +1065,18 @@ describe("dashboard app interactions", () => {
       await screen.findByRole("menuitem", { name: "Force Refresh" })
     );
 
-    expect(await screen.findByText(message)).toHaveClass("visible");
+    const banner = await screen.findByText((_, element) =>
+      element?.tagName === "P" && element.textContent === message
+    );
+    expect(banner).toHaveClass("visible");
+    if (counts.failedCount && counts.succeededCount) {
+      expect(within(banner).getByText("Force refreshed 1 of 3 keywords.")).toHaveClass("status-success");
+      expect(within(banner).getByText(`${counts.failedCount} failed.`)).toHaveClass("status-error");
+      if (counts.skippedCount) expect(within(banner).getByText(/^Skipped/)).toHaveClass("status-neutral");
+      if (counts.searchAdsUnavailable) expect(within(banner).getByText(/HTTP 503/)).toHaveClass("status-error");
+    } else {
+      expect(banner).toHaveClass(counts.failedCount ? "error" : "success");
+    }
     expect(onForceRefresh).toHaveBeenCalledWith({
       appId: "111",
       country: "US",
@@ -1121,7 +1185,10 @@ describe("dashboard app interactions", () => {
     await act(async () => later.finish(jsonResponse(200, {
       success: true, data: { requestedCount: 1, succeededCount: 1, failedCount: 0 },
     })));
-    expect(screen.getByText("Force refreshed 3 of 4 keywords. 1 failed.")).toHaveClass("visible");
+    const result = screen.getByText("Force refreshed 3 of 4 keywords.");
+    expect(result).toHaveClass("status-success");
+    expect(result.closest("p")).toHaveClass("visible");
+    expect(screen.getByText("1 failed.")).toHaveClass("status-error");
     expect(otherApp).toHaveAttribute("aria-selected", "true");
     expect(screen.getByText("other keyword")).toBeInTheDocument();
     expect(await openFor("other keyword")).toBeEnabled();
@@ -1251,7 +1318,7 @@ describe("dashboard app interactions", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Refresh Now" }));
 
     await waitFor(() => expect(refreshStartCount).toBe(1));
-    expect(await screen.findByText("Refreshed.")).toBeInTheDocument();
+    expect(await screen.findByText("Refreshed.")).toHaveClass("status-success");
     expect(within(dialog).getByText("Refreshed")).toBeInTheDocument();
     expect(
       within(dialog).queryByRole("button", { name: "Refreshed" })

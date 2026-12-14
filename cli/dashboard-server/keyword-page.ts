@@ -290,7 +290,8 @@ export function readKeywordPage(
   db: Database.Database,
   country: string,
   appId: string,
-  query: Record<string, string>
+  query: Record<string, string>,
+  hasPendingAdd = false
 ) {
   const tableView = query.view === "table";
   const parsed = parseKeywordPagedQuery(query);
@@ -510,6 +511,7 @@ export function readKeywordPage(
       associatedCount: summary.total_count,
       failedCount: summary.failed_count,
       pendingCount: summary.pending_count,
+      ...(hasPendingAdd && { hasPendingAdd }),
     },
   };
 }

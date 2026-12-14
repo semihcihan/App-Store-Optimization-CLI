@@ -36,8 +36,8 @@ Also covers MCP keyword evaluation entrypoint (`aso_evaluate_keywords`) that eva
    - popularity fresh + difficulty incomplete -> reuse cached popularity and enrich.
    - popularity fresh + difficulty complete + order expired -> order-only refresh.
    - when `minPopularity` filter is set, rows below threshold are marked `filteredOut(low_popularity)` and skipped for enrichment/difficulty.
-5. Persist popularity-only local rows (`difficultyScore = null`) only for keywords that still need enrichment.
-6. `POST /aso/enrich` with `{ keyword, popularity }` for full-enrich keywords.
+5. Save a popularity-only row (`difficultyScore = null`) only when the keyword has no stored row in that country. Check for an existing row inside the write transaction so a pending lookup cannot overwrite a concurrent result.
+6. Send `{ keyword, popularity }` to `POST /aso/enrich`, including `popularityExpiresAt` for newly fetched popularity. A successful write replaces popularity, difficulty, and the other metrics together. Reusing cached popularity keeps its original expiry.
    - Enrichment must provide top-5 app docs when `appCount >= 5`; it backfills missing top ids from cache/lookup and retries unresolved ids once before local scoring.
    - If top-5 docs are still incomplete for `appCount >= 5`, the keyword is returned as an enrichment failure (`reasonCode=INSUFFICIENT_DOCS`) and no fallback score is persisted.
    - Enrichment also computes `isBrandKeyword` from top-doc publisher signals (`publisherName`) after hydration/backfill:
@@ -228,7 +228,7 @@ Keyword-level difficulty:
 - `GET /api/aso/keywords`
   - App-scoped reads are paginated and require `appId`.
   - Supported query params: `page`, `pageSize`, `sortBy`, `sortDir`, `keyword`, `minPopularity`, `maxDifficulty`, `brand`, `favorite`, `minRank`, `maxRank`; `sortBy` includes `addedAt` from `app_keywords.added_at`.
-  - Paginated response: `{ items, page, pageSize, totalCount, totalPages, hasPrevPage, hasNextPage, associatedCount, failedCount, pendingCount }`.
+  - Paginated response: `{ items, page, pageSize, totalCount, totalPages, hasPrevPage, hasNextPage, associatedCount, failedCount, pendingCount, hasPendingAdd? }`.
 - `GET /api/aso/keywords/history`
   - Required query params: `appId`, `keyword`; optional `country` (defaults to `US`).
   - Returns time-ordered rank points with non-null positions: `{ appId, keyword, points: [{ capturedAt, position }] }`.

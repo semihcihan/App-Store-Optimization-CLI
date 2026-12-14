@@ -444,6 +444,42 @@ describe("dashboard keyword workflows and routes", () => {
     );
   });
 
+  it("keeps the table polling for a newly associated cached keyword until enrichment settles", async () => {
+    const { upsertKeywords } = jest.requireActual<typeof import("../db/aso-keywords")>("../db/aso-keywords");
+    upsertKeywords("US", [{
+      keyword: "shared", popularity: 40, difficultyScore: 24, minDifficultyScore: 12,
+      appCount: 30, keywordMatch: "none", orderedAppIds: [],
+      orderExpiresAt: "2000-01-01T00:00:00.000Z", popularityExpiresAt: "2000-01-01T00:00:00.000Z",
+    }]);
+    mockFetchKeywordStage.mockResolvedValueOnce({
+      hits: [], pendingItems: [{ keyword: "shared", popularity: 50 }],
+      orderRefreshKeywords: [], failedKeywords: [], filteredOut: [],
+    });
+    let finish!: () => void;
+    const waiting = new Promise<void>((resolve) => { finish = resolve; });
+    mockEnrichKeywords.mockImplementationOnce(async () => {
+      await waiting;
+      return { items: [], failedKeywords: [] };
+    });
+    const page = async (country: string) => (await requestJson({
+      method: "GET", path: `/api/aso/keywords?appId=app-1&country=${country}&view=table`,
+    })).body.data;
+    try {
+      await requestJson({
+        method: "POST", path: "/api/aso/keywords",
+        body: { appId: "app-1", country: "US", keywords: ["shared"] },
+      });
+      expect(await page("US")).toMatchObject({
+        items: [{ difficultyScore: 24 }], pendingCount: 0, hasPendingAdd: true,
+      });
+      expect((await page("CA")).hasPendingAdd).toBeFalsy();
+    } finally {
+      finish();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect((await page("US")).hasPendingAdd).toBeFalsy();
+  });
+
   it("marks pending enrichment items as failed when background enrichment throws", async () => {
     const enrichmentError = new Error("rate limit");
     mockFetchKeywordStage.mockResolvedValue({

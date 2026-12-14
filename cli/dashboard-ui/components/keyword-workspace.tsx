@@ -15,7 +15,7 @@ import { KeywordNotesDialog, type KeywordNotesTarget } from "./keyword-notes-dia
 import { KeywordTableHeader } from "./keyword-table-header";
 import { PackageUpdateNotice } from "./package-update-notice";
 import { PositionHistoryDialog } from "./position-history-dialog";
-import { StatusBanners, type DashboardFeedback } from "./status-banners";
+import { StatusBanners, StatusMessageContent, statusMessageText, type DashboardFeedback } from "./status-banners";
 import { TopAppsDialog } from "./top-apps-dialog";
 
 const MOBILE_BREAKPOINT = "(max-width: 980px)";
@@ -410,17 +410,13 @@ export function KeywordWorkspace({
         </Card>
 
         <Card className="top-toolbar">
-          <div
-            className={`startup-refresh-status ${refreshBanner ? "visible" : ""} ${
-              refreshBanner?.tone === "error" ? "error" : ""
-            }`}
-          >
+          <div className={`startup-refresh-status ${refreshBanner ? "visible" : ""}`}>
             <p
-              className="startup-refresh-status-copy"
+              className={`startup-refresh-status-copy status-${refreshBanner?.tone ?? "muted"}`}
               role="status"
-              title={refreshBanner?.text}
+              title={refreshBanner ? statusMessageText(refreshBanner.text) : undefined}
             >
-              {refreshBanner?.text}
+              {refreshBanner && <StatusMessageContent message={refreshBanner.text} />}
             </p>
             {refreshBanner?.canRetry ? (
               <Button
@@ -541,11 +537,9 @@ export function KeywordWorkspace({
                       </td>
                       <td className="num col-middle">{row.popularity > 0 ? row.popularity : "-"}</td>
                       <td className="num col-middle">
-                        {row.keywordStatus === "failed" && (row.failureStage !== "order" || row.difficultyScore == null)
-                          ? "-"
-                          : row.difficultyScore == null
-                            ? "Calculating..."
-                            : Math.round(row.difficultyScore)}
+                        {row.difficultyScore != null
+                          ? Math.round(row.difficultyScore)
+                          : row.keywordStatus === "failed" ? "-" : "Calculating..."}
                       </td>
                       {showRankingColumns ? (
                         <>

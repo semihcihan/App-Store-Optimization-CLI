@@ -638,10 +638,6 @@ body {
   text-overflow: ellipsis;
 }
 
-.startup-refresh-status.error .startup-refresh-status-copy {
-  color: var(--danger);
-}
-
 .startup-refresh-action {
   flex: 0 0 auto;
 }
@@ -775,16 +771,26 @@ body {
   opacity: 1;
 }
 
+.status-slot > :not(.visible) {
+  pointer-events: none;
+}
+
 .status-slot > .loading-text {
   color: var(--muted-foreground);
 }
 
-.status-slot > .error {
+.status-slot > .error,
+.status-error {
   color: var(--danger);
 }
 
-.status-slot > .success {
+.status-slot > .success,
+.status-success {
   color: var(--ok);
+}
+
+.status-neutral {
+  color: var(--foreground);
 }
 
 .button-loading-spinner {
@@ -2189,6 +2195,7 @@ body::before {
 .status-slot > .success,
 .status-slot > .loading-text {
   font-size: 11px;
+  font-weight: 700;
   transition: opacity 0.15s ease;
 }
 
@@ -2224,11 +2231,15 @@ body::before {
 
 .startup-refresh-status-copy {
   font-size: 11px;
-  color: #7d7d7d;
+  font-weight: 700;
   max-width: 100%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.startup-refresh-status-copy.status-muted {
+  color: #7d7d7d;
 }
 
 .table-card {

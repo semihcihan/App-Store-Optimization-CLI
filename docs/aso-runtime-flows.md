@@ -52,7 +52,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
    - popularity fresh + difficulty/order incomplete -> full enrich with cached popularity.
    - popularity fresh + difficulty complete + order expired -> order-only refresh.
    - when `--min-popularity` is set, rows below threshold are marked `filteredOut(low_popularity)` and skip enrich/difficulty calculation.
-4. Persist popularity-only local rows for keywords awaiting full enrich.
+4. Save initial popularity for new keywords. Keep existing rows unchanged until enrichment succeeds, including when a popularity filter skips enrichment.
 5. Enrich required keywords (`/aso/enrich`) and persist enriched keywords + competitor app docs.
    - Search-page bundle results are excluded from top-app difficulty input; only app-like results feed top-id difficulty hydration.
    - For top difficulty docs, enrichment fetches configured additional locales for the country and stores locale-keyed `name/subtitle` under competitor docs (`aso_apps.additionalLocalizations`) for per-localization keyword matching.
@@ -99,7 +99,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 6. Persist any popularity-stage failures in `aso_keyword_failures`.
 7. `GET /api/aso/keywords` (app-scoped) keeps app-associated failed keywords visible with `keywordStatus="failed"` even when no `aso_keywords` row exists yet (for example, popularity-stage failures).
    - App-scoped keyword reads are always paginated and require `appId`, with server-side search/filter/sort (`keyword`, `minPopularity`, `maxDifficulty`, `brand`, `favorite`, `minRank`, `maxRank`, `sortBy`, `sortDir`, `page`, `pageSize`); `sortBy=addedAt` uses the app-specific association timestamp.
-   - Paginated response shape is `{ items, page, pageSize, totalCount, totalPages, hasPrevPage, hasNextPage, associatedCount, failedCount, pendingCount }`.
+   - Paginated response shape is `{ items, page, pageSize, totalCount, totalPages, hasPrevPage, hasNextPage, associatedCount, failedCount, pendingCount, hasPendingAdd? }`. While an add is updating metrics for this app and country, `hasPendingAdd` keeps the table polling even when every keyword already has a cached score.
    - The dashboard requests `view=table` for the visible row fields, full notes, status, and the selected app's rank. The default response includes ordered app IDs, all associated positions, expiry timestamps, and failure details.
 8. Run background keyword work for misses:
    - full enrichment for `pendingItems`
@@ -115,6 +115,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 - When paging under the same filters and sort, the table keeps the displayed rows until the next result arrives. An activity indicator replaces the page label in the same space while the request is pending. Switching apps, filters, or sort clears the previous rows while the requested view loads. Row selection follows the displayed page.
 - Page controls follow the table's page bounds while keyword writes, refreshes, or background sign-in checks are in progress.
 - Add Keywords and Refresh failed keywords can run together for different keywords. The shared banner keeps showing progress while either request is pending, then shows the available result. Each action stays guarded against duplicate submission through sign-in and its resumed request.
+- Background refresh, Force Refresh, and Refresh failed keywords show mixed results in one bold message. Successful updates appear in green, failures and error details in red, and skipped keywords in neutral text. Each count has a text label so the result is readable without color.
 - Notes, favorites, and deletes share one scoped refresh path. The write uses the target captured before submission or confirmation. After it commits, the table fetches the latest filters and page for the affected app instance and country, superseding any older poll. Another app's rows and selection stay in place.
 - The sidebar supplies an `instanceId` for each app record. The dashboard includes it in keyword reads and mutations, including retries after reauthentication. If the app was removed or re-added, the server returns `409 APP_CHANGED`. Requests without an instance ID capture the current record when the mutation starts. Delayed pipeline writes recheck that record at commit.
 - Keyword pages supply an `associationId` for each row. Re-adding a keyword creates a new ID. Notes, favorites, delete confirmations, and selected refreshes use the displayed ID so delayed actions cannot affect the replacement row.
@@ -199,6 +200,7 @@ The dashboard server runs one selected force-refresh request at a time across ta
    - one or more required keyword metrics are missing
    - order TTL is stale (owned-associated keywords only; research-only keywords do not use order staleness as a refresh trigger)
 3. Run the shared keyword pipeline with one saved-session renewal and one credential sign-in allowance for the logical refresh. The refresh pauses before the next batch while a foreground mutation is active. Transient batch errors get one bounded retry, and active Apple retry deadlines defer their affected keywords.
+   - When refreshing popularity and difficulty together, keep the previous metrics, ranks and expiry dates until enrichment succeeds. The table shows the saved difficulty even if the refresh fails. Rank-only updates remain independent.
 4. Publish the run ID and state through `GET /api/aso/refresh-status`. A pending Apple sign-in shares its `authOperationId` with the browser. When Apple needs input, the browser opens the existing auth dialog. Saved credentials can complete the refresh with the browser closed.
 5. Sign-in resumes the same batch in the same run. Persistent rejection ends the logical refresh and sets `requiresReauthentication=true`. Use `POST /api/aso/refresh/start` for a fresh explicit run. A stale auth resume receives `409 REFRESH_CHANGED`.
 6. Submit `{ runId }` via `POST /api/aso/refresh/stop`. A stop for an older run receives `409 REFRESH_CHANGED`. A stop during candidate discovery prevents the first batch from starting. A stop during sign-in releases the refresh and prevents that batch from replaying. An already active batch can finish at the next batch boundary.

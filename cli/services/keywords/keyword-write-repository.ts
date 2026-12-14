@@ -15,7 +15,7 @@ import {
 import { getDb } from "../../db/store";
 import { getMetadataValue, setMetadataValue } from "../../db/metadata";
 import type { StoredAsoKeyword } from "../../db/types";
-import { isCompleteStoredAsoKeyword } from "../../shared/aso-keyword-validity";
+import { isCompleteStoredAsoKeyword, isStoredKeywordPopularityFresh } from "../../shared/aso-keyword-validity";
 import {
   computeOrderExpiryIso,
   computePopularityExpiryIso,
@@ -187,12 +187,17 @@ export class KeywordWriteRepository {
 
   upsertPopularityOnly(
     country: string,
-    items: Array<{ keyword: string; popularity: number }>
+    items: Array<{ keyword: string; popularity: number; popularityExpiresAt?: string }>
   ): void {
     if (items.length === 0) return;
-    this.upsertKeywordItems(
-      country,
-      items.map((item) => ({
+    getDb().transaction(() => {
+      // Only seed new keywords. A refresh replaces the saved row after enrichment.
+      const existing = new Set(
+        getKeywords(country, items.map(({ keyword }) => keyword))
+          .map(({ normalizedKeyword }) => normalizedKeyword)
+      );
+      const missing = items.filter(({ keyword }) => !existing.has(normalizeKeyword(keyword)));
+      upsertKeywords(country, missing.map((item) => ({
         keyword: item.keyword,
         normalizedKeyword: normalizeKeyword(item.keyword),
         popularity: item.popularity,
@@ -203,9 +208,9 @@ export class KeywordWriteRepository {
         keywordMatch: null,
         orderedAppIds: [],
         orderExpiresAt: computeOrderExpiryIso(),
-        popularityExpiresAt: computePopularityExpiryIso(),
-      }))
-    );
+        popularityExpiresAt: item.popularityExpiresAt ?? computePopularityExpiryIso(),
+      })));
+    }).immediate();
   }
 
   persistFailures(country: string, failures: FailedKeyword[]): void {
@@ -275,9 +280,10 @@ export class KeywordWriteRepository {
   persistPendingEnrichmentFailures(country: string, failures: FailedKeyword[]): void {
     if (failures.length === 0) return;
     getDb().transaction(() => {
+      const nowMs = Date.now();
       const completedKeywords = new Set(
         getKeywords(country, failures.map(({ keyword }) => keyword))
-          .filter(isCompleteStoredAsoKeyword)
+          .filter((item) => isCompleteStoredAsoKeyword(item) && isStoredKeywordPopularityFresh(item, nowMs))
           .map(({ normalizedKeyword }) => normalizedKeyword)
       );
       this.persistFailures(

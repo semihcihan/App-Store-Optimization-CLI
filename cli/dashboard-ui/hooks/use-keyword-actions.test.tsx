@@ -158,7 +158,10 @@ it.each(["success", "partial result", "expired reference", "new prompt"])(
       expect(result.current.auth.authStatusError).toBe("This sign-in was superseded. Try again.");
     } else {
       expect(showFeedback).toHaveBeenLastCalledWith(partial
-        ? { error: "Force refreshed 1 of 2 keywords. 1 failed." }
+        ? { error: [
+            { tone: "success", text: "Force refreshed 1 of 2 keywords." },
+            { tone: "error", text: "1 failed." },
+          ] }
         : { success: "Force refreshed 1 keyword." });
       expect(result.current.auth.authStatusError).toBe("");
     }
