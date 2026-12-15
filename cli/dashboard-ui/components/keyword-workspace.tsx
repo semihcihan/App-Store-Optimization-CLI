@@ -176,7 +176,8 @@ export function KeywordWorkspace({
         setSuccessText("");
         setLoadingText(`Deleting ${count} keyword${count === 1 ? "" : "s"}...`);
         const { removedCount, skippedCount } = await deleteKeywords(target);
-        setSuccessText(`Deleted ${removedCount} keyword${removedCount === 1 ? "" : "s"}.${keywordSkipMessage(skippedCount)}`);
+        const deleted = removedCount ? `Deleted ${removedCount} keyword${removedCount === 1 ? "" : "s"}.` : "";
+        setSuccessText([deleted, keywordSkipMessage(skippedCount)].filter(Boolean).join(" "));
         await reloadApps();
       } catch (error) {
         setErrorText(toActionableErrorMessage(error, "Failed to delete keywords"));

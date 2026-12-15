@@ -1329,7 +1329,7 @@ describe("dashboard app behaviors", () => {
       expect(addButton).toBeEnabled();
       expect(screen.queryByRole("button", { name: retryButtonName })).not.toBeInTheDocument();
       expect(screen.getByText(newKeyword)).toBeVisible();
-      expect(screen.getByText("Retried 1 failed keyword: 1 succeeded.")).toBeVisible();
+      expect(screen.getByText("Refreshed 1 keyword.")).toBeVisible();
     }
   );
 

@@ -544,7 +544,7 @@ describe("dashboard keyword columns", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save notes" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     await act(async () => releaseRefreshRead());
-    await screen.findByText("Force refreshed 1 keyword.");
+    await screen.findByText("Refreshed 1 keyword.");
 
     expect(within(row).getByRole("cell", { name: "72" })).toBeInTheDocument();
     expect(within(row).getByRole("cell", { name: "33" })).toBeInTheDocument();

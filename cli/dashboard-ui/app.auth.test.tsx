@@ -939,7 +939,7 @@ describe("dashboard auth modal UI flow", () => {
     expect(authStartCount).toBe(1);
     expect(authStatusCount).toBe(2);
     expect(
-      await screen.findByText("Retried 2 failed keywords: 2 succeeded.")
+      await screen.findByText("Refreshed 2 keywords.")
     ).toBeInTheDocument();
   });
 
@@ -1653,10 +1653,10 @@ describe("dashboard auth modal UI flow", () => {
 
     render(<App />);
 
-    const refreshed = await screen.findByText("Refreshed 500/517 keywords.");
+    const refreshed = await screen.findByText("Refreshed 500 keywords.");
     expect(refreshed).toHaveClass("status-success");
     expect(screen.getByText("17 failed.")).toHaveClass("status-error");
-    expect(refreshed.closest('[role="status"]')).toHaveAttribute("title", "Refreshed 500/517 keywords. 17 failed.");
+    expect(refreshed.closest('[role="status"]')).toHaveAttribute("title", "Refreshed 500 keywords. 17 failed.");
     expect(screen.queryByText(/INSUFFICIENT_DOCS/)).not.toBeInTheDocument();
     expect(
       screen.queryByText(/All keywords failed \(17\)/)

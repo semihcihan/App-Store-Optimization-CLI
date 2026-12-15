@@ -500,7 +500,7 @@ describe("dashboard app interactions", () => {
       expect(retryBody).toEqual({ appId: "111", country: "US" })
     );
     await screen.findByText(
-      "Retried 1 failed keyword: 1 succeeded."
+      "Refreshed 1 keyword."
     );
   });
 
@@ -509,13 +509,13 @@ describe("dashboard app interactions", () => {
       retriedCount: 2,
       failedCount: 2,
       banner: "error",
-      message: "Retried 2 failed keywords: none succeeded, 2 still failed.",
+      message: "Couldn’t refresh 2 keywords.",
     },
     {
       retriedCount: 0,
       failedCount: 0,
       banner: "success",
-      message: "The keyword list has been refreshed.",
+      message: "No keywords needed a retry.",
     },
   ])("shows $banner feedback when $retriedCount keywords were retried and none succeeded", async ({
     retriedCount, failedCount, banner, message,
@@ -565,11 +565,11 @@ describe("dashboard app interactions", () => {
     }) as typeof fetch;
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Refresh failed keywords (2)" }));
-    const success = await screen.findByText("1 succeeded,");
+    const success = await screen.findByText("Refreshed 1 keyword.");
     expect(success).toHaveClass("status-success");
     const banner = success.closest("p")!;
     expect(banner).toHaveClass("visible");
-    expect(within(banner).getByText("1 still failed.")).toHaveClass("status-error");
+    expect(within(banner).getByText("1 failed.")).toHaveClass("status-error");
   });
 
   it("hides retry button when there are no failed keywords", async () => {
@@ -897,7 +897,7 @@ describe("dashboard app interactions", () => {
       expect(screen.getByText("Replacement notes")).toBeInTheDocument();
       fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
 
-      await screen.findByText("Deleted 0 keywords. Skipped 1 keyword whose association changed.");
+      await screen.findByText("Skipped 1 keyword because the selection changed.");
       expect(onDeleteKeywords).toHaveBeenCalledWith({
         appId: DEFAULT_RESEARCH_APP_ID,
         instanceId: "research-instance",
@@ -1007,17 +1007,22 @@ describe("dashboard app interactions", () => {
   });
 
   it.each([
-    { outcome: "success", counts: { succeededCount: 3, failedCount: 0 }, message: "Force refreshed 3 keywords." },
-    { outcome: "failure", counts: { succeededCount: 0, failedCount: 3 }, message: "Force refreshed 0 of 3 keywords. 3 failed." },
+    { outcome: "success", counts: { succeededCount: 3, failedCount: 0 }, message: "Refreshed 3 keywords." },
+    { outcome: "failure", counts: { succeededCount: 0, failedCount: 3 }, message: "Couldn’t refresh 3 keywords." },
+    {
+      outcome: "all skipped",
+      counts: { succeededCount: 0, failedCount: 0, skippedCount: 3 },
+      message: "Skipped 3 keywords because the selection changed.",
+    },
     {
       outcome: "partial success",
       counts: { succeededCount: 1, failedCount: 1, skippedCount: 1 },
-      message: "Force refreshed 1 of 3 keywords. 1 failed. Skipped 1 keyword whose association changed.",
+      message: "Refreshed 1 keyword. 1 failed. Skipped 1 keyword because the selection changed.",
     },
     {
       outcome: "Search Ads unavailability",
       counts: { succeededCount: 1, failedCount: 2, searchAdsUnavailable: true },
-      message: "Force refreshed 1 of 3 keywords. 2 failed. Apple Search Ads returned HTTP 503. Try again later.",
+      message: "Refreshed 1 keyword. 2 failed. Apple Search Ads returned HTTP 503. Try again later.",
     },
   ])("force refreshes the selected keywords and reports $outcome", async ({ counts, message }) => {
     const onForceRefresh = jest.fn();
@@ -1069,8 +1074,10 @@ describe("dashboard app interactions", () => {
       element?.tagName === "P" && element.textContent === message
     );
     expect(banner).toHaveClass("visible");
-    if (counts.failedCount && counts.succeededCount) {
-      expect(within(banner).getByText("Force refreshed 1 of 3 keywords.")).toHaveClass("status-success");
+    if (counts.skippedCount === 3) {
+      expect(within(banner).getByText(message)).toHaveClass("status-neutral");
+    } else if (counts.failedCount && counts.succeededCount) {
+      expect(within(banner).getByText("Refreshed 1 keyword.")).toHaveClass("status-success");
       expect(within(banner).getByText(`${counts.failedCount} failed.`)).toHaveClass("status-error");
       if (counts.skippedCount) expect(within(banner).getByText(/^Skipped/)).toHaveClass("status-neutral");
       if (counts.searchAdsUnavailable) expect(within(banner).getByText(/HTTP 503/)).toHaveClass("status-error");
@@ -1185,7 +1192,7 @@ describe("dashboard app interactions", () => {
     await act(async () => later.finish(jsonResponse(200, {
       success: true, data: { requestedCount: 1, succeededCount: 1, failedCount: 0 },
     })));
-    const result = screen.getByText("Force refreshed 3 of 4 keywords.");
+    const result = screen.getByText("Refreshed 3 keywords.");
     expect(result).toHaveClass("status-success");
     expect(result.closest("p")).toHaveClass("visible");
     expect(screen.getByText("1 failed.")).toHaveClass("status-error");
@@ -1242,7 +1249,7 @@ describe("dashboard app interactions", () => {
     await act(async () => refresh.finish(jsonResponse(200, {
       success: true, data: { requestedCount: 1, succeededCount: 1, failedCount: 0 },
     })));
-    expect(screen.getByText("Force refreshed 1 keyword.")).toHaveClass("visible");
+    expect(screen.getByText("Refreshed 1 keyword.")).toHaveClass("visible");
   });
 
   it("opens settings and auto-saves refresh settings", async () => {

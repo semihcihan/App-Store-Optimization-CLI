@@ -1,3 +1,4 @@
+import type { StatusMessage } from "./components/status-banners";
 import {
   authFlowErrorMessage as authFlowErrorMessageFromDomain,
   isAuthFlowErrorCode as isAuthFlowErrorCodeFromDomain,
@@ -51,7 +52,30 @@ export const SEARCH_ADS_503_MESSAGE = "Apple Search Ads returned HTTP 503.";
 export type KeywordMutationSelection = { keywords: string[]; associationIds?: Record<string, string> };
 
 export function keywordSkipMessage(count?: number): string {
-  return count ? ` Skipped ${count} keyword${count === 1 ? "" : "s"} whose association changed.` : "";
+  return count ? `Skipped ${count} keyword${count === 1 ? "" : "s"} because the selection changed.` : "";
+}
+
+export function keywordRefreshMessage(
+  succeeded: number,
+  failed: number,
+  skipped = "",
+  detail = ""
+): StatusMessage {
+  const message: StatusMessage = [];
+  if (succeeded) {
+    message.push({ tone: "success", text: `Refreshed ${succeeded} keyword${succeeded === 1 ? "" : "s"}.` });
+  }
+  if (failed) {
+    const text = succeeded ? `${failed} failed.` : `Couldn’t refresh ${failed} keyword${failed === 1 ? "" : "s"}.`;
+    message.push({ tone: "error", text });
+  }
+  if (skipped) message.push({ tone: "neutral", text: skipped });
+  if (detail) message.push({ tone: "error", text: detail });
+  if (!message.length) return "No keywords needed refreshing.";
+  if (!skipped && message.every(part => part.tone === message[0].tone)) {
+    return message.map(part => part.text).join(" ");
+  }
+  return message;
 }
 
 export const APP_STORE_ICON_IMAGE_URL =

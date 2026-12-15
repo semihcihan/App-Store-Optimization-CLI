@@ -135,7 +135,7 @@ Runtime flow contracts across CLI commands, local dashboard API, and ASO service
 5. Recheck captured associations before committing metric and failure writes. Return aggregate `{ retriedCount, succeededCount, failedCount }` from the final persisted failure state for matching associations the pipeline retried. Report associations that changed or already recovered in `skippedCount`. `searchAdsUnavailable=true` identifies an HTTP `503` while fetching popularity.
 6. Clear failed status for keywords that succeeded.
    - When Apple supplies ranks and a retry deadline for the missing count, save the ranks and keep the cached count, order expiry, and failure status. The user can retry with **Refresh failed keywords**.
-7. Dashboard UI shows the retry action only when current keyword rows include failed entries. If the retry returns a count of zero, the dashboard reloads the list and shows **The keyword list has been refreshed.**
+7. The dashboard shows the retry action only when the current keyword list has failures. If no keywords need a retry, the dashboard reloads the list and shows **No keywords needed a retry.** If keywords were skipped, it explains why.
 
 ## Flow B3: Dashboard Keyword Favorites (`POST /api/aso/keywords/favorite`)
 1. UI toggles the row heart control in the dedicated `Favorite` column.

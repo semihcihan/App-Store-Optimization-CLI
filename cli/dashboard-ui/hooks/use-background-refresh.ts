@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { DashboardApiError, apiWrite, getDashboardApiErrorCode, toActionableErrorMessage } from "../app-helpers";
+import { DashboardApiError, apiWrite, getDashboardApiErrorCode, keywordRefreshMessage, toActionableErrorMessage } from "../app-helpers";
 import { useStatusPoll } from "./use-status-poll";
 import type { StatusMessage } from "../components/status-banners";
 
@@ -77,10 +77,7 @@ function getBanner(
     }
     if (failedKeywordCount === 0) return { text: "Background refresh failed.", tone: "error", canRetry: true };
     return {
-      text: [
-        { tone: refreshedKeywordCount > 0 ? "success" : "error", text: `Refreshed ${progress}.` },
-        { tone: "error", text: `${failedKeywordCount} failed.` },
-      ],
+      text: keywordRefreshMessage(refreshedKeywordCount, failedKeywordCount),
       tone: "error",
       canRetry: true,
     };

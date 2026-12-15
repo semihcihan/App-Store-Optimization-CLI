@@ -88,7 +88,7 @@ it("follows a credential prompt that starts before the browser observes cookie r
     [{ actionResumeId: "action" }],
     [{ actionResumeId: "action" }],
   ]);
-  expect(showFeedback).toHaveBeenLastCalledWith({ success: "Force refreshed 1 keyword." });
+  expect(showFeedback).toHaveBeenLastCalledWith({ success: "Refreshed 1 keyword." });
   expect(result.current.actions.forceRefreshBusy).toBe(false);
   expect(sessionStorage.getItem("aso-pending-keyword-action:force-refresh")).toBeNull();
 });
@@ -159,10 +159,10 @@ it.each(["success", "partial result", "expired reference", "new prompt"])(
     } else {
       expect(showFeedback).toHaveBeenLastCalledWith(partial
         ? { error: [
-            { tone: "success", text: "Force refreshed 1 of 2 keywords." },
+            { tone: "success", text: "Refreshed 1 keyword." },
             { tone: "error", text: "1 failed." },
           ] }
-        : { success: "Force refreshed 1 keyword." });
+        : { success: "Refreshed 1 keyword." });
       expect(result.current.auth.authStatusError).toBe("");
     }
     expect(result.current.auth.authModalOpen).toBe(outcome === "expired reference" || outcome === "new prompt");
@@ -205,7 +205,7 @@ it("restores the active selection and reports totals when that run and the queue
   });
   await act(async () => queued.finish(jsonResponse(500, { success: false, errorCode: "NETWORK_ERROR" })));
   expect(showFeedback).toHaveBeenLastCalledWith({
-    error: "Force refreshed 0 of 3 keywords. 3 failed. This keyword action has expired.",
+    error: "Couldn’t refresh 3 keywords. This keyword action has expired.",
   });
 });
 
@@ -273,7 +273,7 @@ it("fills each batch from the live queue, including keywords added while a batch
   ] });
   await finish(3, 40);
   expect(post).toHaveBeenCalledTimes(4);
-  expect(showFeedback).toHaveBeenLastCalledWith({ success: "Force refreshed 241 keywords." });
+  expect(showFeedback).toHaveBeenLastCalledWith({ success: "Refreshed 241 keywords." });
 });
 
 it.each(["matching sign-in", "superseded sign-in", "manual sign-in restart"])(

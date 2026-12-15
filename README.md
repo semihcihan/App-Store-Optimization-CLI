@@ -100,7 +100,7 @@ When Apple asks the dashboard to retry later, background refresh shows the resum
 
 If Force Refresh or background refresh fails, the table keeps showing the last saved metrics. Use **Refresh failed keywords** to try again. If a keyword has never had a difficulty score, the table shows **Calculating...** while it waits and `-` if the lookup fails.
 
-Refresh results appear in bold. When a batch has mixed results, the dashboard shows successful updates in green and failures in red. Skipped keywords appear in neutral text.
+Refresh results appear in bold. A mixed result such as **Refreshed 3 keywords. 2 failed.** shows successful updates in green and failures in red. Skipped keywords appear in neutral text. If every lookup fails, the message gives the failure count once.
 
 Use the Popularity and Difficulty filter menus to apply a preset or edit the custom threshold at the top of each menu. Clicking a saved custom number applies it immediately and keeps the menu open for editing. Enter a whole number from 0 to 100, then press Enter or click outside to apply it. Press Esc to discard an edit. Entering a preset applies it and keeps the saved custom value. Custom values are available the next time you open the dashboard in the same browser.
 
