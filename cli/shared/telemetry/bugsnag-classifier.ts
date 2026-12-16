@@ -15,7 +15,7 @@ import {
   inferSource,
   inferSurface,
 } from "./telemetry-context";
-import { isRetryableTransientStatusCode } from "../aso-transient-error";
+import { isRetryableTransientStatusCode, isTransientNetworkErrorCode } from "../aso-transient-error";
 
 export type TelemetryClassification =
   | "actionable_bug"
@@ -238,6 +238,17 @@ function classifyKnownFlow(
 
   const statusCode = getStatusCode(error, metadata);
   const errorCode = getErrorCode(error, metadata);
+  if (
+    (hint?.upstreamProvider?.startsWith("apple-") &&
+      (isTransientNetworkErrorCode(errorCode) || isRetryableTransientStatusCode(statusCode))) ||
+    (getErrorRecord(error)?.name === "AppleRetryCooldownError" && isRetryableTransientStatusCode(statusCode))
+  ) {
+    return {
+      report: true,
+      classification: "upstream_terminal_failure",
+      reason: "apple_transient_upstream",
+    };
+  }
   if (errorCode && EXPECTED_DASHBOARD_FLOW_ERROR_CODES.has(errorCode)) {
     return {
       report: false,

@@ -64,6 +64,7 @@ Runtime files are local under `~/.aso`:
 - `aso-cookies.json`
 - `aso-cookies.json.lock` coordinates cookie-file writes across processes.
 - `version-cache.json`
+- `bugsnag-noise.sqlite` holds hashed error signatures, timestamps and repeat counts across runs. See the [reporting rules](docs/aso-error-handling.md#repeated-bugsnag-reports).
 
 ## Telemetry and privacy
 

@@ -115,6 +115,8 @@ Use the Popularity and Difficulty filter menus to apply a preset or edit the cus
 | `aso reset-credentials`         | Clears saved credentials/cookies                        |
 | `aso --primary-app-id <id>`     | Sets primary App ID used for popularity requests        |
 
+If ASO cannot save your Primary App ID, check write access to the database file and its parent directory. The default file is `~/.aso/aso-db.sqlite`. To use another location, set `ASO_DB_PATH` to a writable file path before retrying. A new database starts empty. Changing the path does not move your existing data.
+
 ### Supported flags
 
 - `--country <code>`: currently `US` only

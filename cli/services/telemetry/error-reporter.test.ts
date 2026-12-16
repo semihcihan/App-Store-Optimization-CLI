@@ -1,9 +1,6 @@
 import { notifyBugsnagError } from "../../shared/telemetry/bugsnag-shared";
 import { getErrorBugsnagMetadata } from "./bugsnag-metadata";
-import {
-  reportBugsnagError,
-  resetErrorReporterDeduplicationForTests,
-} from "./error-reporter";
+import { reportBugsnagError } from "./error-reporter";
 
 jest.mock("../../shared/telemetry/bugsnag-shared", () => ({
   notifyBugsnagError: jest.fn(),
@@ -20,7 +17,7 @@ describe("reportBugsnagError", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    resetErrorReporterDeduplicationForTests();
+    mockGetErrorBugsnagMetadata.mockReset();
   });
 
   afterEach(() => {

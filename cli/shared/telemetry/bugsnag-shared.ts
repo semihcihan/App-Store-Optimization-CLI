@@ -279,14 +279,12 @@ export function initializeBugsnag(options: {
 export function notifyBugsnagError(
   error: unknown,
   metadata: Record<string, unknown> = {},
-  mutateEvent?: (event: any) => void
+  mutateEvent?: (event: any) => void | false
 ): void {
   if (!started || isDevelopmentMode) return;
 
   Bugsnag.notify(toError(error), (event) => {
     event.addMetadata("metadata", metadata);
-    if (mutateEvent) {
-      mutateEvent(event);
-    }
+    return mutateEvent?.(event);
   });
 }

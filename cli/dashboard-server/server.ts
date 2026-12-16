@@ -3,6 +3,7 @@ import * as path from "path";
 import { logger } from "../utils/logger";
 import { getOwnedAppById } from "../db/owned-apps";
 import { useInitializedDatabase } from "../db/store";
+import { DATABASE_ACCESS_MESSAGE, databaseAccessGuidance } from "../db/access-error";
 import {
   initializeDashboardDatabase,
   runDashboardDbTask,
@@ -608,8 +609,13 @@ export function createServerRequestHandler(
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end("Not found");
     } catch (error) {
-      reportDashboardError(error, { method: req.method, path: pathname });
+      const denied = route?.prepareDatabase && databaseAccessGuidance(error);
+      if (!denied) reportDashboardError(error, { method: req.method, path: pathname });
       if (res.headersSent || res.writableEnded || res.destroyed) return;
+      if (denied) {
+        sendApiError(res, 500, "INTERNAL_ERROR", DATABASE_ACCESS_MESSAGE);
+        return;
+      }
       if (pathname.startsWith("/api/")) {
         const publicError = toUserSafeError(error, errorFallback ?? "Internal server error.");
         if (errorFallback || structuredDispatchErrors.has(publicError.errorCode)) {
@@ -698,6 +704,11 @@ export function startDashboard(openBrowser: boolean = true): Promise<never> {
           }
         })
         .catch((error) => {
+          const guidance = databaseAccessGuidance(error);
+          if (guidance) {
+            logger.error(guidance);
+            return;
+          }
           reportDashboardError(error, { context: "dashboard-database-init" });
           logger.error("Dashboard could not open its database. Check the database and retry.");
         });

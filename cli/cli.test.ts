@@ -9,7 +9,20 @@ describe("cli stdout failure handling", () => {
     process.exitCode = originalExitCode;
   });
 
-  it("emits a single runtime envelope for stdout handler failures", async () => {
+  it.each([
+    { failure: new Error("Primary App ID is missing."), denied: false },
+    { failure: Object.assign(new Error("readonly database"), { code: "SQLITE_READONLY" }), denied: true },
+  ])("emits one runtime envelope for $failure.message", async ({ failure, denied }) => {
+    const dbPath = "/fixture/aso.sqlite";
+    jest.replaceProperty(process, "env", { ...process.env, ASO_DB_PATH: dbPath });
+    if (denied) {
+      const fs = await import("node:fs");
+      const access = fs.default.accessSync;
+      jest.spyOn(fs.default, "accessSync").mockImplementation((path, mode) => {
+        if (path === dbPath) throw Object.assign(new Error("denied"), { code: "EACCES" });
+        access(path, mode);
+      });
+    }
     const writeSpy = jest
       .spyOn(process.stdout, "write")
       .mockImplementation(() => true as any);
@@ -75,10 +88,7 @@ describe("cli stdout failure handling", () => {
               if (!failHandler) {
                 throw new Error("Missing fail handler");
               }
-              return failHandler(
-                "Primary App ID is missing.",
-                new Error("Primary App ID is missing.")
-              );
+              return failHandler(failure.message, failure);
             },
           };
         }),
@@ -93,10 +103,15 @@ describe("cli stdout failure handling", () => {
     expect(payload).toEqual({
       error: {
         code: "CLI_RUNTIME_ERROR",
-        message: "Primary App ID is missing.",
+        message: denied ? expect.stringContaining(dbPath) : failure.message,
       },
     });
     expect(process.exitCode).toBe(1);
+    if (denied) {
+      expect(payload.error.message).toContain("ASO_DB_PATH");
+      expect(payload.error.message).toContain("parent directory");
+      expect(jest.requireMock("./services/telemetry/error-reporter").reportBugsnagError).not.toHaveBeenCalled();
+    }
   });
 
   it("emits a single validation envelope for stdout parser failures", async () => {

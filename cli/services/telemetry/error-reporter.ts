@@ -4,26 +4,11 @@ import {
   classifyTelemetryError,
   withTelemetryDecisionMetadata,
 } from "../../shared/telemetry/bugsnag-classifier";
-import { NoiseDedupeWindow } from "../../shared/telemetry/noise-dedupe";
+import { registerNoise } from "../../shared/telemetry/noise-dedupe";
 import { buildNoiseSignature } from "../../shared/telemetry/noise-signature";
+import { toRecord } from "../../shared/telemetry/telemetry-helpers";
 import { getErrorBugsnagMetadata } from "./bugsnag-metadata";
-
-const USER_FAULT_DEDUPE_WINDOW_MS = 60_000;
-const DEDUPABLE_USER_FAULT_REASONS = new Set(["mcp_parse_json_shape"]);
-const userFaultDedupeWindow = new NoiseDedupeWindow(USER_FAULT_DEDUPE_WINDOW_MS);
-
-function toRecord(
-  value: unknown
-): Record<string, unknown> | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-  return value as Record<string, unknown>;
-}
-
-function shouldDedupeUserFault(reason: string, signal: unknown): boolean {
-  return signal === "suppressed_noise" && DEDUPABLE_USER_FAULT_REASONS.has(reason);
-}
+import { AllKeywordsFailedError } from "../keywords/keyword-failure-summary";
 
 export function reportBugsnagError(
   error: unknown,
@@ -32,36 +17,40 @@ export function reportBugsnagError(
   const errorMetadata = getErrorBugsnagMetadata(error) || {};
   const mergedMetadata = { ...metadata, ...errorMetadata };
   const telemetryHint = {
-    ...(toRecord(metadata.telemetryHint) || {}),
-    ...(toRecord(errorMetadata.telemetryHint) || {}),
+    ...toRecord(metadata.telemetryHint),
+    ...toRecord(errorMetadata.telemetryHint),
   };
   if (Object.keys(telemetryHint).length > 0) {
     mergedMetadata.telemetryHint = telemetryHint;
   }
   const decision = classifyTelemetryError(error, mergedMetadata);
   if (!decision.report) return;
-  let reportMetadata = withTelemetryDecisionMetadata(mergedMetadata, decision);
-  if (shouldDedupeUserFault(decision.reason, reportMetadata.signal)) {
-    const signature = buildNoiseSignature(error, reportMetadata);
-    const dedupeDecision = userFaultDedupeWindow.register(signature);
-    if (!dedupeDecision.shouldSend) return;
-    if (dedupeDecision.dedupedCount > 0) {
-      reportMetadata = {
-        ...reportMetadata,
-        deduped_count: dedupeDecision.dedupedCount,
-      };
-    }
-  }
-  notifyBugsnagError(
-    error,
-    reportMetadata,
-    (event) => {
-      if (decision.classification !== "user_fault") return;
-      event.severity = "info";
-    }
-  );
-}
+  const reportMetadata = withTelemetryDecisionMetadata(mergedMetadata, decision);
+  const signature = buildNoiseSignature(error, reportMetadata);
 
-export function resetErrorReporterDeduplicationForTests(): void {
-  userFaultDedupeWindow.reset();
+  let reportError = error;
+  if (error instanceof AllKeywordsFailedError) {
+    // The local error and CLI context include a preview of the user's keywords.
+    const summary = new Error("Keyword batch failed");
+    summary.name = error.name;
+    const header = error.toString();
+    if (error.stack?.startsWith(header)) {
+      summary.stack = summary.toString() + error.stack.slice(header.length);
+    }
+    reportError = summary;
+    delete reportMetadata.context;
+    delete reportMetadata.keywordPreview;
+    reportMetadata.keywordFailureStatusCodes = error.keywordFailureStatusCodes;
+    reportMetadata.keywordFailureRetryable = error.keywordFailureRetryable;
+  }
+
+  notifyBugsnagError(reportError, reportMetadata, (event) => {
+    if (!signature) return;
+    const result = registerNoise(signature, event.app.version);
+    if (!result.shouldSend) return false;
+    event.addMetadata("metadata", {
+      dedupeWindowMs: signature.windowMs,
+      deduped_count: result.dedupedCount,
+    });
+  });
 }

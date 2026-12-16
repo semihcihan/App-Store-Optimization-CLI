@@ -229,6 +229,14 @@ describe("aso command", () => {
     expect(saveKeywordsToResearchApp).not.toHaveBeenCalled();
   });
 
+  it("does not launch the dashboard when the primary app ID cannot be saved", async () => {
+    const failure = Object.assign(new Error("readonly database"), { code: "SQLITE_READONLY" });
+    jest.mocked(resolveAsoAdamId).mockRejectedValueOnce(failure);
+    await expect(asoCommand.handler?.({ country: "US", "primary-app-id": "123" } as any))
+      .rejects.toBe(failure);
+    expect(startDashboard).not.toHaveBeenCalled();
+  });
+
   it("saves provided primary app id and reuses it for this run", async () => {
     await asoCommand.handler?.({
       country: "US",

@@ -30,6 +30,7 @@ import {
   refreshAsoKeywordOrderLocal,
 } from "../services/keywords/aso-local-cache-service";
 import { getDb } from "../db/store";
+import { ASO_ENV } from "../shared/aso-env";
 import { asoAuthService } from "../services/auth/aso-auth-service";
 import {
   getConfiguredAsoAdamId,
@@ -410,6 +411,18 @@ describe("dashboard server routes", () => {
 
     expect(response.statusCode).toBe(200);
     expect(response.json).toEqual({ success: true });
+  });
+
+  it("keeps database permission failures local when dashboard requests retry startup", async () => {
+    const failure = Object.assign(new Error("permission denied"), { code: "EACCES", path: ASO_ENV.dbPath });
+    const prepareDatabase = async () => { throw failure; };
+    for (const path of ["/api/apps", "/api/aso/keywords/history"]) {
+      const response = await request({ method: "GET", path, prepareDatabase });
+      expect(response.statusCode).toBe(500);
+      expect(response.json.error).toContain("write access");
+      expect(response.text).not.toContain(ASO_ENV.dbPath);
+    }
+    expect(reportBugsnagError).not.toHaveBeenCalled();
   });
 
   it("dispatches health, status, and unknown routes while database preparation is pending", async () => {

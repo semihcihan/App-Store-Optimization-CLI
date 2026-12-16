@@ -7,6 +7,7 @@ import { hideBin } from "yargs/helpers";
 import { logger, processNestedErrors } from "./utils/logger";
 import path from "path";
 import asoCmd from "./commands/aso";
+import { databaseAccessGuidance } from "./db/access-error";
 import { checkVersionUpdateSync } from "./services/runtime/version-check-service";
 import { reportBugsnagError } from "./services/telemetry/error-reporter";
 import { assertSupportedNodeVersion } from "./services/runtime/node-version-guard";
@@ -30,7 +31,7 @@ const processArgs = process.argv?.slice(2) || [];
 const stdoutKeywordsRun = isStdoutKeywordsRun(processArgs);
 const commandName =
   typeof processArgs[0] === "string" && processArgs[0].trim()
-    ? processArgs[0].trim()
+    ? processArgs[0].trim().split("=")[0]
     : "dashboard";
 
 const isDebugEnabled = process.env.NODE_ENV == "development";
@@ -68,15 +69,8 @@ async function main() {
 }
 
 main().catch(async (err) => {
-  let command = "unknown";
-
-  try {
-    command = processArgs[0] || "unknown";
-  } catch {
-    command = "unknown";
-  }
-
-  const processedError = processNestedErrors(err, false);
+  const guidance = databaseAccessGuidance(err);
+  const processedError = guidance ?? processNestedErrors(err, false);
 
   if (stdoutKeywordsRun) {
     if (isCliValidationError(err)) {
@@ -87,15 +81,17 @@ main().catch(async (err) => {
   } else if (isCliValidationError(err)) {
     logger.error(err.message, err.help);
   } else {
-    logger.error(`Command '${command}' failed`, processedError);
+    logger.error(`Command '${commandName}' failed`, processedError);
   }
-  reportBugsnagError(err, {
-    surface: "aso-cli",
-    source: "cli.main.catch",
-    operation: `command:${command}`,
-    command,
-    context: processedError,
-  });
+  if (!guidance) {
+    reportBugsnagError(err, {
+      surface: "aso-cli",
+      source: "cli.main.catch",
+      operation: `command:${commandName}`,
+      command: commandName,
+      context: processedError,
+    });
+  }
   await shutdownPostHog();
   process.exitCode = 1;
 });

@@ -95,6 +95,24 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
   - Starts dashboard even when Primary App ID is missing.
   - Recovers missing Primary App ID through dashboard setup state instead of requiring an immediate terminal prompt.
 
+## Database access failures
+
+The CLI and dashboard check for denied write access to the configured database or its parent directory after a SQLite access failure. Confirmed permission problems produce local guidance with the resolved path and `ASO_DB_PATH`. Dashboard API responses omit the local path. These failures skip Bugsnag, including when dashboard requests retry database startup. A failed Primary App ID save stops the CLI before dashboard launch. The `--stdout` contract still returns a single `CLI_RUNTIME_ERROR` envelope. Unexpected read-only errors on writable stores and lock contention remain reportable.
+
+## Repeated Bugsnag reports
+
+The CLI and dashboard server send the first matching report per app version and local home directory. A new version starts with an empty reporting history.
+
+| Signal | Repeat policy |
+| --- | --- |
+| Terminal Apple throttling, server errors, recognized network failures and fully retryable keyword batches | Group for 15 minutes by surface, operation, provider and failure details. Keyword groups distinguish affected stages and the set of HTTP statuses, independent of batch size. |
+| Recovered App Store contract changes and unavailable optional localizations with a known drift kind | Sample once per 24 hours per operation, drift kind, recovery outcome and status. |
+| Unknown authentication responses, unexpected page identity, unresolved drift, mixed retryable and non-retryable batches, and internal errors | No cross-run suppression. The existing in-process Apple anomaly rules still apply. |
+
+The next matching report after a window closes carries `deduped_count` for skipped reports and `dedupeWindowMs`. There is no timer or separate summary event. These counts cover only reports that reached the delivery callback. If no matching error recurs, there is no follow-up notification. The local counter store at `~/.aso/bugsnag-noise.sqlite` contains only hashes, timestamps and counts. Writes prune records older than seven days. If the store is unavailable, reporting continues without deduplication.
+
+For release triage, filter production events by the published app version and review older versions separately. Compare the number of affected installations where available, the repeat counts and the failure stages. Raw event totals across versions with different sampling rules can be misleading.
+
 ## Observability
 
 - Apple HTTP calls carry trace context.
@@ -115,7 +133,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - Structurally valid empty search results are expected results, not drift. Missing/malformed shelves, lockups, present `nextPage.results`, MZSearch bubbles/results, and popularity payloads remain reportable while usable entries are retained.
 - App lookup `404`, `itemNotAvailable` plist, and `unsupported_product_page` responses are endpoint-specific unavailable results: they are not drift, but still allow iTunes Lookup recovery. If iTunes also has no document, the ID remains unresolved. Other malformed successful app-lookup payloads are reported after the iTunes Lookup fallback outcome is known. Known Arcade apps bypass primary lookup; failed or incomplete iTunes responses remain subject to existing HTTP retries and missing-document handling, without trying primary lookup.
 - An empty MZSearch fallback contradicting non-empty primary order/documents is reported as contract drift and leaves count unresolved; empty MZSearch resolves to zero only when primary also contains no apps.
-- Contract-drift events are deduped for `15` minutes per unique signature (`provider + operation + endpoint + drift kind + status bucket + recovery outcome`) to reduce alert spam without allowing a recovered occurrence to suppress a later terminal occurrence.
+- The Apple trace reporter deduplicates contract drift within one process for 15 minutes per signature (`provider + operation + endpoint + drift kind + status bucket + recovery outcome`). A recovered occurrence cannot suppress a later terminal occurrence. The [cross-run rules](#repeated-bugsnag-reports) apply after this check.
 - Transport failures (`429`, `5xx`, timeout, and network failures) never enter the contract-drift reporter. Recovered source failures remain silent; when required enrichment fields remain unresolved, the final source error is retained through persisted keyword-failure metadata. If every requested keyword ends in a retryable upstream failure, the terminal aggregate is classified separately as an upstream failure. Order-only refreshes can still return usable partial data without advancing freshness when both order fields are unresolved.
 - Bugsnag redaction is centralized at SDK startup via global `redactedKeys` and `onError` sanitization before event delivery (including nested metadata and keychain command-arg payloads such as `spawnargs` values after `-w`).
 - Runtime telemetry startup resolves Bugsnag API key in this order: explicit runtime option, runtime `BUGSNAG_API_KEY`, then packaged fallback key injected in release CI from GitHub Secret `BUGSNAG_API_KEY`; startup is skipped with a warning only when all are missing.
@@ -140,7 +158,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 - Unknown auth responses that propagate are reported once by the outer CLI/server boundary. SIRP drift is reported manually only when legacy fallback recovers it or replaces it with a different failure.
 - Apple 2FA challenge payloads with service code `-28248` (verification code delivery unavailable) are classified as verification-delivery `user_fault` instead of contract drift.
 - Apple HTTP trace metadata attached to Bugsnag is size-bounded (string/array/object/depth truncation) so contract-drift events retain actionable metadata instead of being dropped for oversized payloads.
-- Keyword batch failure telemetry preserves every terminal status code separately from the five-item message preview and includes counts by stage. Status-based suppression applies only when every failure is a confirmed non-retryable `4xx`.
+- Keyword batch failure telemetry preserves every terminal status code, retryability and counts by stage. The five-item keyword preview stays in the local error. Status-based suppression applies only when every failure is a confirmed non-retryable `4xx`.
 - MCP parse-json shape drift (`MCP expected JSON output from aso keywords`) is classified as `user_fault` and suppressed.
 - Unsupported-country requests use a typed validation error and are suppressed as user input rather than reported as bugs.
 - MCP reports runtime/transport/parse-contract failures; non-zero child CLI exits are suppressed by default.
