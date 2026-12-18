@@ -114,8 +114,9 @@ function isExpectedUnavailableAppLookupResponse(
   );
 }
 
-function readNumber(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+// Undefined marks a missing rating, so merges and upserts keep the known value.
+function readRating(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
 function readString(value: unknown): string | null {
@@ -197,8 +198,8 @@ function parseAppDocFromPayload(
     name: typeof product.name === "string" ? product.name : "",
     subtitle,
     ...(publisherName ? { publisherName } : {}),
-    averageUserRating: readNumber(userRating?.value),
-    userRatingCount: readNumber(userRating?.ratingCount),
+    averageUserRating: readRating(userRating?.value),
+    userRatingCount: readRating(userRating?.ratingCount),
     releaseDate,
     currentVersionReleaseDate,
     iconArtwork:
@@ -248,8 +249,8 @@ function parseItunesLookupResult(
     country,
     name,
     ...(publisherName ? { publisherName } : {}),
-    averageUserRating: readNumber(result.averageUserRating),
-    userRatingCount: readNumber(result.userRatingCount),
+    averageUserRating: readRating(result.averageUserRating),
+    userRatingCount: readRating(result.userRatingCount),
     releaseDate,
     currentVersionReleaseDate,
     ...(iconUrl ? { iconArtwork: { url: iconUrl } } : {}),
@@ -332,13 +333,13 @@ function mergeFallbackDoc(
       : { currentVersionReleaseDate: fallback.currentVersionReleaseDate }),
     ...(existing.iconArtwork ? {} : { iconArtwork: fallback.iconArtwork }),
     averageUserRating:
-      existing.averageUserRating > 0
+      (existing.averageUserRating ?? 0) > 0
         ? existing.averageUserRating
-        : fallback.averageUserRating,
+        : (fallback.averageUserRating ?? existing.averageUserRating),
     userRatingCount:
-      existing.userRatingCount > 0
+      (existing.userRatingCount ?? 0) > 0
         ? existing.userRatingCount
-        : fallback.userRatingCount,
+        : (fallback.userRatingCount ?? existing.userRatingCount),
   };
 }
 

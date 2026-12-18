@@ -2217,6 +2217,43 @@ describe("dashboard server routes", () => {
     ]);
   });
 
+  it("keeps cached ratings when rehydrated competitor docs lack them", async () => {
+    mockGetCompetitorAppDocs.mockReturnValue([
+      {
+        appId: "a1",
+        name: "Cached App",
+        averageUserRating: 3.8,
+        userRatingCount: 266,
+        expiresAt: "2020-01-01T00:00:00.000Z",
+        releaseDate: "2010-09-03",
+        currentVersionReleaseDate: "2021-01-29",
+      },
+    ] as any);
+    mockGetAsoAppDocsLocal.mockResolvedValueOnce([
+      {
+        appId: "a1",
+        country: "US",
+        name: "Hydrated App",
+        releaseDate: "2010-09-03",
+        currentVersionReleaseDate: "2021-01-29",
+      },
+    ] as any);
+
+    const response = await request({
+      method: "GET",
+      path: "/api/aso/apps?country=US&ids=a1",
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(mockUpsertCompetitorAppDocs).toHaveBeenCalledWith("US", [
+      expect.objectContaining({
+        appId: "a1",
+        averageUserRating: 3.8,
+        userRatingCount: 266,
+      }),
+    ]);
+  });
+
   it("keeps competitor app docs cached when docs are fresh and complete", async () => {
     mockGetCompetitorAppDocs.mockReturnValue([
       {

@@ -176,8 +176,8 @@ Competitor app-doc cache only (country-scoped).
 | `name` | `TEXT` | `string` | No | App name |
 | `subtitle` | `TEXT` | `string \| null` | Yes | App subtitle |
 | `publisher_name` | `TEXT` | `string \| null` | Yes | Canonical publisher/developer cache for brand detection |
-| `average_user_rating` | `REAL` | `number` | No | Rating |
-| `user_rating_count` | `INTEGER` | `number` | No | Rating count |
+| `average_user_rating` | `REAL` | `number` | No | Rating. A write without a known rating keeps the stored value; a new row without one starts at `0` |
+| `user_rating_count` | `INTEGER` | `number` | No | Rating count. Same rule as `average_user_rating`; an explicit `0` from Apple is stored |
 | `release_date` | `TEXT` | `string \| null` | Yes | Release date |
 | `current_version_release_date` | `TEXT` | `string \| null` | Yes | Current version release date |
 | `icon_json` | `TEXT` | `Record<string, unknown> \| null` | Yes | JSON-encoded icon payload |

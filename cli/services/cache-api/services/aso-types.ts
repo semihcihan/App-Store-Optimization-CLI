@@ -27,8 +27,9 @@ export interface AsoAppDoc {
   subtitle?: string;
   publisherName?: string;
   isArcade?: boolean;
-  averageUserRating: number;
-  userRatingCount: number;
+  // Undefined means Apple's payload did not carry the field; 0 means Apple said 0.
+  averageUserRating?: number;
+  userRatingCount?: number;
   releaseDate?: string | null;
   currentVersionReleaseDate?: string | null;
   icon?: AsoAppDocIcon;

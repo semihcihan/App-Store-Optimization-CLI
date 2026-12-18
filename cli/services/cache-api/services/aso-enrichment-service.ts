@@ -169,14 +169,17 @@ function safeDaysSince(isoDate: string | undefined): number {
   return Math.max(1, Math.floor((Date.now() - parsed) / (1000 * 60 * 60 * 24)));
 }
 
-function parseRatingCount(value: string | number | undefined): number {
-  if (value == null) return 0;
-  if (typeof value === "number" && !Number.isNaN(value))
-    return Math.max(0, value);
+// Returns undefined when the count is missing or unreadable, so callers keep a known value.
+function parseRatingCount(
+  value: string | number | null | undefined
+): number | undefined {
+  if (value == null) return undefined;
+  if (typeof value === "number")
+    return Number.isFinite(value) ? Math.max(0, value) : undefined;
   const s = String(value).trim().toUpperCase();
-  if (!s) return 0;
+  if (!s) return undefined;
   const num = parseFloat(s.replace(/[^0-9.]/g, ""));
-  if (Number.isNaN(num)) return 0;
+  if (Number.isNaN(num)) return undefined;
   if (s.endsWith("M")) return Math.round(num * 1000000);
   if (s.endsWith("K")) return Math.round(num * 1000);
   return Math.round(num);
@@ -446,7 +449,7 @@ function lockupToAppDoc(
   const isArcade = readArcadeClassification(lockup);
   const rating = lockup?.rating;
   const averageUserRating =
-    typeof rating === "number" && !Number.isNaN(rating) ? rating : 0;
+    typeof rating === "number" && Number.isFinite(rating) ? rating : undefined;
   const userRatingCount = parseRatingCount(lockup?.ratingCount);
   const icon: AsoAppDocIcon | undefined = lockup?.icon
     ? {
@@ -999,7 +1002,7 @@ export async function refreshKeywordOrder(params: {
 type LookupDetails = {
   releaseDate: string | null;
   currentVersionReleaseDate: string | null;
-  userRatingCount: number;
+  userRatingCount?: number;
 };
 
 async function lookupDetailsForAppIds(params: {
@@ -1086,9 +1089,8 @@ async function buildAppDocsFromLookup(params: {
         const averageUserRating =
           details?.ratingAverage ?? lookupDoc.averageUserRating;
         const userRatingCount =
-          details?.totalNumberOfRatings == null
-            ? lookupDoc.userRatingCount
-            : parseRatingCount(details.totalNumberOfRatings);
+          parseRatingCount(details?.totalNumberOfRatings) ??
+          lookupDoc.userRatingCount;
         return {
           ...lookupDoc,
           name: details?.title || lookupDoc.name || "Unknown",
@@ -1119,8 +1121,9 @@ function mergeSearchFieldsIntoAppDoc(
     subtitle: searchDoc.subtitle,
     publisherName: searchDoc.publisherName ?? cached.publisherName,
     ...(searchDoc.isArcade == null ? {} : { isArcade: searchDoc.isArcade }),
-    averageUserRating: searchDoc.averageUserRating,
-    userRatingCount: searchDoc.userRatingCount,
+    // A lockup without rating fields must not erase the cached ratings.
+    averageUserRating: searchDoc.averageUserRating ?? cached.averageUserRating,
+    userRatingCount: searchDoc.userRatingCount ?? cached.userRatingCount,
     icon: searchDoc.icon,
   };
 }
@@ -1437,14 +1440,7 @@ export async function enrichKeyword(
             arcadeAppIds,
             onCooldown,
           })
-        : new Map<
-            string,
-            {
-              releaseDate: string | null;
-              currentVersionReleaseDate: string | null;
-              userRatingCount: number;
-            }
-          >();
+        : new Map<string, LookupDetails>();
     const mergedFirstFive: AsoAppDoc[] = firstFiveIds
       .map((id) => {
         const searchDoc = appDocs.find((d) => d.appId === id);
@@ -1465,7 +1461,8 @@ export async function enrichKeyword(
           merged.releaseDate = details.releaseDate ?? undefined;
           merged.currentVersionReleaseDate =
             details.currentVersionReleaseDate ?? undefined;
-          merged.userRatingCount = parseRatingCount(details.userRatingCount);
+          merged.userRatingCount =
+            details.userRatingCount ?? merged.userRatingCount;
           if (!details.releaseDate || !details.currentVersionReleaseDate) {
             logger.debug(
               "[aso-enrichment] merged lookup details missing dates",
@@ -1485,6 +1482,8 @@ export async function enrichKeyword(
             country,
           });
         }
+        merged.averageUserRating ??= cached?.averageUserRating;
+        merged.userRatingCount ??= cached?.userRatingCount;
         merged.expiresAt = computeAppExpiryIsoForApp();
         return merged;
       })

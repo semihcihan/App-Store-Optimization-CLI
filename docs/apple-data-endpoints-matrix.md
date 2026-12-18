@@ -50,4 +50,5 @@ Apple upstream fetch surfaces used by ASO keyword enrichment and dashboard app h
 - Keyword inclusion/difficulty matching evaluates each localization independently; terms are never mixed across different localizations.
 - `releaseDate` / `currentVersionReleaseDate` are sourced from App Lookup or country-specific iTunes Lookup, not localized app-page JSON.
 - Search-page lockup ratings are acceptable for initial seeding only and should not overwrite owned/sidebar rating snapshots.
+- A rating field that a payload omits or that is not a number is unknown, not `0`. Merges and `aso_apps` writes keep the known value in that case; only an explicit `0` from Apple replaces a stored rating.
 - `aso_apps` and `owned_apps` are independent caches; docs are not shared between those tables.

@@ -10,8 +10,8 @@ export interface AsoAppDocItem {
   name: string;
   subtitle?: string;
   publisherName?: string;
-  averageUserRating: number;
-  userRatingCount: number;
+  averageUserRating?: number;
+  userRatingCount?: number;
   releaseDate?: string | null;
   currentVersionReleaseDate?: string | null;
   icon?: Record<string, unknown>;

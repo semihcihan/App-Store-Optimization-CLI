@@ -152,4 +152,76 @@ describe("aso-apps", () => {
       })
     );
   });
+
+  it("keeps stored ratings when an update does not know them", () => {
+    upsertCompetitorAppDocs("US", [
+      {
+        appId: "rated",
+        name: "Pitch Gauge",
+        averageUserRating: 3.8,
+        userRatingCount: 266,
+      },
+    ]);
+
+    upsertCompetitorAppDocs("US", [
+      {
+        appId: "rated",
+        name: "Pitch Gauge",
+        averageUserRating: undefined,
+        userRatingCount: undefined,
+      },
+    ]);
+
+    expect(getCompetitorAppDocs("US", ["rated"])[0]).toEqual(
+      expect.objectContaining({
+        averageUserRating: 3.8,
+        userRatingCount: 266,
+      })
+    );
+  });
+
+  it("stores an explicit zero rating over a stored positive one", () => {
+    upsertCompetitorAppDocs("US", [
+      {
+        appId: "reset",
+        name: "Reset App",
+        averageUserRating: 4.1,
+        userRatingCount: 12,
+      },
+    ]);
+
+    upsertCompetitorAppDocs("US", [
+      {
+        appId: "reset",
+        name: "Reset App",
+        averageUserRating: 0,
+        userRatingCount: 0,
+      },
+    ]);
+
+    expect(getCompetitorAppDocs("US", ["reset"])[0]).toEqual(
+      expect.objectContaining({
+        averageUserRating: 0,
+        userRatingCount: 0,
+      })
+    );
+  });
+
+  it("stores unknown ratings of a new app as zero", () => {
+    upsertCompetitorAppDocs("US", [
+      {
+        appId: "new-app",
+        name: "New App",
+        averageUserRating: undefined,
+        userRatingCount: undefined,
+      },
+    ]);
+
+    expect(getCompetitorAppDocs("US", ["new-app"])[0]).toEqual(
+      expect.objectContaining({
+        averageUserRating: 0,
+        userRatingCount: 0,
+      })
+    );
+  });
 });

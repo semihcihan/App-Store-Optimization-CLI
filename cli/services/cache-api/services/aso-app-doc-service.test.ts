@@ -310,6 +310,128 @@ describe("aso-app-doc-service", () => {
     );
   });
 
+  it("leaves ratings unknown when the product payload has no userRating", async () => {
+    mockedAsoAppleGet.mockResolvedValueOnce({
+      data: {
+        storePlatformData: {
+          "product-dv": {
+            results: {
+              "389715382": {
+                id: "389715382",
+                name: "Pitch Gauge",
+                releaseDate: "2010-09-03",
+              },
+            },
+          },
+        },
+        pageData: {
+          versionHistory: [{ releaseDate: "2021-01-29T15:41:22Z" }],
+        },
+      },
+    } as never);
+
+    const [doc] = await fetchAppStoreLookupAppDocs({
+      country: "US",
+      appIds: ["389715382"],
+    });
+
+    expect(doc.averageUserRating).toBeUndefined();
+    expect(doc.userRatingCount).toBeUndefined();
+  });
+
+  it("keeps an explicit zero rating from the product payload", async () => {
+    mockedAsoAppleGet.mockResolvedValueOnce({
+      data: {
+        storePlatformData: {
+          "product-dv": {
+            results: {
+              "7": {
+                id: "7",
+                name: "Brand New",
+                releaseDate: "2026-12-01",
+                userRating: { value: 0, ratingCount: 0 },
+              },
+            },
+          },
+        },
+        pageData: {
+          versionHistory: [{ releaseDate: "2026-12-01T00:00:00Z" }],
+        },
+      },
+    } as never);
+
+    const [doc] = await fetchAppStoreLookupAppDocs({
+      country: "US",
+      appIds: ["7"],
+    });
+
+    expect(doc.averageUserRating).toBe(0);
+    expect(doc.userRatingCount).toBe(0);
+  });
+
+  it("fills unknown ratings from the itunes fallback and keeps them unknown when it lacks them too", async () => {
+    mockedAsoAppleGet
+      .mockResolvedValueOnce({
+        data: {
+          storePlatformData: {
+            "product-dv": {
+              results: {
+                "11": { id: "11", name: "Missing Everything" },
+              },
+            },
+          },
+          pageData: { versionHistory: [] },
+        },
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          storePlatformData: {
+            "product-dv": {
+              results: {
+                "12": { id: "12", name: "Fallback Lacks Ratings" },
+              },
+            },
+          },
+          pageData: { versionHistory: [] },
+        },
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          resultCount: 2,
+          results: [
+            {
+              trackId: 11,
+              wrapperType: "software",
+              trackName: "Missing Everything",
+              averageUserRating: 3.8,
+              userRatingCount: 266,
+              releaseDate: "2010-09-03T07:00:00Z",
+              currentVersionReleaseDate: "2021-01-29T15:41:22Z",
+            },
+            {
+              trackId: 12,
+              wrapperType: "software",
+              trackName: "Fallback Lacks Ratings",
+              releaseDate: "2013-12-18T23:12:52Z",
+              currentVersionReleaseDate: "2015-07-10T23:55:01Z",
+            },
+          ],
+        },
+      } as never);
+
+    const result = await fetchAppStoreLookupAppDocs({
+      country: "US",
+      appIds: ["11", "12"],
+    });
+
+    expect(result.find((doc) => doc.appId === "11")).toEqual(
+      expect.objectContaining({ averageUserRating: 3.8, userRatingCount: 266 })
+    );
+    const lacking = result.find((doc) => doc.appId === "12");
+    expect(lacking?.averageUserRating).toBeUndefined();
+    expect(lacking?.userRatingCount).toBeUndefined();
+  });
+
   it("fills missing date fields from itunes lookup fallback", async () => {
     mockedAsoAppleGet
       .mockResolvedValueOnce({

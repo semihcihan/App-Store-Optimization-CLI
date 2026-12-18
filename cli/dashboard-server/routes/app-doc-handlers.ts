@@ -57,8 +57,8 @@ function mergeHydratedCompetitorDoc(
       incoming.publisherName && incoming.publisherName.trim() !== ""
         ? incoming.publisherName
         : existing?.publisherName,
-    averageUserRating: incoming.averageUserRating,
-    userRatingCount: incoming.userRatingCount,
+    averageUserRating: incoming.averageUserRating ?? existing?.averageUserRating,
+    userRatingCount: incoming.userRatingCount ?? existing?.userRatingCount,
     releaseDate,
     currentVersionReleaseDate,
     icon: incoming.icon ?? existing?.icon,
@@ -270,11 +270,7 @@ export function createAppDocHandlers(deps: AsoRouteDeps) {
           await runDashboardDbTask("upsertCompetitorAppDocs", [
             country,
             fetchedDocs.map((doc) => {
-              const merged = mergeHydratedCompetitorDoc(cachedById.get(doc.appId), {
-                ...doc,
-                averageUserRating: doc.averageUserRating ?? 0,
-                userRatingCount: doc.userRatingCount ?? 0,
-              });
+              const merged = mergeHydratedCompetitorDoc(cachedById.get(doc.appId), doc);
               return {
                 appId: merged.appId,
                 name: merged.name,
@@ -434,11 +430,7 @@ export function createAppDocHandlers(deps: AsoRouteDeps) {
           await runDashboardDbTask("upsertCompetitorAppDocs", [
             country,
             lookupDocs.map((doc) => {
-              const merged = mergeHydratedCompetitorDoc(cachedById.get(doc.appId), {
-                ...doc,
-                averageUserRating: doc.averageUserRating ?? 0,
-                userRatingCount: doc.userRatingCount ?? 0,
-              });
+              const merged = mergeHydratedCompetitorDoc(cachedById.get(doc.appId), doc);
               return {
                 appId: merged.appId,
                 name: merged.name,

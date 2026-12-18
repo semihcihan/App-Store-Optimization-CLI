@@ -1141,6 +1141,91 @@ describe("aso-enrichment-service", () => {
     );
   });
 
+  it("keeps cached ratings when a fresh search lockup omits them", async () => {
+    mockedAsoAppleGet.mockResolvedValue({
+      data: buildSearchHtmlForIds(["1", "2", "3", "4", "5"], [], {
+        lockupOverridesById: {
+          "1": { rating: undefined, ratingCount: undefined },
+        },
+      }),
+    } as never);
+
+    const result = await enrichKeyword(
+      { keyword: "pitch gauge", country: "US", popularity: 40 },
+      {
+        getAppDocs: async () =>
+          buildCompleteCachedTopDocs(["1", "2", "3", "4", "5"]),
+      }
+    );
+
+    expect(mockedFetchAppStoreLookupAppDocs).not.toHaveBeenCalled();
+    expect(result.appDocs.find((doc) => doc.appId === "1")).toEqual(
+      expect.objectContaining({ averageUserRating: 4.8, userRatingCount: 1000 })
+    );
+  });
+
+  it("stores an explicit zero rating from a fresh search lockup", async () => {
+    mockedAsoAppleGet.mockResolvedValue({
+      data: buildSearchHtmlForIds(["1", "2", "3", "4", "5"], [], {
+        lockupOverridesById: { "1": { rating: 0, ratingCount: "0" } },
+      }),
+    } as never);
+
+    const result = await enrichKeyword(
+      { keyword: "pitch gauge", country: "US", popularity: 40 },
+      {
+        getAppDocs: async () =>
+          buildCompleteCachedTopDocs(["1", "2", "3", "4", "5"]),
+      }
+    );
+
+    expect(result.appDocs.find((doc) => doc.appId === "1")).toEqual(
+      expect.objectContaining({ averageUserRating: 0, userRatingCount: 0 })
+    );
+  });
+
+  it("leaves ratings unknown for a search lockup without rating fields", async () => {
+    mockedAsoAppleGet.mockResolvedValueOnce({
+      data: buildSearchHtmlForIds(["389715382"], [], {
+        lockupOverridesById: {
+          "389715382": { rating: undefined, ratingCount: undefined },
+        },
+      }),
+    } as never);
+
+    const result = await refreshKeywordOrder({
+      country: "US",
+      keyword: "pitch gauge",
+    });
+
+    expect(result.appDocs[0].averageUserRating).toBeUndefined();
+    expect(result.appDocs[0].userRatingCount).toBeUndefined();
+  });
+
+  it("keeps the lockup rating count when the lookup does not report one", async () => {
+    mockedAsoAppleGet.mockResolvedValue({
+      data: buildSearchHtmlForIds(["1", "2", "3", "4", "5"]),
+    } as never);
+    mockedFetchAppStoreLookupAppDocs.mockResolvedValue(
+      ["1", "2", "3", "4", "5"].map((appId) => ({
+        appId,
+        country: "US",
+        name: `Lookup ${appId}`,
+        releaseDate: "2020-01-01T00:00:00.000Z",
+        currentVersionReleaseDate: "2025-01-01T00:00:00.000Z",
+      }))
+    );
+
+    const result = await enrichKeyword(
+      { keyword: "pitch gauge", country: "US", popularity: 40 },
+      { getAppDocs: async () => [] }
+    );
+
+    expect(result.appDocs.find((doc) => doc.appId === "1")).toEqual(
+      expect.objectContaining({ averageUserRating: 4.9, userRatingCount: 1000 })
+    );
+  });
+
   it("refetches lookup details when cached top app is missing dates", async () => {
     mockedAsoAppleGet.mockResolvedValue({
       data: buildSearchHtmlForIds(["1", "2", "3", "4", "5"]),

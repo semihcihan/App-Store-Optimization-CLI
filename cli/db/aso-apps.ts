@@ -6,8 +6,8 @@ type AppDocInput = {
   name: string;
   subtitle?: string;
   publisherName?: string;
-  averageUserRating: number;
-  userRatingCount: number;
+  averageUserRating?: number;
+  userRatingCount?: number;
   releaseDate?: string | null;
   currentVersionReleaseDate?: string | null;
   icon?: Record<string, unknown>;
@@ -174,16 +174,18 @@ export function upsertCompetitorAppDocs(
       icon_json, icon_artwork_json, additional_localizations_json, expires_at
     )
     VALUES (
-      @country, @appId, @name, @subtitle, @publisherName, @averageUserRating,
-      @userRatingCount, @releaseDate, @currentVersionReleaseDate,
+      @country, @appId, @name, @subtitle, @publisherName,
+      COALESCE(@averageUserRating, 0), COALESCE(@userRatingCount, 0),
+      @releaseDate, @currentVersionReleaseDate,
       @iconJson, @iconArtworkJson, @additionalLocalizationsJson, @expiresAt
     )
     ON CONFLICT(country, app_id) DO UPDATE SET
       name = excluded.name,
       subtitle = excluded.subtitle,
       publisher_name = excluded.publisher_name,
-      average_user_rating = excluded.average_user_rating,
-      user_rating_count = excluded.user_rating_count,
+      -- NULL means the source lacked ratings: keep the stored values.
+      average_user_rating = COALESCE(@averageUserRating, aso_apps.average_user_rating),
+      user_rating_count = COALESCE(@userRatingCount, aso_apps.user_rating_count),
       release_date = excluded.release_date,
       current_version_release_date = excluded.current_version_release_date,
       icon_json = excluded.icon_json,
@@ -206,8 +208,8 @@ export function upsertCompetitorAppDocs(
         name: doc.name,
         subtitle: doc.subtitle ?? null,
         publisherName: doc.publisherName ?? null,
-        averageUserRating: doc.averageUserRating,
-        userRatingCount: doc.userRatingCount,
+        averageUserRating: doc.averageUserRating ?? null,
+        userRatingCount: doc.userRatingCount ?? null,
         releaseDate: doc.releaseDate ?? null,
         currentVersionReleaseDate: doc.currentVersionReleaseDate ?? null,
         iconJson: doc.icon ? JSON.stringify(doc.icon) : null,
