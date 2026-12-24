@@ -413,16 +413,18 @@ describe("dashboard server routes", () => {
     expect(response.json).toEqual({ success: true });
   });
 
-  it("keeps database permission failures local when dashboard requests retry startup", async () => {
+  it("keeps database permission failures local and logs the guidance once when dashboard requests retry startup", async () => {
     const failure = Object.assign(new Error("permission denied"), { code: "EACCES", path: ASO_ENV.dbPath });
     const prepareDatabase = async () => { throw failure; };
-    for (const path of ["/api/apps", "/api/aso/keywords/history"]) {
+    for (const path of ["/api/apps", "/api/aso/keywords/history", "/api/apps"]) {
       const response = await request({ method: "GET", path, prepareDatabase });
       expect(response.statusCode).toBe(500);
       expect(response.json.error).toContain("write access");
       expect(response.text).not.toContain(ASO_ENV.dbPath);
     }
     expect(reportBugsnagError).not.toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining(`Cannot write to "${ASO_ENV.dbPath}"`));
   });
 
   it("dispatches health, status, and unknown routes while database preparation is pending", async () => {

@@ -97,7 +97,7 @@ Define failure boundaries, retry rules, and recovery behavior across CLI, dashbo
 
 ## Database access failures
 
-The CLI and dashboard check for denied write access to the configured database or its parent directory after a SQLite access failure. Confirmed permission problems produce local guidance with the resolved path and `ASO_DB_PATH`. Dashboard API responses omit the local path. These failures skip Bugsnag, including when dashboard requests retry database startup. A failed Primary App ID save stops the CLI before dashboard launch. The `--stdout` contract still returns a single `CLI_RUNTIME_ERROR` envelope. Unexpected read-only errors on writable stores and lock contention remain reportable.
+The CLI and dashboard check for denied write access to the configured database or its parent directory after a SQLite access failure. Confirmed permission problems produce local guidance with the resolved path and `ASO_DB_PATH`. Dashboard API responses omit the local path. The dashboard prints the guidance to its terminal once per session, whether startup or a later request hits the failure first; the browser shows the action's generic error. These failures skip Bugsnag, including when dashboard requests retry database startup. A failed Primary App ID save stops the CLI before dashboard launch. The `--stdout` contract still returns a single `CLI_RUNTIME_ERROR` envelope. Unexpected read-only errors on writable stores and lock contention remain reportable.
 
 ## Repeated Bugsnag reports
 

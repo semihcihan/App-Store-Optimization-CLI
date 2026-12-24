@@ -576,6 +576,15 @@ const structuredDispatchErrors = new Set<DashboardErrorCode>([
   "DASHBOARD_DB_BUSY", "APP_CHANGED", "KEYWORD_CHANGED", "KEYWORD_BUSY", "NOT_FOUND",
 ]);
 
+// These failures skip Bugsnag and the UI shows a generic message, so the terminal
+// is the only place the user sees the path. Polling would repeat it, so log once.
+let loggedDatabaseAccessGuidance = false;
+function logDatabaseAccessGuidanceOnce(guidance: string): void {
+  if (loggedDatabaseAccessGuidance) return;
+  loggedDatabaseAccessGuidance = true;
+  logger.error(guidance);
+}
+
 export function createServerRequestHandler(
   prepareDatabase?: () => Promise<void>
 ): http.RequestListener {
@@ -610,7 +619,8 @@ export function createServerRequestHandler(
       res.end("Not found");
     } catch (error) {
       const denied = route?.prepareDatabase && databaseAccessGuidance(error);
-      if (!denied) reportDashboardError(error, { method: req.method, path: pathname });
+      if (denied) logDatabaseAccessGuidanceOnce(denied);
+      else reportDashboardError(error, { method: req.method, path: pathname });
       if (res.headersSent || res.writableEnded || res.destroyed) return;
       if (denied) {
         sendApiError(res, 500, "INTERNAL_ERROR", DATABASE_ACCESS_MESSAGE);
@@ -706,7 +716,7 @@ export function startDashboard(openBrowser: boolean = true): Promise<never> {
         .catch((error) => {
           const guidance = databaseAccessGuidance(error);
           if (guidance) {
-            logger.error(guidance);
+            logDatabaseAccessGuidanceOnce(guidance);
             return;
           }
           reportDashboardError(error, { context: "dashboard-database-init" });
